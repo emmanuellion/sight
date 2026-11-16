@@ -1,0 +1,320 @@
+//! Protocole UDP partagé par le serveur et le client.
+//!
+//! Sécurité : l'invitation contient un secret de 32 octets. On en dérive
+//! - `auth` : connu du serveur, prouve qu'un client a été invité ;
+//! - `voice` : connu des seuls clients, chiffre la voix de bout en bout (le serveur relaie sans pouvoir écouter).
+
+use chacha20poly1305::{
+    ChaCha20Poly1305, KeyInit, Nonce,
+    aead::{AeadInOut, Tag},
+};
+#[cfg(feature = "client")]
+mod speaker;
+#[cfg(feature = "client")]
+pub use speaker::Speaker;
+
+use std::{
+    collections::HashMap,
+    net::{SocketAddr, UdpSocket},
+    time::{Duration, Instant},
+};
+
+pub const HELLO: u8 = 0;
+pub const CHALLENGE: u8 = 1;
+pub const JOIN: u8 = 2;
+pub const PEERS: u8 = 3;
+pub const KEEPALIVE: u8 = 4;
+pub const VOICE: u8 = 5;
+/// HELLO is padded so the server never answers with more bytes than it got (no UDP amplification).
+pub const HELLO_LEN: usize = 64;
+pub const RATE: u32 = 48_000;
+/// 10 ms Opus frames: low latency without doubling per-packet overhead like 5 ms would.
+pub const FRAME: usize = 480;
+pub const HEADER: usize = 13;
+pub const TAG: usize = 16;
+pub const MAX_OPUS: usize = 400;
+pub const KEEPALIVE_EVERY: Duration = Duration::from_secs(2);
+const MEMBER_TIMEOUT: Duration = Duration::from_secs(6);
+
+pub type Key = [u8; 32];
+
+pub fn random<const N: usize>() -> [u8; N] {
+    let mut b = [0; N];
+    getrandom::fill(&mut b).expect("générateur aléatoire indisponible");
+    b
+}
+
+/// (auth, voice)
+pub fn derive(secret: &Key) -> (Key, Key) {
+    (
+        blake3::derive_key("voix 2026 auth", secret),
+        blake3::derive_key("voix 2026 voice", secret),
+    )
+}
+
+pub fn invite(public_addr: &str, secret: &Key) -> String {
+    format!(
+        "{public_addr}/{}",
+        secret
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    )
+}
+
+pub fn parse_invite(s: &str) -> Option<(String, Key)> {
+    let (addr, hex) = s.trim().rsplit_once('/')?;
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut key = [0; 32];
+    for (i, k) in key.iter_mut().enumerate() {
+        *k = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some((addr.to_string(), key))
+}
+
+fn mac(key: &Key, data: &[u8]) -> blake3::Hash {
+    blake3::keyed_hash(key, data)
+}
+
+/// Constant-time comparison of a received 32-byte tag.
+fn tag_ok(expected: blake3::Hash, got: &[u8]) -> bool {
+    <[u8; 32]>::try_from(got).is_ok_and(|g| expected == blake3::Hash::from(g))
+}
+
+pub fn cipher(voice: &Key) -> ChaCha20Poly1305 {
+    ChaCha20Poly1305::new_from_slice(voice).unwrap()
+}
+
+/// Packet: `[VOICE, id(8), seq(4), opus, tag(16)]`. The caller writes opus at `pkt[HEADER..]`;
+/// this encrypts it in place (no allocation: runs in the audio thread) and returns the packet length.
+/// id is random per client run, so (id, seq) never repeats a nonce.
+pub fn seal_voice(
+    c: &ChaCha20Poly1305,
+    id: [u8; 8],
+    seq: u32,
+    pkt: &mut [u8],
+    opus_len: usize,
+) -> usize {
+    let end = HEADER + opus_len;
+    pkt[0] = VOICE;
+    pkt[1..9].copy_from_slice(&id);
+    pkt[9..13].copy_from_slice(&seq.to_be_bytes());
+    let nonce = Nonce::try_from(&pkt[1..13]).unwrap();
+    let tag = c
+        .encrypt_inout_detached(&nonce, &[], (&mut pkt[HEADER..end]).into())
+        .expect("chiffrement");
+    pkt[end..end + TAG].copy_from_slice(&tag);
+    end + TAG
+}
+
+/// Decrypts in place; None if forged, corrupted or encrypted with another invite.
+pub fn open_voice<'a>(c: &ChaCha20Poly1305, pkt: &'a mut [u8]) -> Option<([u8; 8], u32, &'a [u8])> {
+    if pkt.len() < HEADER + TAG || pkt[0] != VOICE {
+        return None;
+    }
+    let (head, rest) = pkt.split_at_mut(HEADER);
+    let (opus, tag) = rest.split_at_mut(rest.len() - TAG);
+    let nonce = Nonce::try_from(&head[1..13]).unwrap();
+    c.decrypt_inout_detached(
+        &nonce,
+        &[],
+        (&mut *opus).into(),
+        &Tag::<ChaCha20Poly1305>::try_from(&*tag).unwrap(),
+    )
+    .ok()?;
+    Some((
+        head[1..9].try_into().unwrap(),
+        u32::from_be_bytes(head[9..13].try_into().unwrap()),
+        opus,
+    ))
+}
+
+/// Marks packets as voice (DSCP EF) so Wi-Fi (WMM) and routers send them ahead of game/download traffic.
+/// IPv4 only; ignored where the OS does not allow it (Windows needs a QoS policy).
+pub fn voice_priority(sock: &UdpSocket) {
+    let s = socket2::SockRef::from(sock);
+    let _ = s.set_tos_v4(0xB8);
+}
+
+pub fn parse_peers(auth: &Key, pkt: &[u8]) -> Option<Vec<SocketAddr>> {
+    if pkt.len() < 33 || pkt[0] != PEERS {
+        return None;
+    }
+    let (body, tag) = pkt[1..].split_at(pkt.len() - 33);
+    if !tag_ok(mac(auth, body), tag) {
+        return None;
+    }
+    std::str::from_utf8(body)
+        .ok()?
+        .lines()
+        .map(|l| l.parse().ok())
+        .collect()
+}
+
+/// Handshake: HELLO → CHALLENGE(cookie) → JOIN(cookie, mac) → PEERS. None = wrong invite or unreachable server.
+pub fn join(
+    sock: &UdpSocket,
+    server: SocketAddr,
+    auth: &Key,
+    timeout: Duration,
+) -> Option<Vec<SocketAddr>> {
+    sock.set_read_timeout(Some(Duration::from_millis(300)))
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    let mut buf = [0; 1500];
+    sock.send_to(&[HELLO; HELLO_LEN], server).ok()?;
+    while Instant::now() < deadline {
+        match sock.recv_from(&mut buf) {
+            Ok((n, from)) if from == server && n == 33 && buf[0] == CHALLENGE => {
+                let mut pkt = vec![JOIN];
+                pkt.extend_from_slice(&buf[1..33]);
+                pkt.extend_from_slice(mac(auth, &buf[1..33]).as_bytes());
+                sock.send_to(&pkt, server).ok()?;
+            }
+            Ok((n, from)) if from == server => {
+                if let Some(peers) = parse_peers(auth, &buf[..n]) {
+                    return Some(peers);
+                }
+            }
+            Ok(_) => {}
+            Err(_) => {
+                sock.send_to(&[HELLO; HELLO_LEN], server).ok()?;
+            }
+        }
+    }
+    None
+}
+
+/// Serveur : admet les invités, leur donne les adresses des autres pour le pair-à-pair,
+/// et relaie la voix (chiffrée, illisible pour lui) en secours quand le direct ne passe pas.
+pub fn serve(sock: UdpSocket, auth: Key) {
+    // Stateless cookies: proves the joiner owns its source address before we do any work for it.
+    let cookie_key: Key = random();
+    let cookie = |a: SocketAddr| mac(&cookie_key, a.to_string().as_bytes());
+    let mut members: HashMap<SocketAddr, Instant> = HashMap::new();
+    let mut pruned = Instant::now();
+    let mut buf = [0; 1500];
+    voice_priority(&sock);
+    loop {
+        // Errors include Windows' ICMP "connection reset" from a departed client: ignore them.
+        let Ok((n, from)) = sock.recv_from(&mut buf) else {
+            continue;
+        };
+        let pkt = &buf[..n];
+        if pruned.elapsed() > Duration::from_secs(1) {
+            members.retain(|_, seen| seen.elapsed() < MEMBER_TIMEOUT);
+            pruned = Instant::now();
+        }
+        let member = members.contains_key(&from);
+        match pkt[0] {
+            HELLO if n >= HELLO_LEN => {
+                let mut reply = vec![CHALLENGE];
+                reply.extend_from_slice(cookie(from).as_bytes());
+                let _ = sock.send_to(&reply, from);
+            }
+            JOIN if n == 65
+                && tag_ok(cookie(from), &pkt[1..33])
+                && tag_ok(mac(&auth, &pkt[1..33]), &pkt[33..]) =>
+            {
+                if !member {
+                    println!("+ {from} ({} connectés)", members.len() + 1);
+                }
+                members.insert(from, Instant::now());
+                send_peers(&sock, &auth, &members, from);
+            }
+            KEEPALIVE if member => {
+                members.insert(from, Instant::now());
+                send_peers(&sock, &auth, &members, from);
+            }
+            VOICE if member => {
+                for &m in members.keys().filter(|&&m| m != from) {
+                    let _ = sock.send_to(pkt, m);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn send_peers(
+    sock: &UdpSocket,
+    auth: &Key,
+    members: &HashMap<SocketAddr, Instant>,
+    to: SocketAddr,
+) {
+    let body: String = members
+        .keys()
+        .filter(|&&m| m != to)
+        .map(|m| format!("{m}\n"))
+        .collect();
+    let mut pkt = vec![PEERS];
+    pkt.extend_from_slice(body.as_bytes());
+    pkt.extend_from_slice(mac(auth, body.as_bytes()).as_bytes());
+    let _ = sock.send_to(&pkt, to);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn invite_roundtrip() {
+        let k = random();
+        assert_eq!(
+            parse_invite(&invite("1.2.3.4:4000", &k)),
+            Some(("1.2.3.4:4000".into(), k))
+        );
+        assert_eq!(parse_invite("1.2.3.4:4000/zz"), None);
+    }
+
+    fn sealed(c: &ChaCha20Poly1305, seq: u32, opus: &[u8]) -> Vec<u8> {
+        let mut pkt = [0; HEADER + MAX_OPUS + TAG];
+        pkt[HEADER..HEADER + opus.len()].copy_from_slice(opus);
+        let n = seal_voice(c, [7; 8], seq, &mut pkt, opus.len());
+        pkt[..n].to_vec()
+    }
+
+    #[test]
+    fn voice_is_authenticated() {
+        let c = cipher(&random());
+        let pkt = sealed(&c, 42, b"opus");
+        assert_eq!(
+            open_voice(&c, &mut pkt.clone()),
+            Some(([7; 8], 42, &b"opus"[..]))
+        );
+        let mut bad = pkt.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert_eq!(open_voice(&c, &mut bad), None);
+        assert_eq!(open_voice(&cipher(&random()), &mut pkt.clone()), None);
+    }
+
+    #[test]
+    fn server_admits_only_invited_and_relays_only_members() {
+        let secret = random();
+        let (auth, _) = derive(&secret);
+        let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = srv.local_addr().unwrap();
+        std::thread::spawn(move || serve(srv, auth));
+        let sock = || UdpSocket::bind("127.0.0.1:0").unwrap();
+        let t = Duration::from_secs(2);
+
+        let (a, b, intruder) = (sock(), sock(), sock());
+        assert_eq!(join(&a, addr, &auth, t), Some(vec![]));
+        assert_eq!(
+            join(&b, addr, &auth, t),
+            Some(vec![a.local_addr().unwrap()])
+        );
+        assert_eq!(
+            join(&intruder, addr, &random(), Duration::from_millis(700)),
+            None
+        );
+
+        intruder.send_to(&[VOICE, 1], addr).unwrap();
+        a.send_to(&[VOICE, 2], addr).unwrap();
+        let mut buf = [0; 16];
+        let (n, _) = b.recv_from(&mut buf).unwrap();
+        assert_eq!(&buf[..n], &[VOICE, 2]);
+    }
+}
