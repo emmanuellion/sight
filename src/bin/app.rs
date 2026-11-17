@@ -9,7 +9,7 @@ use gpui::{
     WindowBounds, WindowOptions, div, prelude::*, px, relative, rgb, size,
 };
 use std::{path::PathBuf, time::Duration};
-use voix::{Session, level_pos, parse_invite};
+use voix::{Session, default_device, level_pos, parse_invite};
 
 const BG: u32 = 0x0F1316;
 const SURFACE: u32 = 0x1A2025;
@@ -75,7 +75,7 @@ impl Voix {
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
-        let Some(s) = &self.session else { return };
+        let Some(s) = &mut self.session else { return };
         if s.lost() {
             self.hang_up();
             self.status = (
@@ -84,8 +84,27 @@ impl Voix {
             );
         } else {
             self.level = level_pos(s.take_level()).max(self.level * 0.85); // jumps up, falls back smoothly
+            let switched = [true, false].map(|input| s.recover(input).map(|d| (input, d)));
+            for (input, dev) in switched.into_iter().flatten() {
+                self.recovered(input, dev);
+            }
         }
         cx.notify();
+    }
+
+    /// The session moved a dead stream to `dev`: show it as the selection. Not saved here: unless
+    /// another setting changes meanwhile, the chosen headset is used again at the next launch.
+    fn recovered(&mut self, input: bool, dev: Device) {
+        self.refresh_devices();
+        let default = default_device(input).and_then(|d| d.id().ok());
+        let shown = dev.id().ok().filter(|id| default.as_ref() != Some(id));
+        let what = if input { "Micro" } else { "Sortie audio" };
+        if input {
+            self.mic = shown;
+        } else {
+            self.out = shown;
+        }
+        self.status = (format!("{what} indisponible : passage sur {dev}."), MUTED);
     }
 
     fn refresh_devices(&mut self) {
@@ -118,16 +137,9 @@ impl Voix {
     /// The chosen device, or the system default if it is unplugged or none was chosen.
     fn device(&self, input: bool) -> Option<Device> {
         let id = if input { &self.mic } else { &self.out };
-        let host = cpal::default_host();
         id.as_ref()
-            .and_then(|id| host.device_by_id(id))
-            .or_else(|| {
-                if input {
-                    host.default_input_device()
-                } else {
-                    host.default_output_device()
-                }
-            })
+            .and_then(|id| cpal::default_host().device_by_id(id))
+            .or_else(|| default_device(input))
     }
 
     fn save(&self) {
@@ -319,15 +331,15 @@ impl Render for Voix {
         let talking = connected.is_some_and(|s| s.talking());
         // Who is in the call stays visible even when a note (error) shows below it.
         let call = connected.map(|s| {
-            let who = match s.players() {
-                n if n <= 1 => "seul pour l'instant".to_string(),
-                n => format!("{n} personnes"),
-            };
             let glitches = match s.glitches() {
                 0 => String::new(),
                 g => format!(" · coupures : {g}"),
             };
-            format!("Connecté · {who}{glitches}")
+            match s.players() {
+                _ if s.reconnecting() => format!("Reconnexion…{glitches}"),
+                n if n <= 1 => format!("Connecté · seul pour l'instant{glitches}"),
+                n => format!("Connecté · {n} personnes{glitches}"),
+            }
         });
         let (note, note_color) = match connected.and_then(|s| s.audio_error()) {
             Some(e) => (format!("{e} : choisis un autre périphérique."), HANGUP),

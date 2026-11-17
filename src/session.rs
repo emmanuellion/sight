@@ -2,9 +2,10 @@
 
 use crate::*;
 use chacha20poly1305::ChaCha20Poly1305;
-use cpal::traits::{DeviceTrait, StreamTrait};
+use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{
-    BufferSize, SampleFormat, StreamConfig, SupportedBufferSize, SupportedStreamConfigRange,
+    BufferSize, DeviceId, ErrorKind, SampleFormat, StreamConfig, SupportedBufferSize,
+    SupportedStreamConfigRange,
 };
 use std::{
     collections::{HashMap, hash_map::Entry},
@@ -19,6 +20,10 @@ use std::{
 
 /// Voice gate stays open 300 ms after the last loud frame so word endings are not cut.
 const HANG_FRAMES: u32 = 30;
+/// Short, so the receive thread notices the hang-up.
+const RECV_TIMEOUT: Duration = Duration::from_millis(500);
+/// After the server forgot us: how long to try rejoining before the call is over.
+const REJOIN_FOR: Duration = Duration::from_secs(5);
 
 type Speakers = Arc<Mutex<HashMap<[u8; 8], Speaker>>>;
 
@@ -41,8 +46,11 @@ struct Shared {
     stop: AtomicBool,
     /// The server stopped answering: restarted with a new invite, or unreachable.
     lost: AtomicBool,
-    /// Last device failure (e.g. headset unplugged): that stream is dead until the device is switched.
-    audio_error: Mutex<Option<String>>,
+    /// The server forgot us (network drop) and we are rejoining: the peer list is empty meanwhile.
+    reconnecting: AtomicBool,
+    /// Last failure of the mic [0] and output [1] streams (e.g. headset unplugged): that stream
+    /// is dead until it is rebuilt.
+    failed: [Mutex<Option<String>>; 2],
 }
 
 impl Shared {
@@ -66,7 +74,8 @@ impl Shared {
             peers: Mutex::new(peers),
             stop: AtomicBool::new(false),
             lost: AtomicBool::new(false),
-            audio_error: Mutex::new(None),
+            reconnecting: AtomicBool::new(false),
+            failed: Default::default(),
         }
     }
 }
@@ -77,6 +86,9 @@ pub struct Session {
     speakers: Speakers,
     input: cpal::Stream,
     output: cpal::Stream,
+    /// Devices in use, mic [0] and output [1], so `recover` tries the dead one last.
+    devices: [Option<DeviceId>; 2],
+    next_try: [Instant; 2],
 }
 
 impl Drop for Session {
@@ -109,8 +121,7 @@ impl Session {
 
         let first_peers = join(&sock, server, &auth, Duration::from_secs(5))
             .ok_or("invitation invalide ou serveur injoignable")?;
-        // Short timeout so the receive thread notices the hang-up.
-        sock.set_read_timeout(Some(Duration::from_millis(500)))?;
+        sock.set_read_timeout(Some(RECV_TIMEOUT))?;
         let rx = sock.try_clone()?;
         let shared = Arc::new(Shared::new(sock, server, &voice, first_peers, threshold));
         let speakers = Speakers::default();
@@ -125,26 +136,67 @@ impl Session {
             speakers,
             input,
             output,
+            devices: [mic.id().ok(), out.id().ok()],
+            next_try: [Instant::now(); 2],
         })
     }
 
     /// Switches microphone mid-call; on error the previous one keeps working.
     pub fn set_mic(&mut self, mic: &cpal::Device) -> Result<(), Box<dyn Error>> {
         self.input = build_input(mic, &self.shared)?;
-        *self.shared.audio_error.lock().unwrap() = None;
+        *self.shared.failed[0].lock().unwrap() = None;
+        self.devices[0] = mic.id().ok();
         Ok(())
     }
 
     /// Switches speakers/headphones mid-call; on error the previous ones keep working.
     pub fn set_output(&mut self, out: &cpal::Device) -> Result<(), Box<dyn Error>> {
         self.output = build_output(out, &self.speakers, &self.shared)?;
-        *self.shared.audio_error.lock().unwrap() = None;
+        *self.shared.failed[1].lock().unwrap() = None;
+        self.devices[1] = out.id().ok();
         Ok(())
     }
 
-    /// Last device failure since the last successful switch, e.g. "micro : device not available".
+    /// A device failure nothing could replace yet, e.g. "micro : device not available".
     pub fn audio_error(&self) -> Option<String> {
-        self.shared.audio_error.lock().unwrap().clone()
+        let [mic, out] = &self.shared.failed;
+        mic.lock()
+            .unwrap()
+            .clone()
+            .or_else(|| out.lock().unwrap().clone())
+    }
+
+    /// Moves a dead mic (`input`) or output stream (device unplugged, driver reset…) to the system
+    /// default, else to the first other device that opens, the dead one last. Returns the device
+    /// now in use, None if nothing changed. Retried every 2 s while nothing opens, so a headset
+    /// plugged back in is picked up. Cheap when nothing failed: call it as often as the display.
+    pub fn recover(&mut self, input: bool) -> Option<cpal::Device> {
+        let side = !input as usize;
+        if self.shared.failed[side].lock().unwrap().is_none()
+            || Instant::now() < self.next_try[side]
+        {
+            return None;
+        }
+        self.next_try[side] = Instant::now() + Duration::from_secs(2);
+        let host = cpal::default_host();
+        let all = if input {
+            host.input_devices().ok()
+        } else {
+            host.output_devices().ok()
+        };
+        let mut candidates: Vec<_> = default_device(input)
+            .into_iter()
+            .chain(all.into_iter().flatten())
+            .collect();
+        let dead = self.devices[side].clone();
+        candidates.sort_by_key(|d| d.id().ok() == dead); // stable: default stays first
+        candidates.into_iter().find(|d| {
+            if input {
+                self.set_mic(d).is_ok()
+            } else {
+                self.set_output(d).is_ok()
+            }
+        })
     }
 
     pub fn take_level(&self) -> f32 {
@@ -164,6 +216,11 @@ impl Session {
         self.shared.lost.load(Relaxed)
     }
 
+    /// Rejoining after a network drop (up to 5 s): show it instead of the player count.
+    pub fn reconnecting(&self) -> bool {
+        self.shared.reconnecting.load(Relaxed)
+    }
+
     pub fn glitches(&self) -> u32 {
         self.shared.glitches.load(Relaxed)
     }
@@ -175,18 +232,37 @@ impl Session {
     }
 }
 
+/// The system's default mic (`input`) or output.
+pub fn default_device(input: bool) -> Option<cpal::Device> {
+    let host = cpal::default_host();
+    if input {
+        host.default_input_device()
+    } else {
+        host.default_output_device()
+    }
+}
+
 /// Receive thread: peer list updates from the server, voice from peers or relay.
 /// Keepalives go out from the same thread.
 fn receive(rx: UdpSocket, sh: &Shared, auth: &Key, mix: &Speakers) {
     let mut buf = [0; 1500];
     let (mut last_keepalive, mut last_peers) = (Instant::now(), Instant::now());
     while !sh.stop.load(Relaxed) {
-        // The server answers every keepalive. Silence means we are no longer a member (e.g. the
-        // invite was revoked): stop the direct traffic too, or a kicked player keeps hearing us.
+        // The server answers every keepalive. Silence means it forgot us: a network drop (Wi-Fi,
+        // phone switching to 4G…), or a revoked invite. Stop the direct traffic first, or a kicked
+        // player keeps hearing us, then rejoin with the same invite: only a revoked one fails.
         if last_peers.elapsed() > MEMBER_TIMEOUT {
             sh.peers.lock().unwrap().clear();
-            sh.lost.store(true, Relaxed);
-            return;
+            sh.reconnecting.store(true, Relaxed);
+            let rejoined = join(&rx, sh.server, auth, REJOIN_FOR);
+            sh.reconnecting.store(false, Relaxed);
+            let Some(p) = rejoined else {
+                sh.lost.store(true, Relaxed);
+                return;
+            };
+            *sh.peers.lock().unwrap() = p;
+            last_peers = Instant::now();
+            let _ = rx.set_read_timeout(Some(RECV_TIMEOUT)); // join() set its own
         }
         if last_keepalive.elapsed() >= KEEPALIVE_EVERY {
             let _ = rx.send_to(&[KEEPALIVE], sh.server);
@@ -266,7 +342,7 @@ fn build_input(mic: &cpal::Device, shared: &Arc<Shared>) -> Result<cpal::Stream,
                 });
             }
         },
-        audio_error("micro", shared.clone()),
+        audio_error(0, shared.clone()),
         None,
     )?;
     stream.play()?;
@@ -297,20 +373,25 @@ fn build_output(
                 f.fill(s.clamp(-1.0, 1.0));
             }
         },
-        audio_error("haut-parleur", shared.clone()),
+        audio_error(1, shared.clone()),
         None,
     )?;
     stream.play()?;
     Ok(stream)
 }
 
-fn audio_error(what: &'static str, shared: Arc<Shared>) -> impl FnMut(cpal::Error) {
-    move |e| {
-        if e.kind() == cpal::ErrorKind::Xrun {
+/// `side`: 0 = mic, 1 = output, as in `Shared::failed`.
+fn audio_error(side: usize, shared: Arc<Shared>) -> impl FnMut(cpal::Error) {
+    move |e| match e.kind() {
+        ErrorKind::Xrun => {
             shared.glitches.fetch_add(1, Relaxed);
-        } else {
+        }
+        // The stream keeps running: rerouted to the new default device, or no real-time priority.
+        ErrorKind::DeviceChanged | ErrorKind::RealtimeDenied => {}
+        _ => {
+            let what = ["micro", "haut-parleur"][side];
             eprintln!("\n{what} : {e}");
-            *shared.audio_error.lock().unwrap() = Some(format!("{what} : {e}"));
+            *shared.failed[side].lock().unwrap() = Some(format!("{what} : {e}"));
         }
     }
 }
@@ -357,15 +438,18 @@ impl Resampler {
     }
 }
 
-/// A member hears from the server at every keepalive; once the server goes silent (revoked
-/// invite), the client must drop its peers, or a kicked player keeps exchanging voice with us.
+/// A member hears from the server at every keepalive. When the server forgets us, the client
+/// drops its peers (a kicked player must not keep exchanging voice with us) and rejoins: that
+/// works after a network drop, and fails for good once the invite is revoked.
 #[test]
-fn silent_server_ends_the_call_and_direct_traffic() {
+fn call_survives_a_network_drop_but_not_a_revoked_invite() {
     let (auth, voice) = derive(&random());
     let server = UdpSocket::bind("127.0.0.1:0").unwrap();
-    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
-    sock.set_read_timeout(Some(Duration::from_millis(500)))
+    server
+        .set_read_timeout(Some(MEMBER_TIMEOUT + Duration::from_secs(2)))
         .unwrap();
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock.set_read_timeout(Some(RECV_TIMEOUT)).unwrap();
     let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
     let sh = Arc::new(Shared::new(
         sock.try_clone().unwrap(),
@@ -377,24 +461,58 @@ fn silent_server_ends_the_call_and_direct_traffic() {
     let t0 = Instant::now();
     let rx_sh = sh.clone();
     std::thread::spawn(move || receive(sock, &rx_sh, &auth, &Speakers::default()));
+    let mut buf = [0; 128];
+    let mut wait_for = |len: usize| loop {
+        let (n, from) = server.recv_from(&mut buf).unwrap();
+        if n == len {
+            break from; // keepalives (1 byte) are skipped
+        }
+    };
 
-    // Answer the first keepalive only, as a server would.
-    let mut buf = [0; 64];
-    let (n, client) = server.recv_from(&mut buf).unwrap();
-    assert_eq!(&buf[..n], &[KEEPALIVE]);
+    // The server never answers the keepalives, as after a network drop: the client rejoins.
+    let client = wait_for(HELLO_LEN);
+    assert!(t0.elapsed() >= MEMBER_TIMEOUT);
+    assert!(sh.peers.lock().unwrap().is_empty());
+    assert!(sh.reconnecting.load(Relaxed));
+    server.send_to(&[CHALLENGE; 33], client).unwrap();
+    wait_for(65); // JOIN
     let members = HashMap::from([(peer, Instant::now()), (client, Instant::now())]);
     send_peers(&server, &auth, &members, client);
+    while sh.peers.lock().unwrap().is_empty() {
+        assert!(t0.elapsed() < MEMBER_TIMEOUT * 2, "rejoin ignored");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!sh.lost.load(Relaxed) && !sh.reconnecting.load(Relaxed));
 
-    // That answer extends the call past the timeout counted from the start...
-    std::thread::sleep(MEMBER_TIMEOUT + Duration::from_secs(1) - t0.elapsed());
-    assert!(!sh.lost.load(Relaxed));
-    assert_eq!(*sh.peers.lock().unwrap(), vec![peer]);
-    // ...then silence ends it.
+    // Silence again, and the rejoin gets no answer (revoked invite): the call is over.
     while !sh.lost.load(Relaxed) {
-        assert!(t0.elapsed() < Duration::from_secs(12), "call never ended");
+        assert!(t0.elapsed() < Duration::from_secs(25), "call never ended");
         std::thread::sleep(Duration::from_millis(100));
     }
+    assert!(t0.elapsed() >= MEMBER_TIMEOUT * 2 + REJOIN_FOR);
     assert!(sh.peers.lock().unwrap().is_empty());
+}
+
+/// Only a dead stream may trigger a device switch: notices that the stream survives must not,
+/// or `recover` rebuilds it over and over (Android reports RealtimeDenied at every start).
+#[test]
+fn only_dead_streams_count_as_failures() {
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = sock.local_addr().unwrap();
+    let sh = Arc::new(Shared::new(sock, addr, &random(), vec![], 0.01));
+    let mut mic = audio_error(0, sh.clone());
+    for kind in [
+        ErrorKind::DeviceChanged,
+        ErrorKind::RealtimeDenied,
+        ErrorKind::Xrun,
+    ] {
+        mic(kind.into());
+    }
+    assert_eq!(sh.glitches.load(Relaxed), 1);
+    assert!(sh.failed.iter().all(|f| f.lock().unwrap().is_none()));
+    mic(ErrorKind::DeviceNotAvailable.into());
+    assert!(sh.failed[0].lock().unwrap().is_some());
+    assert!(sh.failed[1].lock().unwrap().is_none());
 }
 
 #[test]
@@ -407,6 +525,6 @@ fn resampler_outputs_48k() {
         };
         let mut n = 0;
         (0..rate).for_each(|_| rs.push(1.0, |_| n += 1));
-        assert!((n as i32 - RATE as i32).abs() <= 2, "{rate} Hz -> {n}");
+        assert!((n - RATE as i32).abs() <= 2, "{rate} Hz -> {n}");
     }
 }

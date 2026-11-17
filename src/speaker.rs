@@ -20,6 +20,8 @@ pub struct Speaker {
     decoder: opus::Decoder,
     slots: [Slot; SLOTS],
     next: Option<u32>, // None = idle, resync on the next packet
+    /// Highest sequence number received: anything a whole buffer older is a replay.
+    newest: Option<u32>,
     playing: bool,
     pub target: usize,
     concealed: u32,
@@ -41,6 +43,7 @@ impl Speaker {
                 data: [0; MAX_OPUS],
             }; SLOTS],
             next: None,
+            newest: None,
             playing: false,
             target: 1,
             concealed: 0,
@@ -58,11 +61,23 @@ impl Speaker {
         if self.slots[slot].seen == Some(seq) || opus.len() > MAX_OPUS {
             return; // the copy from the other path already arrived
         }
+        // Encryption proves a packet belongs to the call, not that it is new: someone on the
+        // network could record packets and send them again, to replay old words or inflate the
+        // buffer. Those within the window are caught as duplicates just above, older ones here.
+        match self.newest {
+            Some(m) if seq.wrapping_sub(m) as i32 <= -(SLOTS as i32) => return,
+            Some(m) if (seq.wrapping_sub(m) as i32) < 0 => {}
+            _ => self.newest = Some(seq),
+        }
         match self.next {
             Some(n) if (seq.wrapping_sub(n) as i32) < 0 => {
                 // Arrived after we concealed it: the network jitters more than our buffer.
                 self.target = (self.target + 1).min(MAX_TARGET);
                 self.calm = 0;
+                // Marked as seen (nothing to play) so a replayed copy is a duplicate, not another
+                // late packet. The slot holds nothing newer: that would have made this one too old.
+                self.slots[slot].seen = Some(seq);
+                self.slots[slot].len = 0;
                 return;
             }
             Some(n) if seq.wrapping_sub(n) < SLOTS as u32 => {}
@@ -82,7 +97,8 @@ impl Speaker {
     /// Adds this speaker's audio to `out` (mono, 48 kHz).
     pub fn mix_into(&mut self, out: &mut [f32]) {
         for o in out {
-            if self.pos == self.avail && !self.next_frame() {
+            // `>=`: a frame that decoded to nothing (avail 0) must not be read past its end.
+            if self.pos >= self.avail && !self.next_frame() {
                 return;
             }
             *o += self.pcm[self.pos];
@@ -128,7 +144,8 @@ impl Speaker {
                 .decoder
                 .decode_float(&s.data[..s.len], &mut self.pcm, false);
             s.len = 0;
-            r
+            // Undecodable (e.g. a 20 ms frame from another version): concealed like a lost one.
+            r.or_else(|_| self.decoder.decode_float(&[], &mut self.pcm, false))
         } else if self.has_after(n) || self.concealed < 3 {
             // Lost or late: Opus synthesizes the missing 10 ms now instead of leaving a hole.
             self.concealed += 1;
@@ -162,7 +179,10 @@ mod tests {
         (0..count)
             .map(|k| {
                 let f: Vec<f32> = (0..FRAME)
-                    .map(|i| ((k * FRAME + i) as f32 * 440.0 * 6.283 / RATE as f32).sin() * 0.5)
+                    .map(|i| {
+                        ((k * FRAME + i) as f32 * 440.0 * std::f32::consts::TAU / RATE as f32).sin()
+                            * 0.5
+                    })
                     .collect();
                 let mut out = [0; MAX_OPUS];
                 let n = enc.encode_float(&f, &mut out).unwrap();
@@ -202,5 +222,77 @@ mod tests {
         sp.push(3, &p[3]);
         sp.push(4, &p[4]);
         assert!(pull(&mut sp) > 0.0);
+    }
+
+    fn depth(sp: &Speaker) -> usize {
+        let n = sp.next.unwrap();
+        (0..SLOTS as u32)
+            .filter(|&i| sp.has(n.wrapping_add(i)))
+            .count()
+    }
+
+    /// Latency must come back down once the network is calm: target 1 packet, no idle slack.
+    #[test]
+    fn jitter_buffer_shrinks_back() {
+        let p = tone(10);
+        let mut sp = Speaker::new().unwrap();
+        // One late packet: the buffer grows to 2 packets (see the test above).
+        sp.push(0, &p[0]);
+        pull(&mut sp);
+        sp.push(2, &p[2]);
+        pull(&mut sp);
+        sp.push(1, &p[1]);
+        assert_eq!(sp.target, 2);
+        // Then 2 extra packets of slack, and 6 s of steady arrival, one packet per frame played.
+        sp.push(3, &p[3]);
+        sp.push(4, &p[4]);
+        for seq in 5..605 {
+            sp.push(seq, &p[seq as usize % 10]);
+            assert!(pull(&mut sp) > 0.0, "gap at {seq}");
+        }
+        assert_eq!(sp.target, 1);
+        assert_eq!(depth(&sp), 0, "unneeded slack kept");
+    }
+
+    /// A packet the decoder rejects (here 20 ms, too big for our 10 ms frames) is concealed,
+    /// instead of reading past the decoded audio and crashing the audio thread.
+    #[test]
+    fn undecodable_packet_is_concealed() {
+        let mut enc =
+            opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::LowDelay).unwrap();
+        let mut big = [0; MAX_OPUS];
+        let n = enc.encode_float(&[0.1; 2 * FRAME], &mut big).unwrap();
+        let p = tone(3);
+        let mut sp = Speaker::new().unwrap();
+        sp.push(0, &big[..n]);
+        sp.push(1, &p[1]);
+        pull(&mut sp);
+        assert!(pull(&mut sp) > 0.0); // the next packet plays normally
+    }
+
+    #[test]
+    fn replayed_packets_are_ignored() {
+        let p = tone(10);
+        let mut sp = Speaker::new().unwrap();
+        sp.push(40, &p[0]);
+        pull(&mut sp);
+        // 41 arrives late once (buffer grows), then sent again and again: counted once.
+        sp.push(42, &p[2]);
+        pull(&mut sp);
+        for _ in 0..7 {
+            sp.push(41, &p[1]);
+        }
+        assert_eq!(sp.target, 2);
+        // A recorded old packet sent again while the speaker talks: not taken for a late one.
+        sp.push(5, &p[1]);
+        assert_eq!(sp.target, 2);
+        // Nor replayed once the speaker went quiet.
+        for _ in 0..5 {
+            pull(&mut sp);
+        }
+        assert!(sp.next.is_none());
+        sp.push(6, &p[2]);
+        assert_eq!(pull(&mut sp), 0.0);
+        assert!(sp.next.is_none());
     }
 }

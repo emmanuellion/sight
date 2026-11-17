@@ -33,5 +33,11 @@ final class Voix {
     /** The server stopped answering (new invite or unreachable): the call is over. */
     static native boolean lost();
 
+    /** Rejoining after a network drop (up to 5 s). */
+    static native boolean reconnecting();
+
+    /** A dead mic or output stream moved to another device: its id (-1 = automatic), else -2. */
+    static native int recover(boolean input);
+
     static native void setThreshold(float threshold);
 }

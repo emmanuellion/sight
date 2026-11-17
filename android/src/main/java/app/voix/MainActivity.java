@@ -51,12 +51,15 @@ public class MainActivity extends Activity {
                 setStatus("Le serveur ne répond plus (nouvelle invitation ?)", R.color.hangup);
                 return;
             }
+            recovered(true);
+            recovered(false);
             boolean talking = Voix.talking();
             meter.show(Voix.level(), threshold(), talking);
             state.setText(talking ? "● voix envoyée" : "○ silence");
             state.setTextColor(getColor(talking ? R.color.voice : R.color.muted));
             int n = Voix.players();
-            setStatus(n <= 1 ? "Connecté · seul pour l’instant" : "Connecté · " + n + " personnes", R.color.muted);
+            if (Voix.reconnecting()) setStatus("Reconnexion…", R.color.muted);
+            else setStatus(n <= 1 ? "Connecté · seul pour l’instant" : "Connecté · " + n + " personnes", R.color.muted);
             ui.postDelayed(this, 50);
         }
     };
@@ -181,6 +184,19 @@ public class MainActivity extends Activity {
             case AudioDeviceInfo.TYPE_BLUETOOTH_A2DP: return "Bluetooth : " + d.getProductName();
             default: return null;
         }
+    }
+
+    /** The call moved a dead stream (e.g. a USB headset that crashed) to another device: show it. */
+    private void recovered(boolean input) {
+        int id = Voix.recover(input);
+        if (id == -2) return;
+        if (input) mic = id;
+        else out = id; // before the selection, so its listener does not rebuild the stream again
+        Spinner list = input ? micList : outList;
+        int pos = Math.max(0, (input ? micIds : outIds).indexOf(id));
+        list.setSelection(pos);
+        String what = input ? "Micro" : "Sortie audio";
+        Toast.makeText(this, what + " indisponible : passage sur " + list.getItemAtPosition(pos), Toast.LENGTH_LONG).show();
     }
 
     private void use(boolean input, int id, boolean force) {

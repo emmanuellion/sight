@@ -2,7 +2,7 @@
 //! Les périphériques sont désignés par leur id Android (`AudioDeviceInfo.getId()`),
 //! -1 = automatique : Android route alors tout seul vers le casque branché.
 
-use cpal::traits::HostTrait;
+use cpal::traits::{DeviceTrait, HostTrait};
 use jni::{
     EnvUnowned,
     objects::{JClass, JObject, JString},
@@ -22,13 +22,10 @@ fn session<T>(f: impl FnOnce(&mut Session) -> T) -> Option<T> {
 }
 
 fn device(id: jint, input: bool) -> Result<cpal::Device, Box<dyn Error>> {
-    let host = cpal::default_host();
-    let dev = if id < 0 && input {
-        host.default_input_device()
-    } else if id < 0 {
-        host.default_output_device()
+    let dev = if id < 0 {
+        voix::default_device(input)
     } else {
-        host.device_by_id(&format!("aaudio:{id}").parse()?)
+        cpal::default_host().device_by_id(&format!("aaudio:{id}").parse()?)
     };
     Ok(dev.ok_or("périphérique audio débranché")?)
 }
@@ -132,9 +129,29 @@ pub extern "system" fn Java_app_voix_Voix_players(_: EnvUnowned, _: JClass) -> j
 }
 
 /// The server stopped answering (new invite or unreachable): the call is over.
+/// Rejoining after a network drop: the player count is meaningless meanwhile.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_voix_Voix_reconnecting(_: EnvUnowned, _: JClass) -> jboolean {
+    session(|s| s.reconnecting()).unwrap_or(false)
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_voix_Voix_lost(_: EnvUnowned, _: JClass) -> jboolean {
     session(|s| s.lost()).unwrap_or(false)
+}
+
+/// After a device failure the session moves to another device: its Android id (-1 = automatic),
+/// or -2 if nothing changed. Call it at every poll.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_voix_Voix_recover(
+    _: EnvUnowned,
+    _: JClass,
+    input: jboolean,
+) -> jint {
+    session(|s| s.recover(input))
+        .flatten()
+        .and_then(|d| d.id().ok()?.id().parse().ok())
+        .unwrap_or(-2)
 }
 
 #[unsafe(no_mangle)]

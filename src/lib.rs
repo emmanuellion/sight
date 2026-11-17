@@ -15,7 +15,7 @@ pub use speaker::Speaker;
 #[cfg(feature = "client")]
 mod session;
 #[cfg(feature = "client")]
-pub use session::Session;
+pub use session::{Session, default_device};
 
 use std::{
     collections::HashMap,
@@ -309,6 +309,23 @@ mod tests {
         *bad.last_mut().unwrap() ^= 1;
         assert_eq!(open_voice(&c, &mut bad), None);
         assert_eq!(open_voice(&cipher(&random()), &mut pkt.clone()), None);
+    }
+
+    /// Clients send their voice to every address in this list: a forged one would turn them into
+    /// a traffic flood towards any machine.
+    #[test]
+    fn peer_list_is_authenticated() {
+        let auth = random();
+        let body = b"1.2.3.4:5000\n";
+        let pkt = [&[PEERS][..], body, mac(&auth, body).as_bytes()].concat();
+        assert_eq!(
+            parse_peers(&auth, &pkt),
+            Some(vec!["1.2.3.4:5000".parse().unwrap()])
+        );
+        let mut forged = pkt.clone();
+        forged[1] = b'9';
+        assert_eq!(parse_peers(&auth, &forged), None);
+        assert_eq!(parse_peers(&random(), &pkt), None);
     }
 
     #[test]

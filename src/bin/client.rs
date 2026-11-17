@@ -64,6 +64,14 @@ fn run(lines: &Receiver<String>) -> Result<(), Box<dyn Error>> {
             println!();
             return Err("le serveur ne répond plus (nouvelle invitation ?) : relance avec l'invitation actuelle".into());
         }
+        if let Some(d) = s.recover(true) {
+            println!("\nMicro indisponible : passage sur {d}.");
+            mic_id = d.id().ok();
+        }
+        if let Some(d) = s.recover(false) {
+            println!("\nSortie audio indisponible : passage sur {d}.");
+            out_id = d.id().ok();
+        }
         if let Ok(cmd) = lines.try_recv() {
             let switched = match cmd.trim() {
                 "m" => choose(
@@ -103,7 +111,7 @@ fn run(lines: &Receiver<String>) -> Result<(), Box<dyn Error>> {
                 s.take_level(),
                 threshold,
                 s.talking(),
-                s.players(),
+                (!s.reconnecting()).then(|| s.players()),
                 s.glitches()
             )
         );
@@ -151,7 +159,8 @@ fn choose(
 }
 
 /// Status line: mic level on a -60..0 dB bar, `|` marks the voice gate threshold.
-fn meter(rms: f32, threshold: f32, talking: bool, players: usize, glitches: u32) -> String {
+/// `players` is None while rejoining after a network drop.
+fn meter(rms: f32, threshold: f32, talking: bool, players: Option<usize>, glitches: u32) -> String {
     const W: usize = 30;
     let pos = |x: f32| (level_pos(x) * W as f32) as usize;
     let (n, t) = (pos(rms), pos(threshold).min(W - 1));
@@ -167,10 +176,10 @@ fn meter(rms: f32, threshold: f32, talking: bool, players: usize, glitches: u32)
     } else {
         "○ silence     "
     };
-    let who = if players == 1 {
-        "seul connecté".to_string()
-    } else {
-        format!("{players} connectés")
+    let who = match players {
+        None => "reconnexion…".to_string(),
+        Some(1) => "seul connecté".to_string(),
+        Some(n) => format!("{n} connectés"),
     };
     let glitch = if glitches > 0 {
         format!("  coupures : {glitches}")
@@ -182,11 +191,12 @@ fn meter(rms: f32, threshold: f32, talking: bool, players: usize, glitches: u32)
 
 #[test]
 fn meter_scales_level() {
-    let silent = meter(0.0, 0.01, false, 1, 0);
+    let silent = meter(0.0, 0.01, false, Some(1), 0);
     assert!(!silent.contains('█') && silent.contains('|') && silent.contains("silence"));
     assert!(silent.contains("seul connecté"));
-    let loud = meter(1.0, 0.01, true, 3, 2);
+    let loud = meter(1.0, 0.01, true, Some(3), 2);
     assert_eq!(loud.matches('█').count(), 29); // full bar minus the threshold mark
     assert!(loud.contains("voix envoyée") && loud.contains("3 connectés"));
     assert!(loud.contains("coupures : 2"));
+    assert!(meter(0.0, 0.01, false, None, 0).contains("reconnexion"));
 }

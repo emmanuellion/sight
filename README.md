@@ -84,7 +84,9 @@ cargo run --release --bin client -- <invitation>
 
 1. Copier l'invitation reçue, puis **Coller**. Seule l'adresse s'affiche, jamais la clé.
 2. **Rejoindre**.
-3. Choisir le micro et la sortie dans les listes, même pendant l'appel.
+3. Choisir le micro et la sortie dans les listes, même pendant l'appel. Si l'un d'eux lâche
+   (casque débranché, pilote planté), voix passe tout seul sur celui du système, sinon sur le
+   suivant qui marche, et l'affiche. Partout, y compris dans la version terminal.
 
 La barre du micro montre votre niveau. Le **trait blanc** est le seuil au-delà duquel la voix est
 envoyée : `−` et `+` le règlent (un curseur sur Android). L'appli retient l'invitation et le seuil,
@@ -200,6 +202,11 @@ cd android && ./gradlew assembleDebug   # → build/outputs/apk/debug/voix-debug
 - UDP, codec Opus en trames de 10 ms.
 - Chaque paquet part à la fois en direct vers les autres joueurs et vers le serveur : le premier
   arrivé est joué, le chemin le plus rapide gagne toujours.
+- Coupure réseau (Wi-Fi qui décroche, téléphone qui passe en 4G) : après 6 s sans nouvelles du
+  serveur, le client rejoint l'appel tout seul avec la même invitation. Une coupure d'une dizaine
+  de secondes ne fait donc pas raccrocher (l'appli affiche « Reconnexion… »). Une invitation révoquée, elle, échoue et l'appel se termine.
+- Les paquets de voix rejoués (enregistrés puis renvoyés par un tiers) sont ignorés pendant l'appel.
+  Changer d'invitation (`sudo voix-invite`) rend aussi inutilisables les appels enregistrés avant.
 - Côté réception, une file d'attente adaptative absorbe les variations du réseau : 10 ms au départ,
   plus si des paquets arrivent en retard.
 - Le code de l'appel (`src/session.rs`) est commun à la version terminal, à l'appli de bureau et à
