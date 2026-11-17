@@ -1,50 +1,129 @@
 # voix
 
-Chat vocal pour jouer en ligne : UDP, Opus 10 ms, pair-à-pair avec relais de secours,
-chiffré de bout en bout, accessible uniquement sur invitation.
+**Le chat vocal privé pour jouer en ligne : rapide, chiffré, sur invitation.**
 
-## Joueurs
+voix relie les joueurs directement entre eux quand c'est possible, et passe par votre propre serveur
+sinon. La voix est chiffrée de bout en bout : même le serveur ne peut pas l'écouter. Pas de compte,
+pas d'entreprise entre vous : une invitation suffit.
 
-Deux versions pour PC et Mac, aussi rapides l'une que l'autre pour la voix (même code d'appel) :
-- **l'appli** (`voix.exe`, `voix.dmg`) : une fenêtre, plus confortable, un peu plus gourmande ;
-- **la version terminal** (`voix-terminal.exe`, `voix-terminal.dmg`) : minimale, dans une console.
+| | voix | Discord |
+|---|---|---|
+| Latence mesurée (bouche → oreille, via Internet) | **92 ms** | 225 ms |
+| Chiffrement de bout en bout | ✅ | ✅ |
+| Compte nécessaire | Non | Oui |
+| Serveur | Le vôtre | Celui de Discord |
 
-**Windows** : télécharger `voix.exe` ou `voix-terminal.exe` (page *Releases*), double-cliquer.
-Au premier lancement :
-- SmartScreen → « Informations complémentaires » → « Exécuter quand même » ;
-- pare-feu → « Autoriser » (sinon pas de pair-à-pair : la voix passe par le serveur, un peu plus lentement).
+→ Détails et méthode : [LATENCE.md](LATENCE.md)
 
-**macOS** (Apple Silicon et Intel, macOS 11+) : télécharger `voix.dmg` ou `voix-terminal.dmg`
-(page *Releases*), l'ouvrir et glisser l'appli dans Applications, puis la lancer depuis Applications
-(`voix-terminal` s'ouvre dans le Terminal). Au premier lancement :
-- macOS refuse (application non signée) → Réglages Système → Confidentialité et sécurité →
-  « Ouvrir quand même », puis relancer ;
-- accès au micro demandé (pour `voix`, ou pour le Terminal avec `voix-terminal`) → « Autoriser ».
+> [!IMPORTANT]
+> **Casque obligatoire** : voix n'a pas d'annulation d'écho, c'est ce qui la rend si rapide.
 
-**Linux** : `sudo apt install cmake libasound2-dev`, puis `cargo run --release --bin client -- <invitation>`.
+---
 
-**Android** (8.0+) : télécharger `voix.apk` (page *Releases*) sur le téléphone et l'ouvrir ;
-autoriser l'installation depuis le navigateur si Android le demande. Coller l'invitation,
-« Rejoindre », autoriser le micro. Le micro et l'écoute se choisissent dans leurs listes, même
-pendant l'appel (« Automatique » suit le casque branché). L'invitation et le seuil sont retenus.
-L'écran reste allumé pendant l'appel : Android coupe le micro des applis en arrière-plan. Pour
-installer une nouvelle version, désinstaller d'abord l'ancienne (chaque version est signée avec
-une clé différente).
+## Télécharger
 
-**L'appli (PC/Mac)** : « Coller » prend l'invitation copiée (la clé n'est jamais affichée),
-« Rejoindre ». Micro et sortie se choisissent dans leurs listes, même pendant l'appel ; `−`/`+`
-règlent le seuil au-delà duquel la voix est envoyée (le trait blanc sur la barre du micro).
-L'invitation, le seuil et les périphériques sont retenus.
+Tout est sur la page [**Releases**](../../releases/latest).
 
-**La version terminal** : au lancement, choisir le micro et la sortie audio par leur numéro (Entrée = périphérique
-par défaut). Ensuite, une ligne montre en permanence le niveau du micro, avec `|` pour le seuil
-au-delà duquel la voix est envoyée (« ● voix envoyée »), et le nombre de connectés. Pendant
-l'appel, `m` puis Entrée change de micro, `s` puis Entrée change de sortie.
+| Plateforme | Appli (fenêtre) | Version terminal (minimale) |
+|---|---|---|
+| Windows | `voix.exe` | `voix-terminal.exe` |
+| macOS 11+ (Apple Silicon et Intel) | `voix.dmg` | `voix-terminal.dmg` |
+| Android 8+ | `voix.apk` | — |
 
-Casque obligatoire (pas d'annulation d'écho). Si le micro coupe ou laisse passer le bruit,
-ajuster le seuil (version terminal : `voix-terminal.exe <invitation> 0.02`, défaut 0.01).
+L'appli et la version terminal sont **aussi rapides l'une que l'autre** : la voix passe par le même
+code. L'appli est simplement plus confortable.
 
-## Serveur (VPS Linux)
+### Premier lancement
+
+<details>
+<summary><b>Windows</b></summary>
+
+1. Double-cliquer sur le `.exe`.
+2. SmartScreen s'affiche → **Informations complémentaires** → **Exécuter quand même**.
+3. Le pare-feu demande l'accès → **Autoriser**. Sinon la voix passe toujours par le serveur, un peu
+   plus lentement.
+
+</details>
+
+<details>
+<summary><b>macOS</b></summary>
+
+1. Ouvrir le `.dmg` et glisser l'appli dans **Applications**, puis la lancer depuis Applications.
+2. macOS refuse (appli non signée) → **Réglages Système** → **Confidentialité et sécurité** →
+   **Ouvrir quand même**, puis relancer.
+3. Accès au micro demandé → **Autoriser**. La version terminal s'ouvre dans le Terminal, c'est donc
+   le Terminal qui demande le micro.
+
+</details>
+
+<details>
+<summary><b>Android</b></summary>
+
+1. Télécharger `voix.apk` sur le téléphone et l'ouvrir. Autoriser l'installation depuis le
+   navigateur si Android le demande.
+2. Pour une nouvelle version, **désinstaller d'abord l'ancienne** : chaque version est signée avec
+   une clé différente.
+
+</details>
+
+<details>
+<summary><b>Linux</b> (version terminal, à compiler)</summary>
+
+```sh
+sudo apt install cmake libasound2-dev
+cargo run --release --bin client -- <invitation>
+```
+
+</details>
+
+---
+
+## Utiliser voix
+
+### L'appli (PC, Mac, Android)
+
+1. Copier l'invitation reçue, puis **Coller**. Seule l'adresse s'affiche, jamais la clé.
+2. **Rejoindre**.
+3. Choisir le micro et la sortie dans les listes, même pendant l'appel.
+
+La barre du micro montre votre niveau. Le **trait blanc** est le seuil au-delà duquel la voix est
+envoyée : `−` et `+` le règlent (un curseur sur Android). L'appli retient l'invitation et le seuil,
+ainsi que les périphériques sur PC et Mac.
+
+Sur Android, **Automatique** suit le casque branché, et l'écran reste allumé pendant l'appel (Android
+coupe le micro des applis en arrière-plan).
+
+### La version terminal
+
+- Au lancement, coller l'invitation, puis choisir le micro et la sortie par leur numéro (**Entrée** =
+  périphérique par défaut).
+- Une ligne montre en permanence le niveau du micro, le seuil (`|`), si la voix part
+  (« ● voix envoyée ») et le nombre de connectés.
+- Pendant l'appel : `m` + Entrée change de micro, `s` + Entrée change de sortie.
+- Seuil personnalisé : `voix-terminal <invitation> 0.02` (défaut `0.01`).
+
+> [!TIP]
+> Le micro coupe vos mots ? Baissez le seuil. Il laisse passer le bruit ? Montez-le.
+
+---
+
+## Sécurité
+
+- **L'invitation est la clé.** Elle contient un secret de 256 bits : sans elle, impossible d'entrer ou
+  d'écouter. Envoyez-la en privé.
+- **Chiffrement de bout en bout** (ChaCha20-Poly1305). Le serveur relaie la voix sans pouvoir la lire.
+- **Qui est là ?** Le nombre de connectés est toujours affiché : une personne en trop se voit tout
+  de suite.
+- **Exclure quelqu'un** : `sudo voix-invite` sur le serveur. Tout le monde est coupé, y compris en
+  liaison directe, et revient avec la nouvelle invitation.
+
+> [!WARNING]
+> L'invitation reste lisible dans le journal système du VPS : toute personne ayant un accès
+> administrateur au VPS peut la lire.
+
+---
+
+## Héberger le serveur (VPS Linux)
 
 ```sh
 # 1. Outils (Debian/Ubuntu)
@@ -72,22 +151,37 @@ WantedBy=multi-user.target
 UNIT
 sudo systemctl enable --now voix
 
-# 4. Ouvrir le port UDP (et aussi dans le pare-feu de l'hébergeur s'il en a un)
+# 4. Ouvrir le port UDP (et dans le pare-feu de l'hébergeur s'il en a un)
 sudo ufw allow 4000/udp
 
-# 5. Commande pour créer une invitation
+# 5. Créer une invitation
 sudo install -m 755 voix-invite /usr/local/bin/
 sudo voix-invite
 ```
 
-`sudo voix-invite` crée une nouvelle invitation, l'affiche et invalide l'ancienne : les joueurs
-connectés sont coupés et reviennent avec la nouvelle (la clé de l'invitation chiffre aussi la voix).
-Un redémarrage du VPS crée aussi une nouvelle invitation : relancer `sudo voix-invite` pour la voir.
+| Commande | Effet |
+|---|---|
+| `sudo voix-invite` | Nouvelle invitation. L'ancienne ne marche plus, les joueurs reviennent avec la nouvelle. |
+| Redémarrage du VPS | Crée aussi une nouvelle invitation : `sudo voix-invite` pour la voir. |
+| Mise à jour | `git pull && cargo build --release --bin serveur --no-default-features`, recopier le binaire, puis `sudo systemctl restart voix`. |
 
-Mise à jour : `git pull && cargo build --release --bin serveur --no-default-features`,
-puis recopier le binaire et `sudo systemctl restart voix`.
+---
 
-## Compiler l'appli Android
+## Développer
+
+```sh
+cargo test --release                                      # tests
+cargo run --release --bin client -- <invitation>          # version terminal
+cargo run --release --bin app --features app              # appli de bureau (GPUI)
+cargo run --release --bin serveur -- 127.0.0.1:4000       # serveur local
+cargo run --release --example latence                     # mesure de latence (LATENCE.md)
+```
+
+**Publier une version** : pousser un tag `v*` (par exemple `git tag v0.5.0 && git push origin v0.5.0`).
+La CI compile et publie les 5 fichiers de la release.
+
+<details>
+<summary><b>Compiler l'appli Android à la main</b></summary>
 
 SDK Android, NDK et JDK 17+ installés, puis :
 
@@ -97,3 +191,18 @@ cargo install cargo-ndk
 cargo ndk -P 26 -t arm64-v8a -t x86_64 -o android/src/main/jniLibs build --release -p voix-android
 cd android && ./gradlew assembleDebug   # → build/outputs/apk/debug/voix-debug.apk
 ```
+
+</details>
+
+<details>
+<summary><b>Comment ça marche</b></summary>
+
+- UDP, codec Opus en trames de 10 ms.
+- Chaque paquet part à la fois en direct vers les autres joueurs et vers le serveur : le premier
+  arrivé est joué, le chemin le plus rapide gagne toujours.
+- Côté réception, une file d'attente adaptative absorbe les variations du réseau : 10 ms au départ,
+  plus si des paquets arrivent en retard.
+- Le code de l'appel (`src/session.rs`) est commun à la version terminal, à l'appli de bureau et à
+  Android.
+
+</details>
