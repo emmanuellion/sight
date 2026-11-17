@@ -8,8 +8,9 @@ use cpal::{
     SupportedStreamConfigRange,
 };
 use nnnoiseless::DenoiseState;
+use sonora::{AudioProcessing, config::EchoCanceller};
 use std::{
-    collections::{HashMap, hash_map::Entry},
+    collections::{HashMap, VecDeque, hash_map::Entry},
     error::Error,
     net::{SocketAddr, ToSocketAddrs, UdpSocket},
     sync::{
@@ -25,8 +26,33 @@ const HANG_FRAMES: u32 = 30;
 const RECV_TIMEOUT: Duration = Duration::from_millis(500);
 /// After the server forgot us: how long to try rejoining before the call is over.
 const REJOIN_FOR: Duration = Duration::from_secs(5);
+/// Sequence numbers with this bit carry presence (name, mute state), not voice. Voice numbers
+/// would only reach it after 248 days of talking.
+const PRESENCE: u32 = 1 << 31;
+/// Someone shows as talking while their voice arrived this recently.
+const TALK_SHOWN: Duration = Duration::from_millis(200);
 
 type Speakers = Arc<Mutex<HashMap<[u8; 8], Speaker>>>;
+
+/// Another player, as last heard: their presence every 2 s, their voice as it comes.
+struct Member {
+    name: String,
+    muted: bool,
+    deafened: bool,
+    seen: Instant,
+    spoke: Option<Instant>,
+}
+
+/// One row of the participant list (and of the overlay).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Person {
+    /// Empty until their name arrives (within 2 s).
+    pub name: String,
+    pub talking: bool,
+    pub muted: bool,
+    pub deafened: bool,
+    pub me: bool,
+}
 
 /// What the audio callbacks and the network thread share. It outlives a device switch,
 /// so the packet sequence continues and other players hear no gap.
@@ -35,6 +61,9 @@ struct Shared {
     server: SocketAddr,
     cipher: ChaCha20Poly1305,
     id: [u8; 8],
+    /// Shown to the others, sent with our presence.
+    name: String,
+    members: Mutex<HashMap<[u8; 8], Member>>,
     seq: AtomicU32,
     /// Loudest frame RMS since the last `take_level`, as f32 bits (non-negative floats order like their bits).
     level: AtomicU32,
@@ -53,6 +82,12 @@ struct Shared {
     lost: AtomicBool,
     /// The server forgot us (network drop) and we are rejoining: the peer list is empty meanwhile.
     reconnecting: AtomicBool,
+    /// Mic processing, each one a latency cost: noise reduction (+10 ms, on by default) and
+    /// echo cancellation (+8 ms, for speakers without a headset, off by default).
+    denoise: AtomicBool,
+    unecho: AtomicBool,
+    /// What the speakers played (mono, 48 kHz) while echo cancellation is on, for the mic side.
+    far: Mutex<VecDeque<f32>>,
     /// Last failure of the mic [0] and output [1] streams (e.g. headset unplugged): that stream
     /// is dead until it is rebuilt.
     failed: [Mutex<Option<String>>; 2],
@@ -63,6 +98,7 @@ impl Shared {
         sock: UdpSocket,
         server: SocketAddr,
         voice: &Key,
+        name: String,
         peers: Vec<SocketAddr>,
         threshold: f32,
     ) -> Shared {
@@ -71,6 +107,8 @@ impl Shared {
             server,
             cipher: cipher(voice),
             id: random(),
+            name,
+            members: Mutex::default(),
             seq: AtomicU32::new(0),
             level: AtomicU32::new(0),
             threshold: AtomicU32::new(threshold.to_bits()),
@@ -83,6 +121,9 @@ impl Shared {
             lost: AtomicBool::new(false),
             reconnecting: AtomicBool::new(false),
             failed: Default::default(),
+            denoise: AtomicBool::new(true),
+            unecho: AtomicBool::new(false),
+            far: Mutex::new(VecDeque::with_capacity(RATE as usize)),
         }
     }
 }
@@ -105,14 +146,17 @@ impl Drop for Session {
 }
 
 impl Session {
+    /// `name`: shown to the others (see `clean_name`), required.
     pub fn start(
         invite: &str,
+        name: &str,
         mic: &cpal::Device,
         out: &cpal::Device,
         threshold: f32,
     ) -> Result<Session, Box<dyn Error>> {
         let (server, secret) =
             parse_invite(invite).ok_or("invitation mal formée (attendu : ip:port/clé)")?;
+        let name = clean_name(name).ok_or("choisis d'abord un nom")?;
         let (auth, voice) = derive(&secret);
         let server: SocketAddr = server
             .to_socket_addrs()
@@ -130,7 +174,14 @@ impl Session {
             .ok_or("invitation invalide ou serveur injoignable")?;
         sock.set_read_timeout(Some(RECV_TIMEOUT))?;
         let rx = sock.try_clone()?;
-        let shared = Arc::new(Shared::new(sock, server, &voice, first_peers, threshold));
+        let shared = Arc::new(Shared::new(
+            sock,
+            server,
+            &voice,
+            name,
+            first_peers,
+            threshold,
+        ));
         let speakers = Speakers::default();
         let input = build_input(mic, &shared)?;
         let output = build_output(out, &speakers, &shared)?;
@@ -223,6 +274,24 @@ impl Session {
         self.shared.muted.load(Relaxed)
     }
 
+    /// Noise reduction (RNNoise): removes fans, hum, street… at the cost of 10 ms. On by default.
+    pub fn set_noise_reduction(&self, on: bool) {
+        self.shared.denoise.store(on, Relaxed);
+    }
+
+    pub fn noise_reduction(&self) -> bool {
+        self.shared.denoise.load(Relaxed)
+    }
+
+    /// Echo cancellation (AEC3), for speakers instead of a headset: 8 ms. Off by default.
+    pub fn set_echo_cancellation(&self, on: bool) {
+        self.shared.unecho.store(on, Relaxed);
+    }
+
+    pub fn echo_cancellation(&self) -> bool {
+        self.shared.unecho.load(Relaxed)
+    }
+
     /// Hearing the others on/off. Lasts until hang-up, across device switches.
     pub fn set_deafened(&self, on: bool) {
         self.shared.deafened.store(on, Relaxed);
@@ -255,6 +324,84 @@ impl Session {
     pub fn players(&self) -> usize {
         self.shared.peers.lock().unwrap().len() + 1
     }
+
+    /// Everyone in the call: us first, then the others by name. A newcomer shows up with their
+    /// first presence (within 2 s), and goes 6 s after they stop sending anything.
+    pub fn people(&self) -> Vec<Person> {
+        let me = Person {
+            name: self.shared.name.clone(),
+            talking: self.talking(),
+            muted: self.muted(),
+            deafened: self.deafened(),
+            me: true,
+        };
+        std::iter::once(me).chain(self.shared.others()).collect()
+    }
+}
+
+impl Shared {
+    fn others(&self) -> Vec<Person> {
+        let mut others: Vec<Person> = (self.members.lock().unwrap().values())
+            .map(|m| Person {
+                name: m.name.clone(),
+                talking: m.spoke.is_some_and(|t| t.elapsed() < TALK_SHOWN),
+                muted: m.muted,
+                deafened: m.deafened,
+                me: false,
+            })
+            .collect();
+        others.sort_by(|a, b| a.name.cmp(&b.name));
+        others
+    }
+
+    /// Our name and mute state, to the relay and to each peer, sealed like voice: the server
+    /// relays it without reading it.
+    fn send_presence(&self, sock: &UdpSocket, seq: u32) {
+        let name = self.name.as_bytes(); // NAME_MAX characters, up to 4 bytes each
+        let mut pkt = [0; HEADER + 1 + 4 * NAME_MAX + TAG];
+        pkt[HEADER] = self.muted.load(Relaxed) as u8 | (self.deafened.load(Relaxed) as u8) << 1;
+        pkt[HEADER + 1..][..name.len()].copy_from_slice(name);
+        let len = seal_voice(&self.cipher, self.id, seq, &mut pkt, 1 + name.len());
+        let _ = sock.send_to(&pkt[..len], self.server);
+        for p in self.peers.lock().unwrap().iter() {
+            let _ = sock.send_to(&pkt[..len], p);
+        }
+    }
+
+    /// A packet from another player: presence updates their row, voice lights it up.
+    /// Returns true for voice, to be played.
+    fn heard(&self, id: [u8; 8], seq: u32, payload: &[u8]) -> bool {
+        let now = Instant::now();
+        let mut members = self.members.lock().unwrap();
+        let m = members.entry(id).or_insert_with(|| Member {
+            name: String::new(),
+            muted: false,
+            deafened: false,
+            seen: now,
+            spoke: None,
+        });
+        m.seen = now;
+        if seq & PRESENCE == 0 {
+            m.spoke = Some(now);
+            return true;
+        }
+        if let Some((&flags, name)) = payload.split_first() {
+            m.muted = flags & 1 != 0;
+            m.deafened = flags & 2 != 0;
+            m.name = std::str::from_utf8(name)
+                .ok()
+                .and_then(clean_name)
+                .unwrap_or_default();
+        }
+        false
+    }
+
+    /// Nothing from them for MEMBER_TIMEOUT: they left. Their row and their decoder go.
+    fn forget_departed(&self, mix: &Speakers) {
+        let mut members = self.members.lock().unwrap();
+        members.retain(|_, m| m.seen.elapsed() < MEMBER_TIMEOUT);
+        mix.lock().unwrap().retain(|id, _| members.contains_key(id));
+    }
 }
 
 /// The system's default mic (`input`) or output.
@@ -271,7 +418,11 @@ pub fn default_device(input: bool) -> Option<cpal::Device> {
 /// Keepalives go out from the same thread.
 fn receive(rx: UdpSocket, sh: &Shared, auth: &Key, mix: &Speakers) {
     let mut buf = [0; 1500];
-    let (mut last_keepalive, mut last_peers) = (Instant::now(), Instant::now());
+    // Presence goes out with the first keepalive, right away: the others see our name at once.
+    let mut last_keepalive = Instant::now()
+        .checked_sub(KEEPALIVE_EVERY)
+        .unwrap_or_else(Instant::now);
+    let (mut last_peers, mut presence_seq) = (Instant::now(), PRESENCE);
     while !sh.stop.load(Relaxed) {
         // The server answers every keepalive. Silence means it forgot us: a network drop (Wi-Fi,
         // phone switching to 4G…), or a revoked invite. Stop the direct traffic first, or a kicked
@@ -291,6 +442,9 @@ fn receive(rx: UdpSocket, sh: &Shared, auth: &Key, mix: &Speakers) {
         }
         if last_keepalive.elapsed() >= KEEPALIVE_EVERY {
             let _ = rx.send_to(&[KEEPALIVE], sh.server);
+            sh.send_presence(&rx, presence_seq);
+            presence_seq = presence_seq.wrapping_add(1) | PRESENCE;
+            sh.forget_departed(mix);
             last_keepalive = Instant::now();
         }
         let Ok((n, from)) = rx.recv_from(&mut buf) else {
@@ -307,7 +461,9 @@ fn receive(rx: UdpSocket, sh: &Shared, auth: &Key, mix: &Speakers) {
         let Some((id, seq, payload)) = open_voice(&sh.cipher, pkt) else {
             continue;
         };
-        // shortcut: departed speakers are never removed (~15 KB each), fine for a game session.
+        if !sh.heard(id, seq, payload) {
+            continue;
+        }
         let mut speakers = mix.lock().unwrap();
         let sp = match speakers.entry(id) {
             Entry::Occupied(e) => e.into_mut(),
@@ -390,11 +546,17 @@ fn build_input(mic: &cpal::Device, shared: &Arc<Shared>) -> Result<cpal::Stream,
     Ok(stream)
 }
 
-/// What becomes of each 10 ms of mic sound, once at 48 kHz: noise removed, voice gate, Opus,
-/// encryption, sent.
+/// What becomes of each 10 ms of mic sound, once at 48 kHz: echo and noise removed, voice gate,
+/// Opus, encryption, sent.
 struct Sender {
     sh: Arc<Shared>,
     encoder: opus::Encoder,
+    /// Echo canceller (AEC3). With a headset it hears no echo and lets the voice through as is.
+    aec: AudioProcessing,
+    /// Scratch frames for the canceller: the speakers' sound, its unused output, the mic cleaned.
+    far: [f32; FRAME],
+    sink: [f32; FRAME],
+    unechoed: [f32; FRAME],
     denoise: Box<DenoiseState<'static>>,
     clean: [f32; FRAME],
     /// Last frame sent, repeated in the next packet.
@@ -408,9 +570,21 @@ impl Sender {
         let mut encoder =
             opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::LowDelay)?;
         encoder.set_bitrate(opus::Bitrate::Bits(32_000))?;
+        let aec = AudioProcessing::builder()
+            .config(sonora::Config {
+                echo_canceller: Some(EchoCanceller::default()),
+                ..Default::default()
+            })
+            .capture_config(sonora::StreamConfig::new(RATE, 1))
+            .render_config(sonora::StreamConfig::new(RATE, 1))
+            .build();
         Ok(Sender {
             sh,
             encoder,
+            aec,
+            far: [0.0; FRAME],
+            sink: [0.0; FRAME],
+            unechoed: [0.0; FRAME],
             denoise: DenoiseState::new(),
             clean: [0.0; FRAME],
             prev: Vec::with_capacity(MAX_OPUS),
@@ -419,8 +593,8 @@ impl Sender {
     }
 
     fn frame(&mut self, frame: &mut [f32]) {
+        self.process(frame);
         let sh = &*self.sh;
-        denoise_frame(&mut self.denoise, frame, &mut self.clean);
         let rms = (self.clean.iter().map(|x| x * x).sum::<f32>() / FRAME as f32).sqrt();
         self.hang = if rms > f32::from_bits(sh.threshold.load(Relaxed)) {
             HANG_FRAMES
@@ -452,6 +626,47 @@ impl Sender {
             let _ = sh.sock.send_to(&pkt[..len], p);
         }
     }
+
+    /// `frame` into `self.clean`, through the processing the player chose. Both off, it is a
+    /// copy: no latency added.
+    fn process(&mut self, frame: &mut [f32]) {
+        if self.sh.unecho.load(Relaxed) {
+            self.cancel_echo(frame);
+        } else {
+            self.sh.far.lock().unwrap().clear(); // stale once it is turned back on
+        }
+        if self.sh.denoise.load(Relaxed) {
+            denoise_frame(&mut self.denoise, frame, &mut self.clean);
+        } else {
+            self.clean.copy_from_slice(frame);
+        }
+    }
+
+    /// Without a headset the mic hears the speakers: the others would hear themselves. AEC3 gets
+    /// what was played since the last frame, finds the delay to the mic itself (tested up to
+    /// 400 ms) and removes that sound from `frame`. Delays the voice by 8 ms (measured).
+    /// shortcut: sonora allocates once per capture frame (tiny); fine unless glitches show up.
+    fn cancel_echo(&mut self, frame: &mut [f32]) {
+        loop {
+            let mut far = self.sh.far.lock().unwrap();
+            if far.len() < FRAME {
+                break;
+            }
+            for (d, s) in self.far.iter_mut().zip(far.drain(..FRAME)) {
+                *d = s;
+            }
+            drop(far); // not held while processing: the speakers' thread waits on it
+            let _ = (self.aec).process_render_f32(&[&self.far], &mut [&mut self.sink]);
+        }
+        let _ = self.aec.set_stream_delay_ms(0); // a hint only, required each frame
+        if self
+            .aec
+            .process_capture_f32(&[frame], &mut [&mut self.unechoed])
+            .is_ok()
+        {
+            frame.copy_from_slice(&self.unechoed);
+        }
+    }
 }
 
 /// Mix every speaker; decoding happens here, just in time (see Speaker).
@@ -477,8 +692,17 @@ fn build_output(
             if sh.deafened.load(Relaxed) {
                 mono.fill(0.0);
             }
-            for (f, s) in data.chunks_mut(och).zip(&mono) {
-                f.fill(s.clamp(-1.0, 1.0));
+            // Clipped once, here: the echo canceller must get exactly what the speakers play.
+            mono.iter_mut().for_each(|s| *s = s.clamp(-1.0, 1.0));
+            if sh.unecho.load(Relaxed) {
+                let mut far = sh.far.lock().unwrap();
+                if far.len() + mono.len() > RATE as usize {
+                    far.clear(); // nobody read it for 1 s (mic stream dead): start afresh
+                }
+                far.extend(&mono); // within capacity: no allocation in the audio thread
+            }
+            for (f, &s) in data.chunks_mut(och).zip(&mono) {
+                f.fill(s);
             }
         },
         audio_error(1, shared.clone()),
@@ -592,6 +816,87 @@ fn background_noise_is_removed_not_the_voice() {
     );
 }
 
+/// Without a headset the mic hears the friend's voice from the speakers (60 ms later, through
+/// the room). That echo alone must not open the gate (the friend would hear themselves), while
+/// my own voice still goes out.
+#[test]
+fn speaker_echo_is_not_sent_back() {
+    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let sh = Arc::new(Shared::new(
+        UdpSocket::bind("127.0.0.1:0").unwrap(),
+        server.local_addr().unwrap(),
+        &random(),
+        "Moi".into(),
+        vec![],
+        0.01, // the default gate threshold, -40 dB
+    ));
+    sh.unecho.store(true, Relaxed);
+    let mut tx = Sender::new(sh.clone()).unwrap();
+    // Voice-like: harmonics of f0 wobbling in pitch, syllables at 4 Hz.
+    let voice = |n: usize, f0: f32, phase: f32| {
+        use std::f32::consts::TAU;
+        let t = n as f32 / RATE as f32;
+        let f = f0 * (1.0 + 0.05 * (TAU * 0.7 * t).sin());
+        let syllables = (TAU * 4.0 * t + phase).sin().max(0.0);
+        (1..15)
+            .map(|h| (TAU * f * h as f32 * t).sin() / h as f32)
+            .sum::<f32>()
+            * 0.15
+            * syllables
+    };
+    let friend = |n: usize| voice(n, 130.0, 0.0);
+    let echo = |n: usize| {
+        let at = |d: usize| n.checked_sub(d).map_or(0.0, friend);
+        0.5 * at(2880) + 0.25 * at(3120) + 0.1 * at(3580) // 60 ms, then the walls
+    };
+    let mut buf = [0; 1500];
+    let mut sent = |frames: std::ops::Range<usize>, me: bool| {
+        while server.recv(&mut buf).is_ok() {} // what came before
+        for f in frames {
+            let n = f * FRAME;
+            // The speakers play the friend (output callback), then the mic frame comes in.
+            sh.far.lock().unwrap().extend((n..n + FRAME).map(friend));
+            let mut mic: Vec<f32> = (n..n + FRAME)
+                .map(|n| echo(n) + if me { voice(n, 210.0, 1.0) } else { 0.0 })
+                .collect();
+            tx.frame(&mut mic);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        std::iter::from_fn(|| server.recv(&mut buf).ok()).count()
+    };
+    sent(0..200, false); // 2 s for the canceller to find the echo
+    assert_eq!(sent(200..500, false), 0, "echo sent back to the friend");
+    assert!(sent(500..700, true) > 100, "my voice is not sent");
+}
+
+/// Latency first: with noise reduction and echo cancellation off, the mic frame goes to the
+/// encoder untouched, not one sample late. On, each one changes it.
+#[test]
+fn mic_processing_off_adds_nothing() {
+    let sh = Arc::new(Shared::new(
+        UdpSocket::bind("127.0.0.1:0").unwrap(),
+        "127.0.0.1:9".parse().unwrap(),
+        &random(),
+        "Moi".into(),
+        vec![],
+        1.0, // gate closed: nothing sent
+    ));
+    let mut tx = Sender::new(sh.clone()).unwrap();
+    let frame: Vec<f32> = (0..FRAME).map(|i| (i as f32 * 0.05).sin() * 0.3).collect();
+    let processed = |tx: &mut Sender| {
+        tx.process(&mut frame.clone());
+        tx.clean.to_vec()
+    };
+    sh.denoise.store(false, Relaxed);
+    assert_eq!(processed(&mut tx), frame);
+    sh.denoise.store(true, Relaxed);
+    assert_ne!(processed(&mut tx), frame);
+    sh.denoise.store(false, Relaxed);
+    sh.unecho.store(true, Relaxed);
+    assert_ne!(processed(&mut tx), frame);
+}
+
 /// Nothing said while muted leaves the computer: no packet, and the first packet after unmuting
 /// carries no copy of the previous (muted) frame.
 #[test]
@@ -604,6 +909,7 @@ fn muted_mic_sends_nothing() {
         sock,
         server.local_addr().unwrap(),
         &voice,
+        "Moi".into(),
         vec![],
         0.0, // any sound opens the gate
     ));
@@ -645,6 +951,82 @@ fn muted_mic_sends_nothing() {
         "muted speech repeated after unmuting"
     );
     assert!(copy_len(&sent[1]) > 0); // copies resume from there
+}
+
+/// Names and mute states travel sealed between players and fill the participant list; voice
+/// lights a row up; a player silent for MEMBER_TIMEOUT disappears, decoder included.
+#[test]
+fn players_show_with_their_name_and_who_talks() {
+    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    server
+        .set_read_timeout(Some(Duration::from_secs(2)))
+        .unwrap();
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let to_us = sock.local_addr().unwrap();
+    let voice = random();
+    let sh = Arc::new(Shared::new(
+        sock.try_clone().unwrap(),
+        server.local_addr().unwrap(),
+        &voice,
+        "Moi".into(),
+        vec![],
+        0.01,
+    ));
+    sock.set_read_timeout(Some(RECV_TIMEOUT)).unwrap();
+    sh.muted.store(true, Relaxed);
+    let (rx_sh, mix) = (sh.clone(), Speakers::default());
+    let rx_mix = mix.clone();
+    std::thread::spawn(move || receive(sock, &rx_sh, &random(), &rx_mix));
+
+    // Our presence reaches the server at once, sealed: name and mute flag inside.
+    let c = cipher(&voice);
+    let mut buf = [0; 1500];
+    let ours = loop {
+        let n = server.recv(&mut buf).unwrap();
+        if n > 1 {
+            break buf[..n].to_vec(); // skip the keepalive
+        }
+    };
+    assert!(
+        !ours.windows(3).any(|w| w == b"Moi"),
+        "name readable by the server"
+    );
+    let mut ours = ours;
+    let (_, seq, p) = open_voice(&c, &mut ours).unwrap();
+    assert!(seq & PRESENCE != 0);
+    assert_eq!(p, b"\x01Moi");
+
+    // Alice's presence (her name with a control character), then her voice.
+    let peer = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let send = |seq: u32, payload: &[u8]| {
+        let mut pkt = [0; 200];
+        pkt[HEADER..][..payload.len()].copy_from_slice(payload);
+        let n = seal_voice(&c, [9; 8], seq, &mut pkt, payload.len());
+        peer.send_to(&pkt[..n], to_us).unwrap();
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    send(PRESENCE, b"\x02Alice\x07");
+    let alice = |talking| Person {
+        name: "Alice".into(),
+        talking,
+        muted: false,
+        deafened: true,
+        me: false,
+    };
+    assert_eq!(sh.others(), vec![alice(false)]);
+    send(0, &[0, 1, 0xF8]); // 1 byte of Opus, no copy
+    assert_eq!(sh.others(), vec![alice(true)]);
+    assert!(mix.lock().unwrap().contains_key(&[9; 8]));
+    std::thread::sleep(TALK_SHOWN);
+    assert_eq!(sh.others(), vec![alice(false)]);
+
+    // Alice gone quiet for good: her row and her decoder go.
+    for m in sh.members.lock().unwrap().values_mut() {
+        m.seen = Instant::now() - MEMBER_TIMEOUT;
+    }
+    sh.forget_departed(&mix);
+    assert!(sh.others().is_empty() && mix.lock().unwrap().is_empty());
+    sh.stop.store(true, Relaxed);
 }
 
 /// Packet 6 is lost on the way, yet the listener hears exactly what the sender said: the copy
@@ -704,6 +1086,7 @@ fn call_survives_a_network_drop_but_not_a_revoked_invite() {
         sock.try_clone().unwrap(),
         server.local_addr().unwrap(),
         &voice,
+        "Moi".into(),
         vec![peer],
         0.01,
     ));
@@ -748,7 +1131,14 @@ fn call_survives_a_network_drop_but_not_a_revoked_invite() {
 fn only_dead_streams_count_as_failures() {
     let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
     let addr = sock.local_addr().unwrap();
-    let sh = Arc::new(Shared::new(sock, addr, &random(), vec![], 0.01));
+    let sh = Arc::new(Shared::new(
+        sock,
+        addr,
+        &random(),
+        "Moi".into(),
+        vec![],
+        0.01,
+    ));
     let mut mic = audio_error(0, sh.clone());
     for kind in [
         ErrorKind::DeviceChanged,

@@ -3,8 +3,9 @@
 **En bref : à travers Internet, voix met 92 ms de la bouche à l'oreille, Discord 225 ms.**
 Même machine, même méthode, mesuré le 17 novembre 2026 avec voix v0.4.0.
 
-> Depuis la v0.6, la réduction de bruit du micro ajoute 10 ms (calculé, pas remesuré) : environ
-> **102 ms** pour voix.
+> Depuis la v0.6, deux traitements du micro, au choix : la réduction de bruit (+10 ms, activée par
+> défaut) et l'annulation d'écho (+8 ms, désactivée). Retards mesurés sur le signal, pas de bout en
+> bout : environ **102 ms** par défaut, 92 ms les deux désactivés.
 
 ## Résultats
 
@@ -46,7 +47,7 @@ non mesuré ici).
 |---|---|---|
 | Taille des paquets | **10 ms** | souvent 20 ms : 10 ms d'attente en plus à l'envoi, et autant en réserve à la réception |
 | Trajet | **direct entre joueurs**, serveur en secours | toujours via un serveur |
-| Traitements (écho, bruit) | **aucun** (d'où le casque obligatoire) | annulation d'écho, suppression de bruit… |
+| Traitements (écho, bruit) | **au choix** : aucun (0 ms), bruit (+10 ms), écho (+8 ms) | annulation d'écho, suppression de bruit, toujours actives |
 | File d'attente à la réception | **10 ms** au départ, grossit seulement si besoin | en général plus grande (non mesuré) |
 
 ### Où passent les ~35 ms de voix
@@ -58,7 +59,8 @@ Chronométré à l'intérieur de voix :
 | Remplir une trame de son | 10 ms |
 | Du micro au programme | 6,5 ms |
 | Codec Opus | ~2,5 ms |
-| Réduction de bruit (depuis la v0.6) | 10 ms |
+| Réduction de bruit (v0.6, désactivable) | 10 ms |
+| Annulation d'écho (v0.6, si cochée) | 8 ms |
 | Attendre le prochain tour de lecture | ~3,5 ms |
 | Du programme au haut-parleur | 7,25 ms |
 | **+ le réseau** | 0,3 ms en local, 21 ms via le serveur |

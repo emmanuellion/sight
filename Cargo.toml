@@ -11,17 +11,23 @@ getrandom = "0.4.3"
 opus = { version = "0.4.0", optional = true }
 # Mic noise suppression (RNNoise in pure Rust); default features are its command-line tool.
 nnnoiseless = { version = "0.5.2", optional = true, default-features = false }
+# Echo cancellation (WebRTC's AEC3 in pure Rust): no echo for the others when playing without a headset.
+sonora = { version = "0.3.0", optional = true }
 socket2 = "0.6.5"
 # Desktop app only. runtime_shaders: no Xcode/fxc needed at build time; the Windows manifest
 # comes from assets/app.rc (gpui's own does not reach our binary with MSVC).
 gpui = { version = "0.2.2", optional = true, default-features = false, features = ["font-kit", "runtime_shaders"] }
 
+# Desktop app on Windows: the overlay window's handle, to keep it above games.
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = { version = "0.6.2", optional = true }
+
 [features]
 default = ["client"]
 # The server builds without audio libs: `cargo build --release --bin serveur --no-default-features`.
-client = ["dep:cpal", "dep:opus", "dep:nnnoiseless", "dep:embed-resource"]
+client = ["dep:cpal", "dep:opus", "dep:nnnoiseless", "dep:sonora", "dep:embed-resource"]
 # Desktop app (GPUI): `cargo build --release --bin app --features app`.
-app = ["client", "dep:gpui"]
+app = ["client", "dep:gpui", "dep:raw-window-handle"]
 
 [[bin]]
 name = "client"

@@ -58,13 +58,15 @@ public class CallService extends Service {
         nm.createNotificationChannel(new NotificationChannel(CHANNEL, "Appel en cours", NotificationManager.IMPORTANCE_LOW));
         boolean muted = Voix.muted();
         PendingIntent open = PendingIntent.getActivity(c, 0, new Intent(c, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
-        return new Notification.Builder(c, CHANNEL)
+        Notification.Builder n = new Notification.Builder(c, CHANNEL)
                 .setSmallIcon(R.drawable.ic_call)
                 .setContentTitle("Appel voix en cours")
-                .setContentText(muted ? "Micro coupé" : "Micro ouvert")
                 .setContentIntent(open)
                 .setOngoing(true)
-                .setCategory(Notification.CATEGORY_CALL)
+                .setCategory(Notification.CATEGORY_CALL);
+        // Started at the tap on Rejoindre: no buttons until the call is up (refresh() adds them).
+        if (!Voix.inCall()) return n.setContentText("Connexion…").build();
+        return n.setContentText(muted ? "Micro coupé" : "Micro ouvert")
                 .addAction(action(c, MUTE, muted ? "Rétablir le micro" : "Couper le micro"))
                 .addAction(action(c, HANG_UP, "Raccrocher"))
                 .build();

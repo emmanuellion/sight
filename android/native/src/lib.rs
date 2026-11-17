@@ -62,17 +62,21 @@ pub extern "system" fn Java_app_voix_Voix_start<'l>(
     mut env: EnvUnowned<'l>,
     _: JClass<'l>,
     invite: JString<'l>,
+    name: JString<'l>,
     threshold: jfloat,
     mic: jint,
     out: jint,
 ) -> JString<'l> {
-    let invite = env
-        .with_env(|_| -> Result<_, jni::errors::Error> { Ok(invite.to_string()) })
+    let (invite, name) = env
+        .with_env(|_| -> Result<_, jni::errors::Error> {
+            Ok((invite.to_string(), name.to_string()))
+        })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
     report(env, || {
         *SESSION.lock().unwrap() = None; // hang up a previous call first
         let s = Session::start(
             &invite,
+            &name,
             &device(mic, true)?,
             &device(out, false)?,
             threshold,
@@ -154,6 +158,28 @@ pub extern "system" fn Java_app_voix_Voix_recover(
         .unwrap_or(-2)
 }
 
+/// One line per player, us first: 4 flags as '1'/'0' (talking, muted, deafened, me), then the
+/// name (names never contain a line break: control characters are removed).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_voix_Voix_people<'l>(
+    mut env: EnvUnowned<'l>,
+    _: JClass<'l>,
+) -> JString<'l> {
+    let text = session(|s| {
+        let flag = |b: bool| if b { '1' } else { '0' };
+        let rows: Vec<String> = (s.people().into_iter())
+            .map(|p| {
+                let flags = [p.talking, p.muted, p.deafened, p.me].map(flag);
+                format!("{}{}", String::from_iter(flags), p.name)
+            })
+            .collect();
+        rows.join("\n")
+    })
+    .unwrap_or_default();
+    env.with_env(|env| -> Result<_, jni::errors::Error> { JString::from_str(env, text) })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
 /// False once hung up, including from the notification (CallService).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_voix_Voix_inCall(_: EnvUnowned, _: JClass) -> jboolean {
@@ -178,6 +204,24 @@ pub extern "system" fn Java_app_voix_Voix_setMuted(_: EnvUnowned, _: JClass, on:
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_voix_Voix_setDeafened(_: EnvUnowned, _: JClass, on: jboolean) {
     session(|s| s.set_deafened(on));
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_voix_Voix_setNoiseReduction(
+    _: EnvUnowned,
+    _: JClass,
+    on: jboolean,
+) {
+    session(|s| s.set_noise_reduction(on));
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_voix_Voix_setEchoCancellation(
+    _: EnvUnowned,
+    _: JClass,
+    on: jboolean,
+) {
+    session(|s| s.set_echo_cancellation(on));
 }
 
 #[unsafe(no_mangle)]

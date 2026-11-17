@@ -5,9 +5,15 @@
     android:layout_height="match_parent"
     android:fitsSystemWindows="true">
 
-<LinearLayout
+<!-- fillViewport: on a tall screen the footer still sits at the bottom (weighted spacer). -->
+<ScrollView
     android:layout_width="match_parent"
     android:layout_height="match_parent"
+    android:fillViewport="true">
+
+<LinearLayout
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
     android:orientation="vertical"
     android:paddingHorizontal="24dp"
     android:paddingTop="40dp"
@@ -30,7 +36,7 @@
 
     <TextView
         style="@style/Label"
-        android:layout_marginTop="40dp"
+        android:layout_marginTop="24dp"
         android:labelFor="@id/invite"
         android:text="Invitation" />
 
@@ -67,6 +73,26 @@
             android:textAllCaps="false"
             android:textColor="@color/voice" />
     </LinearLayout>
+
+    <TextView
+        style="@style/Label"
+        android:layout_marginTop="16dp"
+        android:labelFor="@id/name"
+        android:text="Ton nom (vu par les autres)" />
+
+    <EditText
+        android:id="@+id/name"
+        android:layout_width="match_parent"
+        android:layout_height="52dp"
+        android:layout_marginTop="8dp"
+        android:background="@drawable/field"
+        android:importantForAutofill="no"
+        android:inputType="textPersonName|textCapWords"
+        android:maxLength="24"
+        android:paddingHorizontal="14dp"
+        android:singleLine="true"
+        android:textColor="@color/text"
+        android:textSize="15sp" />
 
     <Button
         android:id="@+id/join"
@@ -115,9 +141,26 @@
         android:textColor="@color/muted"
         android:textSize="14sp" />
 
+    <!-- Who is in the call, the ones talking in green: filled in code. -->
+    <LinearLayout
+        android:id="@+id/people"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical" />
+
+    <CheckBox
+        android:id="@+id/overlay"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:buttonTint="@color/voice"
+        android:text="Afficher qui parle par-dessus les autres applis"
+        android:textColor="@color/muted"
+        android:textSize="13sp" />
+
     <TextView
         style="@style/Label"
-        android:layout_marginTop="32dp"
+        android:layout_marginTop="24dp"
         android:labelFor="@id/mic"
         android:text="Micro" />
 
@@ -133,6 +176,27 @@
             android:layout_height="48dp"
             android:popupBackground="@color/surface" />
     </FrameLayout>
+
+    <!-- Mic processing, each a latency cost: the player chooses (saved). -->
+    <CheckBox
+        android:id="@+id/denoise"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:buttonTint="@color/voice"
+        android:checked="true"
+        android:text="Réduction de bruit (+10 ms de latence)"
+        android:textColor="@color/muted"
+        android:textSize="13sp" />
+
+    <CheckBox
+        android:id="@+id/unecho"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:buttonTint="@color/voice"
+        android:text="Annulation d’écho, sur haut-parleur (+8 ms)"
+        android:textColor="@color/muted"
+        android:textSize="13sp" />
 
     <app.voix.LevelMeter
         android:id="@+id/meter"
@@ -191,8 +255,9 @@
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:gravity="center"
-        android:text="Casque filaire conseillé : sans casque, les autres s’entendent en écho, et le Bluetooth ajoute du retard."
+        android:text="Casque filaire conseillé (le Bluetooth ajoute du retard). Sur haut-parleur, coche l’annulation d’écho."
         android:textColor="@color/idle"
         android:textSize="12sp" />
 </LinearLayout>
+</ScrollView>
 </FrameLayout>

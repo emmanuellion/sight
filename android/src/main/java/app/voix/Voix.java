@@ -13,8 +13,8 @@ final class Voix {
 
     static native void init(Context app);
 
-    /** Blocks up to 5 s: call off the UI thread. */
-    static native String start(String invite, float threshold, int mic, int out);
+    /** Blocks up to 5 s: call off the UI thread. `name` is shown to the others. */
+    static native String start(String invite, String name, float threshold, int mic, int out);
 
     static native String setMic(int id);
 
@@ -40,6 +40,18 @@ final class Voix {
     static native int recover(boolean input);
 
     static native void setThreshold(float threshold);
+
+    /** Noise reduction: +10 ms of latency. On by default. */
+    static native void setNoiseReduction(boolean on);
+
+    /** Echo cancellation, for the loudspeaker: +8 ms of latency. Off by default. */
+    static native void setEchoCancellation(boolean on);
+
+    /**
+     * One line per player, us first: 4 flags '1'/'0' (talking, muted, deafened, me), then the
+     * name ("" until it arrives).
+     */
+    static native String people();
 
     /** False once hung up, including from the notification. */
     static native boolean inCall();

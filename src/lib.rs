@@ -15,7 +15,7 @@ pub use speaker::Speaker;
 #[cfg(feature = "client")]
 mod session;
 #[cfg(feature = "client")]
-pub use session::{Session, default_device};
+pub use session::{Person, Session, default_device};
 
 use std::{
     collections::HashMap,
@@ -72,6 +72,22 @@ pub fn invite(public_addr: &str, secret: &Key) -> String {
 /// (and android/.../LevelMeter.java).
 pub fn level_pos(rms: f32) -> f32 {
     ((20.0 * rms.max(1e-6).log10() + 60.0) / 60.0).clamp(0.0, 1.0)
+}
+
+/// Longest name shown, in characters.
+pub const NAME_MAX: usize = 24;
+
+/// A player's name as shown to everyone: trimmed, no control characters, at most `NAME_MAX`
+/// characters. None if nothing is left. Applied to our name and to the names we receive.
+pub fn clean_name(s: &str) -> Option<String> {
+    let name: String = s
+        .trim()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(NAME_MAX)
+        .collect();
+    let name = name.trim_end();
+    (!name.is_empty()).then(|| name.to_string())
 }
 
 pub fn parse_invite(s: &str) -> Option<(String, Key)> {
@@ -290,6 +306,17 @@ mod tests {
         pkt[HEADER..HEADER + opus.len()].copy_from_slice(opus);
         let n = seal_voice(c, [7; 8], seq, &mut pkt, opus.len());
         pkt[..n].to_vec()
+    }
+
+    #[test]
+    fn names_are_cleaned() {
+        assert_eq!(clean_name("  Léa \n"), Some("Léa".into()));
+        assert_eq!(clean_name("a\u{7}b\u{1b}[31m"), Some("ab[31m".into()));
+        assert_eq!(clean_name(" \t "), None);
+        assert_eq!(
+            clean_name(&"é".repeat(40)).unwrap().chars().count(),
+            NAME_MAX
+        );
     }
 
     #[test]

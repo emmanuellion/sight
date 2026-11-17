@@ -4,23 +4,34 @@ import android.Manifest;
 import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
+import android.graphics.PixelFormat;
 import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
+import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.provider.Settings;
+import android.text.SpannableStringBuilder;
+import android.text.style.ForegroundColorSpan;
+import android.view.Gravity;
 import android.view.View;
+import android.view.ViewGroup;
+import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
+import android.widget.CheckBox;
 import android.widget.EditText;
+import android.widget.LinearLayout;
 import android.widget.SeekBar;
 import android.widget.Spinner;
 import android.widget.TextView;
@@ -29,7 +40,13 @@ import java.util.ArrayList;
 import java.util.List;
 
 public class MainActivity extends Activity {
-    private EditText invite;
+    private EditText invite, name;
+    /** Who is in the call: in the app, and floating over other apps (overlay, while away). */
+    private LinearLayout people, overlay;
+    private CheckBox overlayOn, denoise, unecho;
+    /** Voix.people() as shown, to rebuild the rows only when it changes. */
+    private String shownPeople = "";
+    private boolean inFront;
     private Button paste, join, mute, deafen;
     private View toggles;
     /** Mic and sound off as shown; the call holds the truth (the notification can mute too). */
@@ -59,6 +76,13 @@ public class MainActivity extends Activity {
                 return;
             }
             showOff(Voix.muted(), Voix.deafened());
+            String now = Voix.people();
+            if (!now.equals(shownPeople)) {
+                shownPeople = now;
+                showPeople(people, now);
+                if (overlay != null) showPeople(overlay, now);
+            }
+            syncOverlay();
             recovered(true);
             recovered(false);
             boolean talking = Voix.talking();
@@ -91,6 +115,15 @@ public class MainActivity extends Activity {
         setContentView(R.layout.main);
         Voix.init(getApplicationContext());
         invite = findViewById(R.id.invite);
+        name = findViewById(R.id.name);
+        people = findViewById(R.id.people);
+        overlayOn = findViewById(R.id.overlay);
+        denoise = findViewById(R.id.denoise);
+        unecho = findViewById(R.id.unecho);
+        denoise.setChecked(prefs.getBoolean("denoise", true));
+        unecho.setChecked(prefs.getBoolean("unecho", false));
+        denoise.setOnCheckedChangeListener((box, on) -> applyProcessing());
+        unecho.setOnCheckedChangeListener((box, on) -> applyProcessing());
         paste = findViewById(R.id.paste);
         join = findViewById(R.id.join);
         mute = findViewById(R.id.mute);
@@ -106,6 +139,15 @@ public class MainActivity extends Activity {
         prefs = getPreferences(MODE_PRIVATE);
 
         invite.setText(prefs.getString("invite", ""));
+        name.setText(prefs.getString("name", ""));
+        overlayOn.setChecked(prefs.getBoolean("overlay", false));
+        overlayOn.setOnCheckedChangeListener((box, on) -> {
+            prefs.edit().putBoolean("overlay", on).apply();
+            // Android asks the player in its settings; the overlay appears once allowed.
+            if (on && !Settings.canDrawOverlays(this)) {
+                startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName())));
+            }
+        });
         seek.setProgress(prefs.getInt("threshold", 20)); // -40 dB, the terminal client's 0.01
         meter.idle(threshold());
 
@@ -274,7 +316,12 @@ public class MainActivity extends Activity {
             setStatus("Colle d’abord l’invitation.", R.color.hangup);
             return;
         }
-        prefs.edit().putString("invite", inv).apply();
+        String who = name.getText().toString().trim();
+        if (who.isEmpty()) {
+            setStatus("Écris d’abord ton nom.", R.color.hangup);
+            return;
+        }
+        prefs.edit().putString("invite", inv).putString("name", who).apply();
         getSystemService(InputMethodManager.class).hideSoftInputFromWindow(invite.getWindowToken(), 0);
         setEditable(false);
         join.setEnabled(false);
@@ -283,14 +330,19 @@ public class MainActivity extends Activity {
         float t = threshold();
         int m = mic, o = out;
         route(m);
+        // Started now, while the app is surely in front: Android 12+ refuses (and crashes the app)
+        // once the player went back to the game during a slow connection.
+        CallService.start(this);
         new Thread(() -> {
-            String err = Voix.start(inv, t, m, o);
+            String err = Voix.start(inv, who, t, m, o);
             ui.post(() -> {
                 join.setEnabled(true);
                 join.setAlpha(1f);
                 if (isDestroyed()) {
                     Voix.stop();
+                    CallService.stop(this);
                 } else if (!err.isEmpty()) {
+                    CallService.stop(this);
                     route(-1);
                     setEditable(true);
                     setStatus(err, R.color.hangup);
@@ -298,10 +350,10 @@ public class MainActivity extends Activity {
                     connected = true;
                     // The slider or the device lists may have changed while connecting.
                     Voix.setThreshold(threshold());
+                    applyProcessing();
                     if (mic != m) use(true, mic, true);
                     if (out != o) use(false, out, true);
-                    // Android cuts the mic of background apps unless a service with a notification runs.
-                    CallService.start(this);
+                    CallService.refresh(this); // its buttons, now that the call is up
                     setJoin("Raccrocher", R.color.hangup, R.color.text);
                     toggles.setVisibility(View.VISIBLE);
                     ui.post(poll);
@@ -315,6 +367,9 @@ public class MainActivity extends Activity {
         route(-1);
         CallService.stop(this);
         connected = false;
+        shownPeople = "";
+        people.removeAllViews();
+        syncOverlay();
         showOff(false, false);
         toggles.setVisibility(View.GONE);
         ui.removeCallbacks(poll);
@@ -333,6 +388,8 @@ public class MainActivity extends Activity {
         if (connected) { // closing the app hangs up
             Voix.stop();
             CallService.stop(this);
+            connected = false;
+            syncOverlay();
         }
         route(-1);
         super.onDestroy();
@@ -342,6 +399,13 @@ public class MainActivity extends Activity {
         join.setText(text);
         join.setBackgroundTintList(ColorStateList.valueOf(getColor(color)));
         join.setTextColor(getColor(textColor));
+    }
+
+    /** Saves the mic processing switches and applies them to the call (no call: nothing to do). */
+    private void applyProcessing() {
+        prefs.edit().putBoolean("denoise", denoise.isChecked()).putBoolean("unecho", unecho.isChecked()).apply();
+        Voix.setNoiseReduction(denoise.isChecked());
+        Voix.setEchoCancellation(unecho.isChecked());
     }
 
     /** Shows mic muted / sound off on the buttons, only on change (polled every 50 ms). */
@@ -355,7 +419,82 @@ public class MainActivity extends Activity {
         deafen.setBackgroundTintList(ColorStateList.valueOf(getColor(sound ? R.color.hangup : R.color.surface)));
     }
 
+    /** One row per player (see Voix.people): green while talking, red marks when muted or deaf. */
+    private void showPeople(LinearLayout box, String list) {
+        box.removeAllViews();
+        if (list.isEmpty()) return;
+        for (String line : list.split("\n")) {
+            boolean talking = line.charAt(0) == '1';
+            String who = line.substring(4);
+            SpannableStringBuilder text = new SpannableStringBuilder(who.isEmpty() ? "…" : who);
+            if (line.charAt(3) == '1') text.append(" (toi)");
+            int marks = text.length();
+            if (line.charAt(1) == '1') text.append("  ✕ micro");
+            if (line.charAt(2) == '1') text.append("  ✕ son");
+            if (text.length() > marks) {
+                text.setSpan(new ForegroundColorSpan(getColor(R.color.hangup)), marks, text.length(), SpannableStringBuilder.SPAN_EXCLUSIVE_EXCLUSIVE);
+            }
+            TextView row = new TextView(this);
+            row.setText(text);
+            row.setTextSize(15);
+            row.setSingleLine(true);
+            row.setTextColor(getColor(talking ? R.color.voice : R.color.text));
+            row.setBackgroundResource(talking ? R.drawable.row_talking : R.drawable.row);
+            row.setPadding(dp(12), dp(6), dp(12), dp(6));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            lp.topMargin = dp(4);
+            box.addView(row, lp);
+        }
+    }
+
+    /**
+     * The floating list over other apps: during a call, when ticked and allowed, while the app
+     * itself is not in front. It never takes a touch: the game underneath gets them all.
+     */
+    private void syncOverlay() {
+        boolean want = connected && !inFront && overlayOn.isChecked() && Settings.canDrawOverlays(this);
+        WindowManager wm = getSystemService(WindowManager.class);
+        if (want && overlay == null) {
+            overlay = new LinearLayout(this);
+            overlay.setOrientation(LinearLayout.VERTICAL);
+            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                    dp(200), ViewGroup.LayoutParams.WRAP_CONTENT,
+                    WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE | WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE,
+                    PixelFormat.TRANSLUCENT);
+            lp.gravity = Gravity.TOP | Gravity.START;
+            lp.x = dp(8);
+            lp.y = dp(40);
+            // Android 12+ blocks touches under another app's window unless it is at most 80% opaque.
+            lp.alpha = 0.8f;
+            wm.addView(overlay, lp);
+            showPeople(overlay, shownPeople);
+        } else if (!want && overlay != null) {
+            wm.removeView(overlay);
+            overlay = null;
+        }
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        inFront = true;
+        syncOverlay();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        inFront = false;
+        syncOverlay();
+    }
+
+    private int dp(int v) {
+        return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
     private void setEditable(boolean on) {
+        name.setEnabled(on);
         invite.setEnabled(on);
         paste.setEnabled(on);
     }

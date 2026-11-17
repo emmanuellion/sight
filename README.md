@@ -15,8 +15,9 @@ pas d'entreprise entre vous : une invitation suffit.
 
 → Détails et méthode : [LATENCE.md](LATENCE.md)
 
-> [!IMPORTANT]
-> **Casque obligatoire** : voix n'a pas d'annulation d'écho, c'est ce qui la rend si rapide.
+> [!TIP]
+> **Casque conseillé.** Sur haut-parleurs, cochez **Annulation d'écho** : vos amis ne s'entendront
+> pas en écho, au prix de 8 ms de latence (désactivée par défaut).
 
 ---
 
@@ -86,14 +87,20 @@ cargo run --release --bin client -- <invitation>
 ### L'appli (PC, Mac, Android)
 
 1. Copier l'invitation reçue, puis **Coller**. Seule l'adresse s'affiche, jamais la clé.
-2. **Rejoindre**.
-3. Choisir le micro et la sortie dans les listes, même pendant l'appel. Si l'un d'eux lâche
+2. Écrire **ton nom** : c'est lui que les autres voient. Il est obligatoire.
+3. **Rejoindre**.
+4. Choisir le micro et la sortie dans les listes, même pendant l'appel. Si l'un d'eux lâche
    (casque débranché, pilote planté), voix passe tout seul sur celui du système, sinon sur le
    suivant qui marche, et l'affiche. Partout, y compris dans la version terminal.
 
-Pendant l'appel, **Couper le micro** et **Couper le son** (en rouge quand ils sont actifs) se
-retrouvent au-dessus de **Raccrocher**. Micro coupé, rien ne part, mais la barre continue de bouger
+Pendant l'appel, la liste des joueurs s'affiche : le nom de celui qui parle s'allume en vert, et
+« ✕ micro » ou « ✕ son » signalent qui a coupé quoi. **Couper le micro** et **Couper le son** (en
+rouge quand ils sont actifs) se trouvent sous **Raccrocher**. Micro coupé, rien ne part, mais la barre continue de bouger
 pour montrer que le micro marche. Les deux se réinitialisent au raccrochage.
+
+Près du réglage du micro, deux réglages retenus : **Réduction de bruit** (+10 ms, activée) et
+**Annulation d'écho** (+8 ms, à cocher seulement sans casque). Pour la latence la plus basse,
+décochez les deux.
 
 La barre du micro montre votre niveau. Le **trait blanc** est le seuil au-delà duquel la voix est
 envoyée : `−` et `+` le règlent (un curseur sur Android). L'appli retient l'invitation et le seuil,
@@ -106,14 +113,30 @@ Sur Android, **Automatique** suit le casque branché. L'appel continue écran é
 appli : la notification « Appel voix en cours » permet de couper le micro ou de raccrocher. Fermer
 l'appli raccroche.
 
+### L'overlay : qui parle, par-dessus le jeu
+
+Comme celui de Discord : une petite liste des joueurs en haut à gauche de l'écran, au premier plan,
+où le nom de celui qui parle s'allume en vert.
+
+- **PC et Mac** : affiché pendant les appels, sauf si vous le masquez (lien sous la liste des
+  joueurs, choix retenu). Il ne prend jamais le clavier ni la souris au jeu.
+- **Android** : cocher « Afficher qui parle par-dessus les autres applis », puis autoriser voix
+  dans le réglage qu'Android ouvre. La liste flotte au-dessus du jeu dès que vous quittez l'appli, et
+  laisse passer les touches.
+
+> [!NOTE]
+> Sur PC, un jeu en **plein écran exclusif** passe par-dessus toutes les fenêtres, l'overlay compris :
+> choisir le mode **fenêtré sans bordure** (« borderless ») du jeu. Discord, lui, dessine dans le jeu
+> en y injectant du code, ce que voix ne fait pas (et que certains anti-triche refusent).
+
 ### La version terminal
 
-- Au lancement, coller l'invitation, puis choisir le micro et la sortie par leur numéro (**Entrée** =
-  périphérique par défaut).
+- Au lancement, coller l'invitation, écrire son nom, puis choisir le micro et la sortie par leur
+  numéro (**Entrée** = périphérique par défaut).
 - Une ligne montre en permanence le niveau du micro, le seuil (`|`), si la voix part
-  (« ● voix envoyée ») et le nombre de connectés.
+  (« ● voix envoyée »), le nombre de connectés et le nom de ceux qui parlent (« ◆ Léa »).
 - Pendant l'appel, puis Entrée : `m` change de micro, `s` de sortie, `c` coupe ou rétablit le micro,
-  `a` coupe ou rétablit le son.
+  `a` coupe ou rétablit le son, `b` la réduction de bruit, `e` l'annulation d'écho.
 - Seuil personnalisé : `voix-terminal <invitation> 0.02` (défaut `0.01`).
 
 > [!TIP]
@@ -213,7 +236,10 @@ cd android && ./gradlew assembleDebug   # → build/outputs/apk/debug/voix-debug
 
 - UDP, codec Opus en trames de 10 ms.
 - Réduction de bruit sur le micro (RNNoise) : ventilateur, souffle de la pièce, rue… sont retirés
-  avant l'envoi, la voix passe. Coût : 10 ms de latence.
+  avant l'envoi, la voix passe. Coût mesuré : 10 ms de latence. Activée par défaut, désactivable.
+- Annulation d'écho (AEC3 de WebRTC, comme Chrome et Meet) : sans casque, le micro entend les
+  haut-parleurs ; ce son est retiré avant l'envoi. Coût mesuré : 8 ms, moins de 1 % d'un cœur.
+  Désactivée par défaut : à cocher sur haut-parleurs. Les deux désactivées, le micro part tel quel.
 - Chaque paquet part à la fois en direct vers les autres joueurs et vers le serveur : le premier
   arrivé est joué, le chemin le plus rapide gagne toujours.
 - Coupure réseau (Wi-Fi qui décroche, téléphone qui passe en 4G) : après 6 s sans nouvelles du
