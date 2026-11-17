@@ -47,12 +47,14 @@ sudo systemctl enable --now voix
 # 4. Ouvrir le port UDP (et aussi dans le pare-feu de l'hébergeur s'il en a un)
 sudo ufw allow 4000/udp
 
-# 5. Récupérer l'invitation
-journalctl -u voix -n 5 --no-pager
+# 5. Commande pour créer une invitation
+sudo install -m 755 voix-invite /usr/local/bin/
+sudo voix-invite
 ```
 
-Chaque (re)démarrage du serveur crée une nouvelle invitation et invalide les anciennes :
-`sudo systemctl restart voix` exclut tout le monde.
+`sudo voix-invite` crée une nouvelle invitation, l'affiche et invalide l'ancienne : les joueurs
+connectés sont coupés et reviennent avec la nouvelle (la clé de l'invitation chiffre aussi la voix).
+Un redémarrage du VPS crée aussi une nouvelle invitation : relancer `sudo voix-invite` pour la voir.
 
 Mise à jour : `git pull && cargo build --release --bin serveur --no-default-features`,
 puis recopier le binaire et `sudo systemctl restart voix`.
