@@ -3,6 +3,9 @@
 **En bref : à travers Internet, voix met 92 ms de la bouche à l'oreille, Discord 225 ms.**
 Même machine, même méthode, mesuré le 17 novembre 2026 avec voix v0.4.0.
 
+> Depuis la v0.6, la réduction de bruit du micro ajoute 10 ms (calculé, pas remesuré) : environ
+> **102 ms** pour voix.
+
 ## Résultats
 
 ### Ce que vous entendez en jouant
@@ -46,7 +49,7 @@ non mesuré ici).
 | Traitements (écho, bruit) | **aucun** (d'où le casque obligatoire) | annulation d'écho, suppression de bruit… |
 | File d'attente à la réception | **10 ms** au départ, grossit seulement si besoin | en général plus grande (non mesuré) |
 
-### Où passent les ~25 ms de voix
+### Où passent les ~35 ms de voix
 
 Chronométré à l'intérieur de voix :
 
@@ -55,6 +58,7 @@ Chronométré à l'intérieur de voix :
 | Remplir une trame de son | 10 ms |
 | Du micro au programme | 6,5 ms |
 | Codec Opus | ~2,5 ms |
+| Réduction de bruit (depuis la v0.6) | 10 ms |
 | Attendre le prochain tour de lecture | ~3,5 ms |
 | Du programme au haut-parleur | 7,25 ms |
 | **+ le réseau** | 0,3 ms en local, 21 ms via le serveur |

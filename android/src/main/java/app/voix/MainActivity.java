@@ -10,6 +10,7 @@ import android.content.res.ColorStateList;
 import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
@@ -172,9 +173,14 @@ public class MainActivity extends Activity {
         return ids.get(pos);
     }
 
-    /** Devices a call can use; null hides the rest (telephony, HDMI, Bluetooth SCO which needs call mode…). */
+    /** Devices a call can use; null hides the rest (telephony, HDMI…). */
     private static String name(AudioDeviceInfo d) {
         switch (d.getType()) {
+            // A Bluetooth headset's mic (its call mode, see route()). Its call-mode output is hidden:
+            // the headset is already listed by its normal entry.
+            case AudioDeviceInfo.TYPE_BLUETOOTH_SCO:
+                return d.isSource() && Build.VERSION.SDK_INT >= 31 ? "Bluetooth : " + d.getProductName() : null;
+            case AudioDeviceInfo.TYPE_BLE_HEADSET: return "Bluetooth : " + d.getProductName(); // LE Audio
             case AudioDeviceInfo.TYPE_BUILTIN_MIC: return "Micro du téléphone";
             case AudioDeviceInfo.TYPE_BUILTIN_SPEAKER: return "Haut-parleur du téléphone";
             case AudioDeviceInfo.TYPE_WIRED_HEADSET: return "Casque filaire";
@@ -190,8 +196,10 @@ public class MainActivity extends Activity {
     private void recovered(boolean input) {
         int id = Voix.recover(input);
         if (id == -2) return;
-        if (input) mic = id;
-        else out = id; // before the selection, so its listener does not rebuild the stream again
+        if (input) {
+            mic = id;
+            route(id);
+        } else out = id; // before the selection, so its listener does not rebuild the stream again
         Spinner list = input ? micList : outList;
         int pos = Math.max(0, (input ? micIds : outIds).indexOf(id));
         list.setSelection(pos);
@@ -204,6 +212,7 @@ public class MainActivity extends Activity {
         if (input) mic = id;
         else out = id;
         if (!connected) return;
+        if (input) route(id);
         String err = input ? Voix.setMic(id) : Voix.setOutput(id);
         if (!err.isEmpty()) Toast.makeText(this, err, Toast.LENGTH_LONG).show();
     }
@@ -212,6 +221,24 @@ public class MainActivity extends Activity {
     public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
         if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) connect();
         else setStatus("Sans accès au micro, impossible de parler.", R.color.hangup);
+    }
+
+    /**
+     * A Bluetooth mic only sends sound in the headset's call mode, which Android switches on for the
+     * "communication device" (Android 12+; older versions do not list Bluetooth mics). The headset
+     * then also plays in call mode, mono and in lower quality, until another mic is chosen.
+     * Any other id (-1 at hang-up) gives the headset back its normal mode.
+     */
+    private void route(int micId) {
+        if (Build.VERSION.SDK_INT < 31) return;
+        for (AudioDeviceInfo m : audio.getDevices(AudioManager.GET_DEVICES_INPUTS)) {
+            int type = m.getType();
+            if (m.getId() != micId || (type != AudioDeviceInfo.TYPE_BLUETOOTH_SCO && type != AudioDeviceInfo.TYPE_BLE_HEADSET)) continue;
+            for (AudioDeviceInfo d : audio.getAvailableCommunicationDevices()) {
+                if (d.getType() == type && audio.setCommunicationDevice(d)) return;
+            }
+        }
+        audio.clearCommunicationDevice();
     }
 
     /** Slider 0..60 = threshold -60..0 dB, as RMS. */
@@ -233,6 +260,7 @@ public class MainActivity extends Activity {
         setStatus("Connexion…", R.color.muted);
         float t = threshold();
         int m = mic, o = out;
+        route(m);
         new Thread(() -> {
             String err = Voix.start(inv, t, m, o);
             ui.post(() -> {
@@ -241,6 +269,7 @@ public class MainActivity extends Activity {
                 if (isDestroyed()) {
                     Voix.stop();
                 } else if (!err.isEmpty()) {
+                    route(-1);
                     setEditable(true);
                     setStatus(err, R.color.hangup);
                 } else {
@@ -260,6 +289,7 @@ public class MainActivity extends Activity {
 
     private void hangUp() {
         Voix.stop();
+        route(-1);
         connected = false;
         ui.removeCallbacks(poll);
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -276,6 +306,7 @@ public class MainActivity extends Activity {
         ui.removeCallbacks(poll);
         audio.unregisterAudioDeviceCallback(devicesChanged);
         if (connected) Voix.stop();
+        route(-1);
         super.onDestroy();
     }
 

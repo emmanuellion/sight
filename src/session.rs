@@ -7,6 +7,7 @@ use cpal::{
     BufferSize, DeviceId, ErrorKind, SampleFormat, StreamConfig, SupportedBufferSize,
     SupportedStreamConfigRange,
 };
+use nnnoiseless::DenoiseState;
 use std::{
     collections::{HashMap, hash_map::Entry},
     error::Error,
@@ -295,6 +296,16 @@ fn receive(rx: UdpSocket, sh: &Shared, auth: &Key, mix: &Speakers) {
     }
 }
 
+/// Removes steady background noise (fan, keyboard hum, street) from a 10 ms mic frame into `clean`,
+/// so the gate and the encoder only see the voice. RNNoise delays the sound by one frame (10 ms).
+/// `frame` is scaled in place: RNNoise works on 16-bit sample values.
+fn denoise_frame(st: &mut DenoiseState, frame: &mut [f32], clean: &mut [f32; FRAME]) {
+    const _: () = assert!(DenoiseState::FRAME_SIZE == FRAME);
+    frame.iter_mut().for_each(|x| *x *= 32768.0);
+    st.process_frame(clean, frame);
+    clean.iter_mut().for_each(|x| *x /= 32768.0);
+}
+
 /// Voice payload: this frame's length (2 bytes), this frame, then the previous frame again, so
 /// a lost packet is replayed from the next one (like WebRTC's RED) instead of concealed.
 /// `pkt[HEADER + 2..][..n]` holds the new frame; writes the rest, returns the payload length
@@ -332,6 +343,7 @@ fn build_input(mic: &cpal::Device, shared: &Arc<Shared>) -> Result<cpal::Stream,
     encoder.set_bitrate(opus::Bitrate::Bits(32_000))?;
     let (mut frame, mut hang, ch) = (Vec::with_capacity(FRAME), 0u32, cfg.channels as usize);
     let mut prev = Vec::with_capacity(MAX_OPUS); // last frame sent, repeated in the next packet
+    let (mut denoise, mut clean) = (DenoiseState::new(), [0.0; FRAME]);
     let mut rs = Resampler {
         step: cfg.sample_rate as f32 / RATE as f32,
         t: 0.0,
@@ -347,7 +359,8 @@ fn build_input(mic: &cpal::Device, shared: &Arc<Shared>) -> Result<cpal::Stream,
                     if frame.len() < FRAME {
                         return;
                     }
-                    let rms = (frame.iter().map(|x| x * x).sum::<f32>() / FRAME as f32).sqrt();
+                    denoise_frame(&mut denoise, &mut frame, &mut clean);
+                    let rms = (clean.iter().map(|x| x * x).sum::<f32>() / FRAME as f32).sqrt();
                     hang = if rms > f32::from_bits(sh.threshold.load(Relaxed)) {
                         HANG_FRAMES
                     } else {
@@ -358,7 +371,7 @@ fn build_input(mic: &cpal::Device, shared: &Arc<Shared>) -> Result<cpal::Stream,
                     if hang > 0 {
                         let mut pkt = [0; HEADER + 2 + 2 * MAX_OPUS + TAG];
                         let body = HEADER + 2;
-                        if let Ok(n) = encoder.encode_float(&frame, &mut pkt[body..body + MAX_OPUS])
+                        if let Ok(n) = encoder.encode_float(&clean, &mut pkt[body..body + MAX_OPUS])
                         {
                             let payload = pack_frames(&mut pkt, n, &mut prev);
                             let seq = sh.seq.fetch_add(1, Relaxed);
@@ -470,6 +483,52 @@ impl Resampler {
         self.t -= 1.0;
         self.prev = x;
     }
+}
+
+/// Diffuse noise (fan, room, street: mostly low-pitched) comes out at least 20 dB quieter, under
+/// the default gate threshold, while a voice-like sound (harmonics of 150 Hz, syllables at 4 Hz)
+/// keeps most of its level. Mic samples scaled wrong, the voice would be wiped out too.
+#[test]
+fn background_noise_is_removed_not_the_voice() {
+    // Average level in dB over the last 3 s of 5 s, once RNNoise has learnt the noise.
+    let level = |sample: &mut dyn FnMut(usize) -> f32| {
+        let (mut st, mut clean) = (DenoiseState::new(), [0.0; FRAME]);
+        let (mut before, mut after) = (0.0, 0.0);
+        for k in 0..500 {
+            let mut frame: Vec<f32> = (0..FRAME).map(|i| sample(k * FRAME + i)).collect();
+            let rms = |f: &[f32]| (f.iter().map(|x| x * x).sum::<f32>() / FRAME as f32).sqrt();
+            let r = rms(&frame);
+            denoise_frame(&mut st, &mut frame, &mut clean);
+            if k >= 200 {
+                before += r / 300.0;
+                after += rms(&clean) / 300.0;
+            }
+        }
+        (20.0 * f32::log10(before), 20.0 * f32::log10(after))
+    };
+    let (mut seed, mut low) = (1u32, 0.0f32);
+    let (noise_in, noise_out) = level(&mut |_| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        low = 0.98 * low + 0.02 * ((seed >> 8) as f32 / (1 << 24) as f32 - 0.5);
+        low
+    });
+    assert!(
+        noise_out < noise_in - 20.0,
+        "noise {noise_in} dB -> {noise_out} dB"
+    );
+    assert!(noise_out < -40.0); // the default gate threshold (0.01)
+    let (voice_in, voice_out) = level(&mut |n| {
+        let t = n as f32 / RATE as f32;
+        let syllables = (std::f32::consts::TAU * 4.0 * t).sin().max(0.0);
+        let harmonics: f32 = (1..20)
+            .map(|h| (std::f32::consts::TAU * 150.0 * h as f32 * t).sin() / h as f32)
+            .sum();
+        0.05 * syllables * harmonics
+    });
+    assert!(
+        voice_out > voice_in - 6.0,
+        "voice {voice_in} dB -> {voice_out} dB"
+    );
 }
 
 /// Packet 6 is lost on the way, yet the listener hears exactly what the sender said: the copy

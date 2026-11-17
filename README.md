@@ -8,7 +8,7 @@ pas d'entreprise entre vous : une invitation suffit.
 
 | | voix | Discord |
 |---|---|---|
-| Latence mesurée (bouche → oreille, via Internet) | **92 ms** | 225 ms |
+| Latence (bouche → oreille, via Internet) | **≈ 100 ms** | 225 ms |
 | Chiffrement de bout en bout | ✅ | ✅ |
 | Compte nécessaire | Non | Oui |
 | Serveur | Le vôtre | Celui de Discord |
@@ -94,6 +94,9 @@ cargo run --release --bin client -- <invitation>
 La barre du micro montre votre niveau. Le **trait blanc** est le seuil au-delà duquel la voix est
 envoyée : `−` et `+` le règlent (un curseur sur Android). L'appli retient l'invitation et le seuil,
 ainsi que les périphériques sur PC et Mac.
+
+Sur Android (12 et plus), le micro d'un casque Bluetooth apparaît dans la liste. Le choisir met le
+casque en mode « appel » : le son devient mono et de moindre qualité, comme au téléphone.
 
 Sur Android, **Automatique** suit le casque branché, et l'écran reste allumé pendant l'appel (Android
 coupe le micro des applis en arrière-plan).
@@ -203,6 +206,8 @@ cd android && ./gradlew assembleDebug   # → build/outputs/apk/debug/voix-debug
 <summary><b>Comment ça marche</b></summary>
 
 - UDP, codec Opus en trames de 10 ms.
+- Réduction de bruit sur le micro (RNNoise) : ventilateur, souffle de la pièce, rue… sont retirés
+  avant l'envoi, la voix passe. Coût : 10 ms de latence.
 - Chaque paquet part à la fois en direct vers les autres joueurs et vers le serveur : le premier
   arrivé est joué, le chemin le plus rapide gagne toujours.
 - Coupure réseau (Wi-Fi qui décroche, téléphone qui passe en 4G) : après 6 s sans nouvelles du

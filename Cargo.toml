@@ -9,6 +9,8 @@ chacha20poly1305 = "0.11.0"
 cpal = { version = "0.18.2", optional = true }
 getrandom = "0.4.3"
 opus = { version = "0.4.0", optional = true }
+# Mic noise suppression (RNNoise in pure Rust); default features are its command-line tool.
+nnnoiseless = { version = "0.5.2", optional = true, default-features = false }
 socket2 = "0.6.5"
 # Desktop app only. runtime_shaders: no Xcode/fxc needed at build time; the Windows manifest
 # comes from assets/app.rc (gpui's own does not reach our binary with MSVC).
@@ -17,7 +19,7 @@ gpui = { version = "0.2.2", optional = true, default-features = false, features 
 [features]
 default = ["client"]
 # The server builds without audio libs: `cargo build --release --bin serveur --no-default-features`.
-client = ["dep:cpal", "dep:opus", "dep:embed-resource"]
+client = ["dep:cpal", "dep:opus", "dep:nnnoiseless", "dep:embed-resource"]
 # Desktop app (GPUI): `cargo build --release --bin app --features app`.
 app = ["client", "dep:gpui"]
 
