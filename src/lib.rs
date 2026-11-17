@@ -38,7 +38,7 @@ pub const HEADER: usize = 13;
 pub const TAG: usize = 16;
 pub const MAX_OPUS: usize = 400;
 pub const KEEPALIVE_EVERY: Duration = Duration::from_secs(2);
-const MEMBER_TIMEOUT: Duration = Duration::from_secs(6);
+pub const MEMBER_TIMEOUT: Duration = Duration::from_secs(6);
 
 pub type Key = [u8; 32];
 
@@ -207,12 +207,16 @@ pub fn serve(sock: UdpSocket, auth: Key) {
             continue;
         };
         let pkt = &buf[..n];
+        // An empty datagram has no type byte: indexing it would crash (and systemd restarts with a new invite).
+        let Some(&kind) = pkt.first() else {
+            continue;
+        };
         if pruned.elapsed() > Duration::from_secs(1) {
             members.retain(|_, seen| seen.elapsed() < MEMBER_TIMEOUT);
             pruned = Instant::now();
         }
         let member = members.contains_key(&from);
-        match pkt[0] {
+        match kind {
             HELLO if n >= HELLO_LEN => {
                 let mut reply = vec![CHALLENGE];
                 reply.extend_from_slice(cookie(from).as_bytes());
@@ -305,6 +309,7 @@ mod tests {
         let t = Duration::from_secs(2);
 
         let (a, b, intruder) = (sock(), sock(), sock());
+        intruder.send_to(&[], addr).unwrap(); // must not crash the server
         assert_eq!(join(&a, addr, &auth, t), Some(vec![]));
         assert_eq!(
             join(&b, addr, &auth, t),

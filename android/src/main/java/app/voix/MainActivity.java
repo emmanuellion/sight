@@ -46,6 +46,11 @@ public class MainActivity extends Activity {
     private final Runnable poll = new Runnable() {
         @Override
         public void run() {
+            if (Voix.lost()) {
+                hangUp();
+                setStatus("Le serveur ne répond plus (nouvelle invitation ?)", R.color.hangup);
+                return;
+            }
             boolean talking = Voix.talking();
             meter.show(Voix.level(), threshold(), talking);
             state.setText(talking ? "● voix envoyée" : "○ silence");

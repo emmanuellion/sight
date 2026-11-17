@@ -60,6 +60,10 @@ fn run(lines: &Receiver<String>) -> Result<(), Box<dyn Error>> {
     println!("Connecté. {help}");
     loop {
         std::thread::sleep(Duration::from_millis(50));
+        if s.lost() {
+            println!();
+            return Err("le serveur ne répond plus (nouvelle invitation ?) : relance avec l'invitation actuelle".into());
+        }
         if let Ok(cmd) = lines.try_recv() {
             let switched = match cmd.trim() {
                 "m" => choose(

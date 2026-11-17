@@ -39,6 +39,8 @@ struct Shared {
     glitches: AtomicU32,
     peers: Mutex<Vec<SocketAddr>>,
     stop: AtomicBool,
+    /// The server stopped answering: restarted with a new invite, or unreachable.
+    lost: AtomicBool,
 }
 
 /// A running call; dropping it hangs up (the server forgets us after its member timeout).
@@ -94,6 +96,7 @@ impl Session {
             glitches: AtomicU32::new(0),
             peers: Mutex::new(first_peers),
             stop: AtomicBool::new(false),
+            lost: AtomicBool::new(false),
         });
         let speakers = Speakers::default();
         let input = build_input(mic, &shared)?;
@@ -104,8 +107,15 @@ impl Session {
         let (sh, mix) = (shared.clone(), speakers.clone());
         std::thread::spawn(move || {
             let mut buf = [0; 1500];
-            let mut last_keepalive = Instant::now();
+            let (mut last_keepalive, mut last_peers) = (Instant::now(), Instant::now());
             while !sh.stop.load(Relaxed) {
+                // The server answers every keepalive. Silence means we are no longer a member (e.g. the
+                // invite was revoked): stop the direct traffic too, or a kicked player keeps hearing us.
+                if last_peers.elapsed() > MEMBER_TIMEOUT {
+                    sh.peers.lock().unwrap().clear();
+                    sh.lost.store(true, Relaxed);
+                    break;
+                }
                 if last_keepalive.elapsed() >= KEEPALIVE_EVERY {
                     let _ = rx.send_to(&[KEEPALIVE], server);
                     last_keepalive = Instant::now();
@@ -114,9 +124,10 @@ impl Session {
                     continue;
                 };
                 let pkt = &mut buf[..n];
-                if from == server && pkt[0] == PEERS {
+                if from == server && pkt.first() == Some(&PEERS) {
                     if let Some(p) = parse_peers(&auth, pkt) {
                         *sh.peers.lock().unwrap() = p;
+                        last_peers = Instant::now();
                     }
                     continue;
                 }
@@ -163,6 +174,11 @@ impl Session {
 
     pub fn talking(&self) -> bool {
         self.shared.talking.load(Relaxed)
+    }
+
+    /// True once the server stopped answering; the call is over, start a new one.
+    pub fn lost(&self) -> bool {
+        self.shared.lost.load(Relaxed)
     }
 
     pub fn glitches(&self) -> u32 {

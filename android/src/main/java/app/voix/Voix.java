@@ -30,5 +30,8 @@ final class Voix {
     /** Players in the call, us included. */
     static native int players();
 
+    /** The server stopped answering (new invite or unreachable): the call is over. */
+    static native boolean lost();
+
     static native void setThreshold(float threshold);
 }

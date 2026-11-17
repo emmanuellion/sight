@@ -131,6 +131,12 @@ pub extern "system" fn Java_app_voix_Voix_players(_: EnvUnowned, _: JClass) -> j
     session(|s| s.players() as jint).unwrap_or(0)
 }
 
+/// The server stopped answering (new invite or unreachable): the call is over.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_voix_Voix_lost(_: EnvUnowned, _: JClass) -> jboolean {
+    session(|s| s.lost()).unwrap_or(false)
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_voix_Voix_setThreshold(_: EnvUnowned, _: JClass, t: jfloat) {
     session(|s| s.set_threshold(t));

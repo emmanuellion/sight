@@ -15,7 +15,6 @@ socket2 = "0.6.5"
 default = ["client"]
 # The server builds without audio libs: `cargo build --release --bin serveur --no-default-features`.
 client = ["dep:cpal", "dep:opus", "dep:embed-resource"]
-embed-resource = ["dep:embed-resource"]
 
 [[bin]]
 name = "client"
