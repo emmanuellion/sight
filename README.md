@@ -13,6 +13,10 @@ Au premier lancement :
 **macOS / Linux** : `cargo run --release --bin client -- <invitation>`
 (Linux : `sudo apt install cmake libasound2-dev` avant).
 
+Au lancement, choisir le micro et la sortie audio par leur numéro (Entrée = périphérique par défaut).
+Ensuite, une ligne montre en permanence le niveau du micro ; `|` marque le seuil au-delà duquel
+la voix est envoyée (« ● voix envoyée »).
+
 Casque obligatoire (pas d'annulation d'écho). Si le micro coupe ou laisse passer le bruit,
 ajuster le seuil : `voix.exe <invitation> 0.02` (défaut 0.01).
 

@@ -6,8 +6,11 @@ use std::{
     collections::HashMap,
     error::Error,
     net::{SocketAddr, ToSocketAddrs, UdpSocket},
-    sync::{Arc, Mutex},
-    time::Duration,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+    },
+    time::{Duration, Instant},
 };
 use voix::*;
 
@@ -39,6 +42,17 @@ fn run() -> Result<(), Box<dyn Error>> {
     let (server, secret) =
         parse_invite(&invite).ok_or("invitation mal formée (attendu : ip:port/clé)")?;
     let threshold: f32 = args.get(2).map(|s| s.parse()).transpose()?.unwrap_or(0.01);
+    let host = cpal::default_host();
+    let mic = choose(
+        "Micro",
+        host.input_devices()?.collect(),
+        host.default_input_device(),
+    )?;
+    let out = choose(
+        "Sortie audio",
+        host.output_devices()?.collect(),
+        host.default_output_device(),
+    )?;
     let (auth, voice) = derive(&secret);
     let server: SocketAddr = server
         .to_socket_addrs()?
@@ -58,9 +72,6 @@ fn run() -> Result<(), Box<dyn Error>> {
     let speakers = Arc::new(Mutex::new(HashMap::<[u8; 8], Speaker>::new()));
     sock.set_read_timeout(None)?;
 
-    let host = cpal::default_host();
-    let mic = host.default_input_device().ok_or("aucun micro")?;
-    let out = host.default_output_device().ok_or("aucune sortie audio")?;
     let in_cfg = pick_config(mic.supported_input_configs()?)?;
     let out_cfg = pick_config(out.supported_output_configs()?)?;
     if out_cfg.sample_rate != RATE {
@@ -74,6 +85,11 @@ fn run() -> Result<(), Box<dyn Error>> {
     let c = cipher(&voice);
     let id: [u8; 8] = random();
     let (tx, tx_peers) = (sock.try_clone()?, peers.clone());
+    // Loudest frame RMS since the last redraw, as f32 bits (non-negative floats order like their bits).
+    let level = Arc::new(AtomicU32::new(0));
+    let talking = Arc::new(AtomicBool::new(false));
+    let glitches = Arc::new(AtomicU32::new(0));
+    let (lvl, talk) = (level.clone(), talking.clone());
     let (mut frame, mut seq, mut hang, ch) = (
         Vec::with_capacity(FRAME),
         0u32,
@@ -100,6 +116,8 @@ fn run() -> Result<(), Box<dyn Error>> {
                     } else {
                         hang.saturating_sub(1)
                     };
+                    lvl.fetch_max(rms.to_bits(), Relaxed);
+                    talk.store(hang > 0, Relaxed);
                     if hang > 0 {
                         let mut pkt = [0; HEADER + MAX_OPUS + TAG];
                         if let Ok(n) =
@@ -117,7 +135,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 });
             }
         },
-        |e| eprintln!("micro : {e}"),
+        audio_error("micro", glitches.clone()),
         None,
     )?;
 
@@ -136,7 +154,7 @@ fn run() -> Result<(), Box<dyn Error>> {
                 f.fill(s.clamp(-1.0, 1.0));
             }
         },
-        |e| eprintln!("haut-parleur : {e}"),
+        audio_error("haut-parleur", glitches.clone()),
         None,
     )?;
     input.play()?;
@@ -170,10 +188,117 @@ fn run() -> Result<(), Box<dyn Error>> {
         }
     });
 
+    let mut last_keepalive = Instant::now();
     loop {
-        std::thread::sleep(KEEPALIVE_EVERY);
-        let _ = sock.send_to(&[KEEPALIVE], server);
+        std::thread::sleep(Duration::from_millis(50));
+        if last_keepalive.elapsed() >= KEEPALIVE_EVERY {
+            let _ = sock.send_to(&[KEEPALIVE], server);
+            last_keepalive = Instant::now();
+        }
+        let rms = f32::from_bits(level.swap(0, Relaxed));
+        print!(
+            "\r{}",
+            meter(
+                rms,
+                threshold,
+                talking.load(Relaxed),
+                glitches.load(Relaxed)
+            )
+        );
+        std::io::Write::flush(&mut std::io::stdout())?;
     }
+}
+
+/// Numbered device list; Enter keeps the system default.
+fn choose(
+    label: &str,
+    mut devices: Vec<cpal::Device>,
+    default: Option<cpal::Device>,
+) -> Result<cpal::Device, Box<dyn Error>> {
+    if devices.is_empty() {
+        return Err(format!("{label} : aucun périphérique").into());
+    }
+    let def = default
+        .and_then(|d| d.id().ok())
+        .and_then(|id| devices.iter().position(|d| d.id().ok() == Some(id.clone())));
+    println!("\n{label} :");
+    for (i, d) in devices.iter().enumerate() {
+        let tag = if Some(i) == def {
+            "  (par défaut)"
+        } else {
+            ""
+        };
+        println!("  {}. {d}{tag}", i + 1);
+    }
+    loop {
+        print!(
+            "Numéro{} : ",
+            if def.is_some() {
+                " (Entrée = par défaut)"
+            } else {
+                ""
+            }
+        );
+        std::io::Write::flush(&mut std::io::stdout())?;
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line)? == 0 {
+            return Err("entrée fermée".into());
+        }
+        let pick = match line.trim() {
+            "" => def,
+            s => s.parse::<usize>().ok().and_then(|n| n.checked_sub(1)),
+        };
+        if let Some(i) = pick.filter(|&i| i < devices.len()) {
+            return Ok(devices.swap_remove(i));
+        }
+    }
+}
+
+/// Glitches (WASAPI discontinuities, overloads) are counted on the status line instead of
+/// printed, so they don't break the level meter; real errors still print.
+fn audio_error(what: &'static str, glitches: Arc<AtomicU32>) -> impl FnMut(cpal::Error) {
+    move |e| {
+        if e.kind() == cpal::ErrorKind::Xrun {
+            glitches.fetch_add(1, Relaxed);
+        } else {
+            eprintln!("\n{what} : {e}");
+        }
+    }
+}
+
+/// Status line: mic level on a -60..0 dB bar, `|` marks the voice gate threshold.
+fn meter(rms: f32, threshold: f32, talking: bool, glitches: u32) -> String {
+    const W: usize = 30;
+    let pos =
+        |x: f32| (((20.0 * x.max(1e-6).log10() + 60.0) / 60.0).clamp(0.0, 1.0) * W as f32) as usize;
+    let (n, t) = (pos(rms), pos(threshold).min(W - 1));
+    let bar: String = (0..W)
+        .map(|i| match i {
+            _ if i == t => '|',
+            _ if i < n => '█',
+            _ => '·',
+        })
+        .collect();
+    let state = if talking {
+        "● voix envoyée"
+    } else {
+        "○ silence     "
+    };
+    let glitch = if glitches > 0 {
+        format!("  coupures : {glitches}")
+    } else {
+        String::new()
+    };
+    format!("micro {bar} {state}{glitch}  ")
+}
+
+#[test]
+fn meter_scales_level() {
+    let silent = meter(0.0, 0.01, false, 0);
+    assert!(!silent.contains('█') && silent.contains('|') && silent.contains("silence"));
+    let loud = meter(1.0, 0.01, true, 2);
+    assert_eq!(loud.matches('█').count(), 29); // full bar minus the threshold mark
+    assert!(loud.contains("voix envoyée") && loud.contains("coupures : 2"));
 }
 
 /// Opus works at 48 kHz: prefer a device config that runs at 48 kHz natively, else the closest rate.
