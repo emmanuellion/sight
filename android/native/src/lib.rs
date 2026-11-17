@@ -154,6 +154,32 @@ pub extern "system" fn Java_app_voix_Voix_recover(
         .unwrap_or(-2)
 }
 
+/// False once hung up, including from the notification (CallService).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_voix_Voix_inCall(_: EnvUnowned, _: JClass) -> jboolean {
+    SESSION.lock().unwrap().is_some()
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_voix_Voix_muted(_: EnvUnowned, _: JClass) -> jboolean {
+    session(|s| s.muted()).unwrap_or(false)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_voix_Voix_deafened(_: EnvUnowned, _: JClass) -> jboolean {
+    session(|s| s.deafened()).unwrap_or(false)
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_voix_Voix_setMuted(_: EnvUnowned, _: JClass, on: jboolean) {
+    session(|s| s.set_muted(on));
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_voix_Voix_setDeafened(_: EnvUnowned, _: JClass, on: jboolean) {
+    session(|s| s.set_deafened(on));
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_voix_Voix_setThreshold(_: EnvUnowned, _: JClass, t: jfloat) {
     session(|s| s.set_threshold(t));

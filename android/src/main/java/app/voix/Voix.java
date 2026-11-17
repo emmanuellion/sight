@@ -40,4 +40,17 @@ final class Voix {
     static native int recover(boolean input);
 
     static native void setThreshold(float threshold);
+
+    /** False once hung up, including from the notification. */
+    static native boolean inCall();
+
+    /** Mic off: nothing is sent. Until hang-up. */
+    static native void setMuted(boolean on);
+
+    static native boolean muted();
+
+    /** Sound off: the others are not heard. Until hang-up. */
+    static native void setDeafened(boolean on);
+
+    static native boolean deafened();
 }

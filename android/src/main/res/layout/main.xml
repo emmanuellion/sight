@@ -82,6 +82,28 @@
         android:textSize="17sp"
         android:textStyle="bold" />
 
+    <!-- Shown during a call only. -->
+    <LinearLayout
+        android:id="@+id/toggles"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="10dp"
+        android:orientation="horizontal"
+        android:visibility="gone">
+
+        <Button
+            android:id="@+id/mute"
+            style="@style/Toggle"
+            android:layout_marginEnd="5dp"
+            android:text="Couper le micro" />
+
+        <Button
+            android:id="@+id/deafen"
+            style="@style/Toggle"
+            android:layout_marginStart="5dp"
+            android:text="Couper le son" />
+    </LinearLayout>
+
     <TextView
         android:id="@+id/status"
         android:layout_width="match_parent"

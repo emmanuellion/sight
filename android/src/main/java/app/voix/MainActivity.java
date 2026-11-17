@@ -15,7 +15,6 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.View;
-import android.view.WindowManager;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.AdapterView;
@@ -31,7 +30,10 @@ import java.util.List;
 
 public class MainActivity extends Activity {
     private EditText invite;
-    private Button paste, join;
+    private Button paste, join, mute, deafen;
+    private View toggles;
+    /** Mic and sound off as shown; the call holds the truth (the notification can mute too). */
+    private boolean muted, deafened;
     private TextView status, state;
     private LevelMeter meter;
     private SeekBar seek;
@@ -52,12 +54,17 @@ public class MainActivity extends Activity {
                 setStatus("Le serveur ne répond plus (nouvelle invitation ?)", R.color.hangup);
                 return;
             }
+            if (!Voix.inCall()) { // hung up from the notification
+                hangUp();
+                return;
+            }
+            showOff(Voix.muted(), Voix.deafened());
             recovered(true);
             recovered(false);
             boolean talking = Voix.talking();
             meter.show(Voix.level(), threshold(), talking);
-            state.setText(talking ? "● voix envoyée" : "○ silence");
-            state.setTextColor(getColor(talking ? R.color.voice : R.color.muted));
+            state.setText(muted ? "✕ micro coupé" : talking ? "● voix envoyée" : "○ silence");
+            state.setTextColor(getColor(muted ? R.color.hangup : talking ? R.color.voice : R.color.muted));
             int n = Voix.players();
             if (Voix.reconnecting()) setStatus("Reconnexion…", R.color.muted);
             else setStatus(n <= 1 ? "Connecté · seul pour l’instant" : "Connecté · " + n + " personnes", R.color.muted);
@@ -86,6 +93,9 @@ public class MainActivity extends Activity {
         invite = findViewById(R.id.invite);
         paste = findViewById(R.id.paste);
         join = findViewById(R.id.join);
+        mute = findViewById(R.id.mute);
+        deafen = findViewById(R.id.deafen);
+        toggles = findViewById(R.id.toggles);
         status = findViewById(R.id.status);
         state = findViewById(R.id.state);
         meter = findViewById(R.id.meter);
@@ -124,7 +134,19 @@ public class MainActivity extends Activity {
         join.setOnClickListener(v -> {
             if (connected) hangUp();
             else if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) connect();
-            else requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, 1);
+            else if (Build.VERSION.SDK_INT >= 33) {
+                // The notification of a running call needs its own permission since Android 13.
+                requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS}, 1);
+            } else requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, 1);
+        });
+        mute.setOnClickListener(v -> {
+            Voix.setMuted(!Voix.muted());
+            CallService.refresh(this);
+            showOff(Voix.muted(), Voix.deafened());
+        });
+        deafen.setOnClickListener(v -> {
+            Voix.setDeafened(!Voix.deafened());
+            showOff(Voix.muted(), Voix.deafened());
         });
         micList.setOnItemSelectedListener(onPick(true));
         outList.setOnItemSelectedListener(onPick(false));
@@ -278,9 +300,10 @@ public class MainActivity extends Activity {
                     Voix.setThreshold(threshold());
                     if (mic != m) use(true, mic, true);
                     if (out != o) use(false, out, true);
-                    // Android cuts the mic of apps in the background: the screen stays on during a call.
-                    getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                    // Android cuts the mic of background apps unless a service with a notification runs.
+                    CallService.start(this);
                     setJoin("Raccrocher", R.color.hangup, R.color.text);
+                    toggles.setVisibility(View.VISIBLE);
                     ui.post(poll);
                 }
             });
@@ -290,9 +313,11 @@ public class MainActivity extends Activity {
     private void hangUp() {
         Voix.stop();
         route(-1);
+        CallService.stop(this);
         connected = false;
+        showOff(false, false);
+        toggles.setVisibility(View.GONE);
         ui.removeCallbacks(poll);
-        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         setJoin("Rejoindre", R.color.voice, R.color.bg);
         setEditable(true);
         setStatus("", R.color.muted);
@@ -305,7 +330,10 @@ public class MainActivity extends Activity {
     protected void onDestroy() {
         ui.removeCallbacks(poll);
         audio.unregisterAudioDeviceCallback(devicesChanged);
-        if (connected) Voix.stop();
+        if (connected) { // closing the app hangs up
+            Voix.stop();
+            CallService.stop(this);
+        }
         route(-1);
         super.onDestroy();
     }
@@ -314,6 +342,17 @@ public class MainActivity extends Activity {
         join.setText(text);
         join.setBackgroundTintList(ColorStateList.valueOf(getColor(color)));
         join.setTextColor(getColor(textColor));
+    }
+
+    /** Shows mic muted / sound off on the buttons, only on change (polled every 50 ms). */
+    private void showOff(boolean mic, boolean sound) {
+        if (mic == muted && sound == deafened) return;
+        muted = mic;
+        deafened = sound;
+        mute.setText(mic ? "Rétablir le micro" : "Couper le micro");
+        deafen.setText(sound ? "Rétablir le son" : "Couper le son");
+        mute.setBackgroundTintList(ColorStateList.valueOf(getColor(mic ? R.color.hangup : R.color.surface)));
+        deafen.setBackgroundTintList(ColorStateList.valueOf(getColor(sound ? R.color.hangup : R.color.surface)));
     }
 
     private void setEditable(boolean on) {

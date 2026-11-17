@@ -56,7 +56,7 @@ fn run(lines: &Receiver<String>) -> Result<(), Box<dyn Error>> {
     )?;
     let mut s = Session::start(&invite, &mic, &out, threshold)?;
     let (mut mic_id, mut out_id) = (mic.id().ok(), out.id().ok());
-    let help = "Changer de micro : m puis Entrée. De sortie : s puis Entrée. Ctrl+C pour quitter.";
+    let help = "Puis Entrée : m change de micro, s de sortie, c coupe/rétablit le micro, a le son. Ctrl+C pour quitter.";
     println!("Connecté. {help}");
     loop {
         std::thread::sleep(Duration::from_millis(50));
@@ -86,6 +86,14 @@ fn run(lines: &Receiver<String>) -> Result<(), Box<dyn Error>> {
                     mic_id = d.id().ok();
                     Ok(())
                 }),
+                "c" => {
+                    s.set_muted(!s.muted());
+                    Ok(())
+                }
+                "a" => {
+                    s.set_deafened(!s.deafened());
+                    Ok(())
+                }
                 "s" => choose(
                     lines,
                     "Sortie audio",
@@ -111,6 +119,7 @@ fn run(lines: &Receiver<String>) -> Result<(), Box<dyn Error>> {
                 s.take_level(),
                 threshold,
                 s.talking(),
+                (s.muted(), s.deafened()),
                 (!s.reconnecting()).then(|| s.players()),
                 s.glitches()
             )
@@ -159,8 +168,15 @@ fn choose(
 }
 
 /// Status line: mic level on a -60..0 dB bar, `|` marks the voice gate threshold.
-/// `players` is None while rejoining after a network drop.
-fn meter(rms: f32, threshold: f32, talking: bool, players: Option<usize>, glitches: u32) -> String {
+/// `off`: (mic muted, sound off). `players` is None while rejoining after a network drop.
+fn meter(
+    rms: f32,
+    threshold: f32,
+    talking: bool,
+    off: (bool, bool),
+    players: Option<usize>,
+    glitches: u32,
+) -> String {
     const W: usize = 30;
     let pos = |x: f32| (level_pos(x) * W as f32) as usize;
     let (n, t) = (pos(rms), pos(threshold).min(W - 1));
@@ -171,11 +187,12 @@ fn meter(rms: f32, threshold: f32, talking: bool, players: Option<usize>, glitch
             _ => '·',
         })
         .collect();
-    let state = if talking {
-        "● voix envoyée"
-    } else {
-        "○ silence     "
+    let state = match (off.0, talking) {
+        (true, _) => "✕ micro coupé",
+        (_, true) => "● voix envoyée",
+        _ => "○ silence     ",
     };
+    let sound = if off.1 { "  son coupé" } else { "" };
     let who = match players {
         None => "reconnexion…".to_string(),
         Some(1) => "seul connecté".to_string(),
@@ -186,17 +203,19 @@ fn meter(rms: f32, threshold: f32, talking: bool, players: Option<usize>, glitch
     } else {
         String::new()
     };
-    format!("micro {bar} {state}  {who}{glitch}  ")
+    format!("micro {bar} {state}  {who}{sound}{glitch}  ")
 }
 
 #[test]
 fn meter_scales_level() {
-    let silent = meter(0.0, 0.01, false, Some(1), 0);
+    let silent = meter(0.0, 0.01, false, (false, false), Some(1), 0);
     assert!(!silent.contains('█') && silent.contains('|') && silent.contains("silence"));
     assert!(silent.contains("seul connecté"));
-    let loud = meter(1.0, 0.01, true, Some(3), 2);
+    let loud = meter(1.0, 0.01, true, (false, false), Some(3), 2);
     assert_eq!(loud.matches('█').count(), 29); // full bar minus the threshold mark
     assert!(loud.contains("voix envoyée") && loud.contains("3 connectés"));
     assert!(loud.contains("coupures : 2"));
-    assert!(meter(0.0, 0.01, false, None, 0).contains("reconnexion"));
+    assert!(meter(0.0, 0.01, false, (false, false), None, 0).contains("reconnexion"));
+    let off = meter(0.5, 0.01, false, (true, true), Some(2), 0);
+    assert!(off.contains("micro coupé") && off.contains("son coupé"));
 }

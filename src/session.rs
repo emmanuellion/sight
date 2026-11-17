@@ -41,6 +41,10 @@ struct Shared {
     /// Voice gate threshold (RMS), as f32 bits.
     threshold: AtomicU32,
     talking: AtomicBool,
+    /// Mic muted: nothing is sent, but the level still shows, so the player sees the mic works.
+    muted: AtomicBool,
+    /// Sound off: voice is still received and decoded (buffers stay in step), just not played.
+    deafened: AtomicBool,
     /// Audio glitches (WASAPI discontinuities, overloads), counted rather than printed.
     glitches: AtomicU32,
     peers: Mutex<Vec<SocketAddr>>,
@@ -71,6 +75,8 @@ impl Shared {
             level: AtomicU32::new(0),
             threshold: AtomicU32::new(threshold.to_bits()),
             talking: AtomicBool::new(false),
+            muted: AtomicBool::new(false),
+            deafened: AtomicBool::new(false),
             glitches: AtomicU32::new(0),
             peers: Mutex::new(peers),
             stop: AtomicBool::new(false),
@@ -208,6 +214,24 @@ impl Session {
         self.shared.threshold.store(t.to_bits(), Relaxed);
     }
 
+    /// Mic on/off. Lasts until hang-up, across device switches.
+    pub fn set_muted(&self, on: bool) {
+        self.shared.muted.store(on, Relaxed);
+    }
+
+    pub fn muted(&self) -> bool {
+        self.shared.muted.load(Relaxed)
+    }
+
+    /// Hearing the others on/off. Lasts until hang-up, across device switches.
+    pub fn set_deafened(&self, on: bool) {
+        self.shared.deafened.store(on, Relaxed);
+    }
+
+    pub fn deafened(&self) -> bool {
+        self.shared.deafened.load(Relaxed)
+    }
+
     pub fn talking(&self) -> bool {
         self.shared.talking.load(Relaxed)
     }
@@ -339,53 +363,23 @@ fn push_voice(sp: &mut Speaker, seq: u32, p: &[u8]) {
 /// Receivers keep whichever copy arrives first, so the fastest path always wins.
 fn build_input(mic: &cpal::Device, shared: &Arc<Shared>) -> Result<cpal::Stream, Box<dyn Error>> {
     let cfg = pick_config(mic.supported_input_configs()?)?;
-    let mut encoder = opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::LowDelay)?;
-    encoder.set_bitrate(opus::Bitrate::Bits(32_000))?;
-    let (mut frame, mut hang, ch) = (Vec::with_capacity(FRAME), 0u32, cfg.channels as usize);
-    let mut prev = Vec::with_capacity(MAX_OPUS); // last frame sent, repeated in the next packet
-    let (mut denoise, mut clean) = (DenoiseState::new(), [0.0; FRAME]);
+    let mut tx = Sender::new(shared.clone())?;
+    let (mut frame, ch) = (Vec::with_capacity(FRAME), cfg.channels as usize);
     let mut rs = Resampler {
         step: cfg.sample_rate as f32 / RATE as f32,
         t: 0.0,
         prev: 0.0,
     };
-    let sh = shared.clone();
     let stream = mic.build_input_stream(
         cfg,
         move |data: &[f32], _: &_| {
             for s in data.chunks(ch) {
                 rs.push(s[0], |y| {
                     frame.push(y);
-                    if frame.len() < FRAME {
-                        return;
+                    if frame.len() == FRAME {
+                        tx.frame(&mut frame);
+                        frame.clear();
                     }
-                    denoise_frame(&mut denoise, &mut frame, &mut clean);
-                    let rms = (clean.iter().map(|x| x * x).sum::<f32>() / FRAME as f32).sqrt();
-                    hang = if rms > f32::from_bits(sh.threshold.load(Relaxed)) {
-                        HANG_FRAMES
-                    } else {
-                        hang.saturating_sub(1)
-                    };
-                    sh.level.fetch_max(rms.to_bits(), Relaxed);
-                    sh.talking.store(hang > 0, Relaxed);
-                    if hang > 0 {
-                        let mut pkt = [0; HEADER + 2 + 2 * MAX_OPUS + TAG];
-                        let body = HEADER + 2;
-                        if let Ok(n) = encoder.encode_float(&clean, &mut pkt[body..body + MAX_OPUS])
-                        {
-                            let payload = pack_frames(&mut pkt, n, &mut prev);
-                            let seq = sh.seq.fetch_add(1, Relaxed);
-                            let len = seal_voice(&sh.cipher, sh.id, seq, &mut pkt, payload);
-                            let _ = sh.sock.send_to(&pkt[..len], sh.server);
-                            for p in sh.peers.lock().unwrap().iter() {
-                                let _ = sh.sock.send_to(&pkt[..len], p);
-                            }
-                        }
-                    } else {
-                        // The next packet starts a new sentence: a copy would replay words from before the silence.
-                        prev.clear();
-                    }
-                    frame.clear();
                 });
             }
         },
@@ -394,6 +388,70 @@ fn build_input(mic: &cpal::Device, shared: &Arc<Shared>) -> Result<cpal::Stream,
     )?;
     stream.play()?;
     Ok(stream)
+}
+
+/// What becomes of each 10 ms of mic sound, once at 48 kHz: noise removed, voice gate, Opus,
+/// encryption, sent.
+struct Sender {
+    sh: Arc<Shared>,
+    encoder: opus::Encoder,
+    denoise: Box<DenoiseState<'static>>,
+    clean: [f32; FRAME],
+    /// Last frame sent, repeated in the next packet.
+    prev: Vec<u8>,
+    /// Frames left before the gate closes.
+    hang: u32,
+}
+
+impl Sender {
+    fn new(sh: Arc<Shared>) -> Result<Sender, Box<dyn Error>> {
+        let mut encoder =
+            opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::LowDelay)?;
+        encoder.set_bitrate(opus::Bitrate::Bits(32_000))?;
+        Ok(Sender {
+            sh,
+            encoder,
+            denoise: DenoiseState::new(),
+            clean: [0.0; FRAME],
+            prev: Vec::with_capacity(MAX_OPUS),
+            hang: 0,
+        })
+    }
+
+    fn frame(&mut self, frame: &mut [f32]) {
+        let sh = &*self.sh;
+        denoise_frame(&mut self.denoise, frame, &mut self.clean);
+        let rms = (self.clean.iter().map(|x| x * x).sum::<f32>() / FRAME as f32).sqrt();
+        self.hang = if rms > f32::from_bits(sh.threshold.load(Relaxed)) {
+            HANG_FRAMES
+        } else {
+            self.hang.saturating_sub(1)
+        };
+        sh.level.fetch_max(rms.to_bits(), Relaxed);
+        let send = self.hang > 0 && !sh.muted.load(Relaxed);
+        sh.talking.store(send, Relaxed);
+        if !send {
+            // The next packet starts a new sentence: its copy must not replay words from before
+            // the silence, nor what was said while muted.
+            self.prev.clear();
+            return;
+        }
+        let mut pkt = [0; HEADER + 2 + 2 * MAX_OPUS + TAG];
+        let body = HEADER + 2;
+        let Ok(n) = self
+            .encoder
+            .encode_float(&self.clean, &mut pkt[body..body + MAX_OPUS])
+        else {
+            return;
+        };
+        let payload = pack_frames(&mut pkt, n, &mut self.prev);
+        let seq = sh.seq.fetch_add(1, Relaxed);
+        let len = seal_voice(&sh.cipher, sh.id, seq, &mut pkt, payload);
+        let _ = sh.sock.send_to(&pkt[..len], sh.server);
+        for p in sh.peers.lock().unwrap().iter() {
+            let _ = sh.sock.send_to(&pkt[..len], p);
+        }
+    }
 }
 
 /// Mix every speaker; decoding happens here, just in time (see Speaker).
@@ -406,7 +464,7 @@ fn build_output(
     if cfg.sample_rate != RATE {
         return Err("la sortie audio ne supporte pas 48 kHz".into());
     }
-    let (mix, och) = (speakers.clone(), cfg.channels as usize);
+    let (mix, och, sh) = (speakers.clone(), cfg.channels as usize, shared.clone());
     let mut mono = Vec::with_capacity(8192);
     let stream = out.build_output_stream(
         cfg,
@@ -415,6 +473,9 @@ fn build_output(
             mono.resize(data.len() / och, 0.0);
             for sp in mix.lock().unwrap().values_mut() {
                 sp.mix_into(&mut mono);
+            }
+            if sh.deafened.load(Relaxed) {
+                mono.fill(0.0);
             }
             for (f, s) in data.chunks_mut(och).zip(&mono) {
                 f.fill(s.clamp(-1.0, 1.0));
@@ -529,6 +590,61 @@ fn background_noise_is_removed_not_the_voice() {
         voice_out > voice_in - 6.0,
         "voice {voice_in} dB -> {voice_out} dB"
     );
+}
+
+/// Nothing said while muted leaves the computer: no packet, and the first packet after unmuting
+/// carries no copy of the previous (muted) frame.
+#[test]
+fn muted_mic_sends_nothing() {
+    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    server.set_nonblocking(true).unwrap();
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let voice = random();
+    let sh = Arc::new(Shared::new(
+        sock,
+        server.local_addr().unwrap(),
+        &voice,
+        vec![],
+        0.0, // any sound opens the gate
+    ));
+    let mut tx = Sender::new(sh.clone()).unwrap();
+    let speech = |k: usize| -> Vec<f32> {
+        (0..FRAME)
+            .map(|i| ((k * FRAME + i) as f32 * 0.02).sin() * 0.3)
+            .collect()
+    };
+    let mut buf = [0; 1500];
+    let mut received = || {
+        std::thread::sleep(Duration::from_millis(20));
+        let mut payloads = vec![];
+        while let Ok(n) = server.recv(&mut buf) {
+            let (_, _, p) = open_voice(&cipher(&voice), &mut buf[..n]).unwrap();
+            payloads.push(p.to_vec());
+        }
+        payloads
+    };
+    for k in 0..3 {
+        tx.frame(&mut speech(k)); // talking normally first: copies are on
+    }
+    assert_eq!(received().len(), 3);
+    sh.muted.store(true, Relaxed);
+    for k in 3..50 {
+        tx.frame(&mut speech(k));
+    }
+    assert!(received().is_empty(), "sent while muted");
+    assert!(!sh.talking.load(Relaxed));
+    sh.muted.store(false, Relaxed);
+    tx.frame(&mut speech(50));
+    tx.frame(&mut speech(51));
+    let sent = received();
+    assert_eq!(sent.len(), 2);
+    let copy_len = |p: &[u8]| p.len() - 2 - u16::from_be_bytes([p[0], p[1]]) as usize;
+    assert_eq!(
+        copy_len(&sent[0]),
+        0,
+        "muted speech repeated after unmuting"
+    );
+    assert!(copy_len(&sent[1]) > 0); // copies resume from there
 }
 
 /// Packet 6 is lost on the way, yet the listener hears exactly what the sender said: the copy

@@ -329,6 +329,7 @@ impl Render for Voix {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let connected = self.session.as_ref();
         let talking = connected.is_some_and(|s| s.talking());
+        let muted = connected.is_some_and(|s| s.muted());
         // Who is in the call stays visible even when a note (error) shows below it.
         let call = connected.map(|s| {
             let glitches = match s.glitches() {
@@ -445,11 +446,15 @@ impl Render for Voix {
                         div()
                             .flex_1()
                             .text_sm()
-                            .text_color(rgb(if talking { VOICE } else { MUTED }))
-                            .child(if talking {
-                                "● voix envoyée"
-                            } else {
-                                "○ silence"
+                            .text_color(rgb(match (muted, talking) {
+                                (true, _) => HANGUP,
+                                (_, true) => VOICE,
+                                _ => MUTED,
+                            }))
+                            .child(match (muted, talking) {
+                                (true, _) => "✕ micro coupé",
+                                (_, true) => "● voix envoyée",
+                                _ => "○ silence",
                             }),
                     )
                     .child(
@@ -507,6 +512,47 @@ impl Render for Voix {
                     .text_sm()
                     .text_color(rgb(note_color))
                     .child(note),
+            )
+            .when_some(
+                connected.map(|s| (s.muted(), s.deafened())),
+                |d, (muted, deaf)| {
+                    // Red while off, labelled with what a click does.
+                    let toggle = |id, off: bool, text: [&'static str; 2]| {
+                        button(
+                            id,
+                            text[off as usize],
+                            if off { HANGUP } else { SURFACE },
+                            TEXT,
+                        )
+                        .flex_1()
+                        .border_1()
+                        .border_color(rgb(LINE))
+                    };
+                    d.child(
+                        div()
+                            .mt_2()
+                            .flex()
+                            .gap_2()
+                            .child(
+                                toggle("mute", muted, ["Couper le micro", "Rétablir le micro"])
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(s) = &this.session {
+                                            s.set_muted(!s.muted());
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                toggle("deafen", deaf, ["Couper le son", "Rétablir le son"])
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if let Some(s) = &this.session {
+                                            s.set_deafened(!s.deafened());
+                                        }
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                },
             )
             .child(
                 button("join", join_text, join_bg, join_fg)

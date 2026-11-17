@@ -91,6 +91,10 @@ cargo run --release --bin client -- <invitation>
    (casque débranché, pilote planté), voix passe tout seul sur celui du système, sinon sur le
    suivant qui marche, et l'affiche. Partout, y compris dans la version terminal.
 
+Pendant l'appel, **Couper le micro** et **Couper le son** (en rouge quand ils sont actifs) se
+retrouvent au-dessus de **Raccrocher**. Micro coupé, rien ne part, mais la barre continue de bouger
+pour montrer que le micro marche. Les deux se réinitialisent au raccrochage.
+
 La barre du micro montre votre niveau. Le **trait blanc** est le seuil au-delà duquel la voix est
 envoyée : `−` et `+` le règlent (un curseur sur Android). L'appli retient l'invitation et le seuil,
 ainsi que les périphériques sur PC et Mac.
@@ -98,8 +102,9 @@ ainsi que les périphériques sur PC et Mac.
 Sur Android (12 et plus), le micro d'un casque Bluetooth apparaît dans la liste. Le choisir met le
 casque en mode « appel » : le son devient mono et de moindre qualité, comme au téléphone.
 
-Sur Android, **Automatique** suit le casque branché, et l'écran reste allumé pendant l'appel (Android
-coupe le micro des applis en arrière-plan).
+Sur Android, **Automatique** suit le casque branché. L'appel continue écran éteint ou dans une autre
+appli : la notification « Appel voix en cours » permet de couper le micro ou de raccrocher. Fermer
+l'appli raccroche.
 
 ### La version terminal
 
@@ -107,7 +112,8 @@ coupe le micro des applis en arrière-plan).
   périphérique par défaut).
 - Une ligne montre en permanence le niveau du micro, le seuil (`|`), si la voix part
   (« ● voix envoyée ») et le nombre de connectés.
-- Pendant l'appel : `m` + Entrée change de micro, `s` + Entrée change de sortie.
+- Pendant l'appel, puis Entrée : `m` change de micro, `s` de sortie, `c` coupe ou rétablit le micro,
+  `a` coupe ou rétablit le son.
 - Seuil personnalisé : `voix-terminal <invitation> 0.02` (défaut `0.01`).
 
 > [!TIP]

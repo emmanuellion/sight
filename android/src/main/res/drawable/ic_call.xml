@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Notification icon: the app's level-meter bars (ic_launcher_fg.xml) in white, as Android wants. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp" android:height="24dp"
+    android:viewportWidth="54" android:viewportHeight="54">
+    <group android:translateX="-29" android:translateY="-27">
+        <path android:fillColor="#FFFFFF" android:pathData="M33,51a3,3 0,0 1,6 0v6a3,3 0,0 1,-6 0z" />
+        <path android:fillColor="#FFFFFF" android:pathData="M43,43a3,3 0,0 1,6 0v22a3,3 0,0 1,-6 0z" />
+        <path android:fillColor="#FFFFFF" android:pathData="M53,35a3,3 0,0 1,6 0v38a3,3 0,0 1,-6 0z" />
+        <path android:fillColor="#FFFFFF" android:pathData="M63,45a3,3 0,0 1,6 0v18a3,3 0,0 1,-6 0z" />
+        <path android:fillColor="#FFFFFF" android:pathData="M73,53a3,3 0,0 1,6 0v2a3,3 0,0 1,-6 0z" />
+    </group>
+</vector>
