@@ -7,7 +7,7 @@ use cpal::{
     BufferSize, SampleFormat, StreamConfig, SupportedBufferSize, SupportedStreamConfigRange,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, hash_map::Entry},
     error::Error,
     net::{SocketAddr, ToSocketAddrs, UdpSocket},
     sync::{
@@ -41,6 +41,34 @@ struct Shared {
     stop: AtomicBool,
     /// The server stopped answering: restarted with a new invite, or unreachable.
     lost: AtomicBool,
+    /// Last device failure (e.g. headset unplugged): that stream is dead until the device is switched.
+    audio_error: Mutex<Option<String>>,
+}
+
+impl Shared {
+    fn new(
+        sock: UdpSocket,
+        server: SocketAddr,
+        voice: &Key,
+        peers: Vec<SocketAddr>,
+        threshold: f32,
+    ) -> Shared {
+        Shared {
+            sock,
+            server,
+            cipher: cipher(voice),
+            id: random(),
+            seq: AtomicU32::new(0),
+            level: AtomicU32::new(0),
+            threshold: AtomicU32::new(threshold.to_bits()),
+            talking: AtomicBool::new(false),
+            glitches: AtomicU32::new(0),
+            peers: Mutex::new(peers),
+            stop: AtomicBool::new(false),
+            lost: AtomicBool::new(false),
+            audio_error: Mutex::new(None),
+        }
+    }
 }
 
 /// A running call; dropping it hangs up (the server forgets us after its member timeout).
@@ -84,65 +112,13 @@ impl Session {
         // Short timeout so the receive thread notices the hang-up.
         sock.set_read_timeout(Some(Duration::from_millis(500)))?;
         let rx = sock.try_clone()?;
-        let shared = Arc::new(Shared {
-            sock,
-            server,
-            cipher: cipher(&voice),
-            id: random(),
-            seq: AtomicU32::new(0),
-            level: AtomicU32::new(0),
-            threshold: AtomicU32::new(threshold.to_bits()),
-            talking: AtomicBool::new(false),
-            glitches: AtomicU32::new(0),
-            peers: Mutex::new(first_peers),
-            stop: AtomicBool::new(false),
-            lost: AtomicBool::new(false),
-        });
+        let shared = Arc::new(Shared::new(sock, server, &voice, first_peers, threshold));
         let speakers = Speakers::default();
         let input = build_input(mic, &shared)?;
         let output = build_output(out, &speakers, &shared)?;
 
-        // Receive: peer list updates from the server, voice from peers or relay.
-        // Keepalives go out from the same thread.
         let (sh, mix) = (shared.clone(), speakers.clone());
-        std::thread::spawn(move || {
-            let mut buf = [0; 1500];
-            let (mut last_keepalive, mut last_peers) = (Instant::now(), Instant::now());
-            while !sh.stop.load(Relaxed) {
-                // The server answers every keepalive. Silence means we are no longer a member (e.g. the
-                // invite was revoked): stop the direct traffic too, or a kicked player keeps hearing us.
-                if last_peers.elapsed() > MEMBER_TIMEOUT {
-                    sh.peers.lock().unwrap().clear();
-                    sh.lost.store(true, Relaxed);
-                    break;
-                }
-                if last_keepalive.elapsed() >= KEEPALIVE_EVERY {
-                    let _ = rx.send_to(&[KEEPALIVE], server);
-                    last_keepalive = Instant::now();
-                }
-                let Ok((n, from)) = rx.recv_from(&mut buf) else {
-                    continue;
-                };
-                let pkt = &mut buf[..n];
-                if from == server && pkt.first() == Some(&PEERS) {
-                    if let Some(p) = parse_peers(&auth, pkt) {
-                        *sh.peers.lock().unwrap() = p;
-                        last_peers = Instant::now();
-                    }
-                    continue;
-                }
-                let Some((id, seq, opus)) = open_voice(&sh.cipher, pkt) else {
-                    continue;
-                };
-                let mut speakers = mix.lock().unwrap();
-                // shortcut: departed speakers are never removed (~15 KB each), fine for a game session.
-                if !speakers.contains_key(&id) {
-                    let Ok(sp) = Speaker::new() else { continue };
-                    speakers.insert(id, sp);
-                }
-                speakers.get_mut(&id).unwrap().push(seq, opus);
-            }
-        });
+        std::thread::spawn(move || receive(rx, &sh, &auth, &mix));
 
         Ok(Session {
             shared,
@@ -155,13 +131,20 @@ impl Session {
     /// Switches microphone mid-call; on error the previous one keeps working.
     pub fn set_mic(&mut self, mic: &cpal::Device) -> Result<(), Box<dyn Error>> {
         self.input = build_input(mic, &self.shared)?;
+        *self.shared.audio_error.lock().unwrap() = None;
         Ok(())
     }
 
     /// Switches speakers/headphones mid-call; on error the previous ones keep working.
     pub fn set_output(&mut self, out: &cpal::Device) -> Result<(), Box<dyn Error>> {
         self.output = build_output(out, &self.speakers, &self.shared)?;
+        *self.shared.audio_error.lock().unwrap() = None;
         Ok(())
+    }
+
+    /// Last device failure since the last successful switch, e.g. "micro : device not available".
+    pub fn audio_error(&self) -> Option<String> {
+        self.shared.audio_error.lock().unwrap().clone()
     }
 
     pub fn take_level(&self) -> f32 {
@@ -189,6 +172,50 @@ impl Session {
     /// within a keepalive (2 s), a departure after the server's member timeout (6 s).
     pub fn players(&self) -> usize {
         self.shared.peers.lock().unwrap().len() + 1
+    }
+}
+
+/// Receive thread: peer list updates from the server, voice from peers or relay.
+/// Keepalives go out from the same thread.
+fn receive(rx: UdpSocket, sh: &Shared, auth: &Key, mix: &Speakers) {
+    let mut buf = [0; 1500];
+    let (mut last_keepalive, mut last_peers) = (Instant::now(), Instant::now());
+    while !sh.stop.load(Relaxed) {
+        // The server answers every keepalive. Silence means we are no longer a member (e.g. the
+        // invite was revoked): stop the direct traffic too, or a kicked player keeps hearing us.
+        if last_peers.elapsed() > MEMBER_TIMEOUT {
+            sh.peers.lock().unwrap().clear();
+            sh.lost.store(true, Relaxed);
+            return;
+        }
+        if last_keepalive.elapsed() >= KEEPALIVE_EVERY {
+            let _ = rx.send_to(&[KEEPALIVE], sh.server);
+            last_keepalive = Instant::now();
+        }
+        let Ok((n, from)) = rx.recv_from(&mut buf) else {
+            continue;
+        };
+        let pkt = &mut buf[..n];
+        if from == sh.server && pkt.first() == Some(&PEERS) {
+            if let Some(p) = parse_peers(auth, pkt) {
+                *sh.peers.lock().unwrap() = p;
+                last_peers = Instant::now();
+            }
+            continue;
+        }
+        let Some((id, seq, opus)) = open_voice(&sh.cipher, pkt) else {
+            continue;
+        };
+        // shortcut: departed speakers are never removed (~15 KB each), fine for a game session.
+        let mut speakers = mix.lock().unwrap();
+        let sp = match speakers.entry(id) {
+            Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(e) => {
+                let Ok(sp) = Speaker::new() else { continue };
+                e.insert(sp)
+            }
+        };
+        sp.push(seq, opus);
     }
 }
 
@@ -283,6 +310,7 @@ fn audio_error(what: &'static str, shared: Arc<Shared>) -> impl FnMut(cpal::Erro
             shared.glitches.fetch_add(1, Relaxed);
         } else {
             eprintln!("\n{what} : {e}");
+            *shared.audio_error.lock().unwrap() = Some(format!("{what} : {e}"));
         }
     }
 }
@@ -327,6 +355,46 @@ impl Resampler {
         self.t -= 1.0;
         self.prev = x;
     }
+}
+
+/// A member hears from the server at every keepalive; once the server goes silent (revoked
+/// invite), the client must drop its peers, or a kicked player keeps exchanging voice with us.
+#[test]
+fn silent_server_ends_the_call_and_direct_traffic() {
+    let (auth, voice) = derive(&random());
+    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    sock.set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    let sh = Arc::new(Shared::new(
+        sock.try_clone().unwrap(),
+        server.local_addr().unwrap(),
+        &voice,
+        vec![peer],
+        0.01,
+    ));
+    let t0 = Instant::now();
+    let rx_sh = sh.clone();
+    std::thread::spawn(move || receive(sock, &rx_sh, &auth, &Speakers::default()));
+
+    // Answer the first keepalive only, as a server would.
+    let mut buf = [0; 64];
+    let (n, client) = server.recv_from(&mut buf).unwrap();
+    assert_eq!(&buf[..n], &[KEEPALIVE]);
+    let members = HashMap::from([(peer, Instant::now()), (client, Instant::now())]);
+    send_peers(&server, &auth, &members, client);
+
+    // That answer extends the call past the timeout counted from the start...
+    std::thread::sleep(MEMBER_TIMEOUT + Duration::from_secs(1) - t0.elapsed());
+    assert!(!sh.lost.load(Relaxed));
+    assert_eq!(*sh.peers.lock().unwrap(), vec![peer]);
+    // ...then silence ends it.
+    while !sh.lost.load(Relaxed) {
+        assert!(t0.elapsed() < Duration::from_secs(12), "call never ended");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    assert!(sh.peers.lock().unwrap().is_empty());
 }
 
 #[test]

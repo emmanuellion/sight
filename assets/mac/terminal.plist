@@ -3,11 +3,11 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>voix</string>
+    <string>voix-terminal</string>
     <key>CFBundleIdentifier</key>
-    <string>app.voix</string>
+    <string>app.voix.terminal</string>
     <key>CFBundleExecutable</key>
-    <string>voix</string>
+    <string>voix-terminal</string>
     <key>CFBundleIconFile</key>
     <string>voix</string>
     <key>CFBundlePackageType</key>

@@ -5,17 +5,21 @@ chiffré de bout en bout, accessible uniquement sur invitation.
 
 ## Joueurs
 
-**Windows** : télécharger `voix.exe` (page *Releases*), double-cliquer, coller l'invitation.
+Deux versions pour PC et Mac, aussi rapides l'une que l'autre pour la voix (même code d'appel) :
+- **l'appli** (`voix.exe`, `voix.dmg`) : une fenêtre, plus confortable, un peu plus gourmande ;
+- **la version terminal** (`voix-terminal.exe`, `voix-terminal.dmg`) : minimale, dans une console.
+
+**Windows** : télécharger `voix.exe` ou `voix-terminal.exe` (page *Releases*), double-cliquer.
 Au premier lancement :
 - SmartScreen → « Informations complémentaires » → « Exécuter quand même » ;
 - pare-feu → « Autoriser » (sinon pas de pair-à-pair : la voix passe par le serveur, un peu plus lentement).
 
-**macOS** (Apple Silicon et Intel, macOS 11+) : télécharger `voix.dmg` (page *Releases*),
-l'ouvrir et glisser `voix` dans Applications, puis lancer `voix` : il s'ouvre dans le Terminal.
-Au premier lancement :
+**macOS** (Apple Silicon et Intel, macOS 11+) : télécharger `voix.dmg` ou `voix-terminal.dmg`
+(page *Releases*), l'ouvrir et glisser l'appli dans Applications, puis la lancer depuis Applications
+(`voix-terminal` s'ouvre dans le Terminal). Au premier lancement :
 - macOS refuse (application non signée) → Réglages Système → Confidentialité et sécurité →
-  « Ouvrir quand même », puis relancer `voix` ;
-- accès au micro demandé pour le Terminal → « Autoriser ».
+  « Ouvrir quand même », puis relancer ;
+- accès au micro demandé (pour `voix`, ou pour le Terminal avec `voix-terminal`) → « Autoriser ».
 
 **Linux** : `sudo apt install cmake libasound2-dev`, puis `cargo run --release --bin client -- <invitation>`.
 
@@ -27,13 +31,18 @@ L'écran reste allumé pendant l'appel : Android coupe le micro des applis en ar
 installer une nouvelle version, désinstaller d'abord l'ancienne (chaque version est signée avec
 une clé différente).
 
-Au lancement (PC/Mac), choisir le micro et la sortie audio par leur numéro (Entrée = périphérique
+**L'appli (PC/Mac)** : « Coller » prend l'invitation copiée (la clé n'est jamais affichée),
+« Rejoindre ». Micro et sortie se choisissent dans leurs listes, même pendant l'appel ; `−`/`+`
+règlent le seuil au-delà duquel la voix est envoyée (le trait blanc sur la barre du micro).
+L'invitation, le seuil et les périphériques sont retenus.
+
+**La version terminal** : au lancement, choisir le micro et la sortie audio par leur numéro (Entrée = périphérique
 par défaut). Ensuite, une ligne montre en permanence le niveau du micro, avec `|` pour le seuil
 au-delà duquel la voix est envoyée (« ● voix envoyée »), et le nombre de connectés. Pendant
 l'appel, `m` puis Entrée change de micro, `s` puis Entrée change de sortie.
 
 Casque obligatoire (pas d'annulation d'écho). Si le micro coupe ou laisse passer le bruit,
-ajuster le seuil : `voix.exe <invitation> 0.02` (défaut 0.01).
+ajuster le seuil (version terminal : `voix-terminal.exe <invitation> 0.02`, défaut 0.01).
 
 ## Serveur (VPS Linux)
 

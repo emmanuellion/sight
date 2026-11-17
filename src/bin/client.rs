@@ -5,7 +5,7 @@ use std::{
     sync::mpsc::{Receiver, channel},
     time::Duration,
 };
-use voix::{Session, parse_invite};
+use voix::{Session, level_pos, parse_invite};
 
 fn main() {
     // One reader owns stdin, so commands typed during the call and prompts never race.
@@ -153,8 +153,7 @@ fn choose(
 /// Status line: mic level on a -60..0 dB bar, `|` marks the voice gate threshold.
 fn meter(rms: f32, threshold: f32, talking: bool, players: usize, glitches: u32) -> String {
     const W: usize = 30;
-    let pos =
-        |x: f32| (((20.0 * x.max(1e-6).log10() + 60.0) / 60.0).clamp(0.0, 1.0) * W as f32) as usize;
+    let pos = |x: f32| (level_pos(x) * W as f32) as usize;
     let (n, t) = (pos(rms), pos(threshold).min(W - 1));
     let bar: String = (0..W)
         .map(|i| match i {

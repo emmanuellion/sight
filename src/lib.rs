@@ -66,6 +66,12 @@ pub fn invite(public_addr: &str, secret: &Key) -> String {
     )
 }
 
+/// Mic level (RMS) on the -60..0 dB meter, as 0..1. Same scale in the terminal client and the app
+/// (and android/.../LevelMeter.java).
+pub fn level_pos(rms: f32) -> f32 {
+    ((20.0 * rms.max(1e-6).log10() + 60.0) / 60.0).clamp(0.0, 1.0)
+}
+
 pub fn parse_invite(s: &str) -> Option<(String, Key)> {
     let (addr, hex) = s.trim().rsplit_once('/')?;
     if hex.len() != 64 {
@@ -282,6 +288,13 @@ mod tests {
         pkt[HEADER..HEADER + opus.len()].copy_from_slice(opus);
         let n = seal_voice(c, [7; 8], seq, &mut pkt, opus.len());
         pkt[..n].to_vec()
+    }
+
+    #[test]
+    fn level_scale() {
+        assert_eq!(level_pos(0.0), 0.0);
+        assert_eq!(level_pos(0.01), 1.0 / 3.0); // -40 dB, the default threshold
+        assert_eq!(level_pos(1.0), 1.0);
     }
 
     #[test]
