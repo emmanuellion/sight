@@ -1,0 +1,176 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- fitsSystemWindows replaces padding with the system bar insets, hence the inner layout. -->
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:fitsSystemWindows="true">
+
+<LinearLayout
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:orientation="vertical"
+    android:paddingHorizontal="24dp"
+    android:paddingTop="40dp"
+    android:paddingBottom="24dp">
+
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="voix"
+        android:textColor="@color/text"
+        android:textSize="34sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:text="Chat vocal chiffré, sur invitation"
+        android:textColor="@color/muted"
+        android:textSize="15sp" />
+
+    <TextView
+        style="@style/Label"
+        android:layout_marginTop="40dp"
+        android:labelFor="@id/invite"
+        android:text="Invitation" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:background="@drawable/field"
+        android:gravity="center_vertical"
+        android:orientation="horizontal">
+
+        <EditText
+            android:id="@+id/invite"
+            android:layout_width="0dp"
+            android:layout_height="52dp"
+            android:layout_weight="1"
+            android:background="@null"
+            android:fontFamily="monospace"
+            android:hint="ip:port/clé"
+            android:importantForAutofill="no"
+            android:inputType="textUri|textNoSuggestions"
+            android:paddingHorizontal="14dp"
+            android:singleLine="true"
+            android:textColor="@color/text"
+            android:textColorHint="@color/idle"
+            android:textSize="14sp" />
+
+        <Button
+            android:id="@+id/paste"
+            style="@android:style/Widget.Material.Button.Borderless"
+            android:layout_width="wrap_content"
+            android:layout_height="52dp"
+            android:text="Coller"
+            android:textAllCaps="false"
+            android:textColor="@color/voice" />
+    </LinearLayout>
+
+    <Button
+        android:id="@+id/join"
+        android:layout_width="match_parent"
+        android:layout_height="56dp"
+        android:layout_marginTop="16dp"
+        android:background="@drawable/pill"
+        android:backgroundTint="@color/voice"
+        android:stateListAnimator="@null"
+        android:text="Rejoindre"
+        android:textAllCaps="false"
+        android:textColor="@color/bg"
+        android:textSize="17sp"
+        android:textStyle="bold" />
+
+    <TextView
+        android:id="@+id/status"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="12dp"
+        android:accessibilityLiveRegion="polite"
+        android:gravity="center"
+        android:minHeight="20dp"
+        android:textColor="@color/muted"
+        android:textSize="14sp" />
+
+    <TextView
+        style="@style/Label"
+        android:layout_marginTop="32dp"
+        android:labelFor="@id/mic"
+        android:text="Micro" />
+
+    <FrameLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:background="@drawable/field">
+
+        <Spinner
+            android:id="@+id/mic"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:popupBackground="@color/surface" />
+    </FrameLayout>
+
+    <app.voix.LevelMeter
+        android:id="@+id/meter"
+        android:layout_width="match_parent"
+        android:layout_height="20dp"
+        android:layout_marginTop="10dp" />
+
+    <TextView
+        android:id="@+id/state"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:text="○ silence"
+        android:textColor="@color/muted"
+        android:textSize="13sp" />
+
+    <TextView
+        style="@style/Label"
+        android:layout_marginTop="24dp"
+        android:labelFor="@id/out"
+        android:text="Écoute" />
+
+    <FrameLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="8dp"
+        android:background="@drawable/field">
+
+        <Spinner
+            android:id="@+id/out"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:popupBackground="@color/surface" />
+    </FrameLayout>
+
+    <TextView
+        style="@style/Label"
+        android:layout_marginTop="24dp"
+        android:labelFor="@id/threshold"
+        android:text="Seuil de la voix (le trait blanc) : à gauche, plus sensible" />
+
+    <SeekBar
+        android:id="@+id/threshold"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:max="60"
+        android:paddingHorizontal="0dp" />
+
+    <View
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1" />
+
+    <TextView
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center"
+        android:text="Casque filaire conseillé : sans casque, les autres s’entendent en écho, et le Bluetooth ajoute du retard."
+        android:textColor="@color/idle"
+        android:textSize="12sp" />
+</LinearLayout>
+</FrameLayout>

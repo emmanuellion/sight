@@ -1,0 +1,16 @@
+[package]
+name = "voix-android"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# Bibliothèque native de l'appli Android : `cargo ndk ... build --release -p voix-android`.
+[lib]
+name = "voix_jni"
+crate-type = ["cdylib"]
+
+[dependencies]
+cpal = "0.18.2"
+jni = "0.22.4"
+ndk-context = "0.1.1"
+voix = { path = "../.." }

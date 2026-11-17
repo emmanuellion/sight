@@ -14,7 +14,8 @@ socket2 = "0.6.5"
 [features]
 default = ["client"]
 # The server builds without audio libs: `cargo build --release --bin serveur --no-default-features`.
-client = ["dep:cpal", "dep:opus"]
+client = ["dep:cpal", "dep:opus", "dep:embed-resource"]
+embed-resource = ["dep:embed-resource"]
 
 [[bin]]
 name = "client"
@@ -23,3 +24,9 @@ required-features = ["client"]
 [profile.release]
 lto = true
 codegen-units = 1
+
+[workspace]
+members = ["android/native"]
+
+[build-dependencies]
+embed-resource = { version = "3.0.12", optional = true }

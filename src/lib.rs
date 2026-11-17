@@ -12,6 +12,10 @@ use chacha20poly1305::{
 mod speaker;
 #[cfg(feature = "client")]
 pub use speaker::Speaker;
+#[cfg(feature = "client")]
+mod session;
+#[cfg(feature = "client")]
+pub use session::Session;
 
 use std::{
     collections::HashMap,

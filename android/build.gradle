@@ -1,0 +1,16 @@
+// La voix (Rust) se compile à part dans src/main/jniLibs : voir le README.
+plugins {
+    id 'com.android.application' version '9.5.1'
+}
+
+android {
+    namespace = 'app.voix'
+    compileSdk = 36
+    defaultConfig {
+        applicationId = 'app.voix'
+        minSdk = 26 // AAudio
+        targetSdk = 36
+        versionCode = 1
+        versionName = '1.0'
+    }
+}

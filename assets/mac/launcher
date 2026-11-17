@@ -1,0 +1,7 @@
+#!/bin/sh
+# Executable of voix.app. The client is a terminal program: run it in a Terminal window,
+# like a double-clicked executable. The user already approved the app itself, so the inner
+# binary does not need its own Gatekeeper prompt (fails silently when run from the dmg).
+dir=$(dirname "$0")
+xattr -d com.apple.quarantine "$dir/client" 2>/dev/null
+exec open -a Terminal "$dir/client"

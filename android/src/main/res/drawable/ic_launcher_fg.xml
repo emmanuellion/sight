@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Five bars of a level meter, the middle ones lit. Same drawing as assets/icon.py (exe and Mac icons). -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp" android:height="108dp"
+    android:viewportWidth="108" android:viewportHeight="108">
+    <path android:fillColor="#56616B" android:pathData="M33,51a3,3 0,0 1,6 0v6a3,3 0,0 1,-6 0z" />
+    <path android:fillColor="#4CD6A8" android:pathData="M43,43a3,3 0,0 1,6 0v22a3,3 0,0 1,-6 0z" />
+    <path android:fillColor="#4CD6A8" android:pathData="M53,35a3,3 0,0 1,6 0v38a3,3 0,0 1,-6 0z" />
+    <path android:fillColor="#4CD6A8" android:pathData="M63,45a3,3 0,0 1,6 0v18a3,3 0,0 1,-6 0z" />
+    <path android:fillColor="#56616B" android:pathData="M73,53a3,3 0,0 1,6 0v2a3,3 0,0 1,-6 0z" />
+</vector>

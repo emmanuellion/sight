@@ -1,4 +1,4 @@
-name: Clients Windows et macOS
+name: Clients Windows, macOS et Android
 
 on:
   push:
@@ -28,7 +28,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
 
   mac:
-    # Runs after `build` so the release already exists when the zip is attached.
+    # Runs after `build` so the release already exists when the dmg is attached.
     needs: build
     runs-on: macos-latest
     env:
@@ -40,15 +40,56 @@ jobs:
       - run: |
           cargo build --release --bin client --target aarch64-apple-darwin
           cargo build --release --bin client --target x86_64-apple-darwin
+          # voix.app (for the icon) opens the terminal client in Terminal, see assets/mac/launcher.
+          app=dist/voix.app/Contents
+          mkdir -p $app/MacOS $app/Resources
           # One binary for both Apple Silicon and Intel Macs.
-          lipo -create -output voix target/aarch64-apple-darwin/release/client target/x86_64-apple-darwin/release/client
-          # Zip keeps the executable bit, a raw download would lose it.
-          zip voix-mac.zip voix
+          lipo -create -output $app/MacOS/client target/aarch64-apple-darwin/release/client target/x86_64-apple-darwin/release/client
+          install -m 755 assets/mac/launcher $app/MacOS/voix
+          cp assets/mac/Info.plist $app/
+          mkdir voix.iconset
+          for s in 16 32 128 256 512; do
+            sips -z $s $s assets/icon-mac.png --out voix.iconset/icon_${s}x${s}.png >/dev/null
+            sips -z $((s*2)) $((s*2)) assets/icon-mac.png --out voix.iconset/icon_${s}x${s}@2x.png >/dev/null
+          done
+          iconutil -c icns voix.iconset -o $app/Resources/voix.icns
+          # Drag-to-install window: the app next to a shortcut to Applications.
+          ln -s /Applications dist/Applications
+          hdiutil create -volname voix -srcfolder dist -ov -format UDZO voix.dmg
       - uses: actions/upload-artifact@v4
         with:
           name: voix-mac
-          path: voix-mac.zip
+          path: voix.dmg
       - if: startsWith(github.ref, 'refs/tags/')
-        run: gh release upload "$GITHUB_REF_NAME" voix-mac.zip
+        run: gh release upload "$GITHUB_REF_NAME" voix.dmg
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  android:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - run: rustup target add aarch64-linux-android x86_64-linux-android
+      - run: cargo install cargo-ndk --locked
+      - run: cargo ndk -P 26 -t arm64-v8a -t x86_64 -o android/src/main/jniLibs build --release -p voix-android
+        env:
+          ANDROID_NDK_HOME: ${{ env.ANDROID_NDK_LATEST_HOME }}
+      # shortcut: debug-signed with a new key on every run, so players uninstall before updating;
+      # sign with a release keystore kept in repo secrets once that gets annoying.
+      - run: |
+          cd android
+          bash gradlew assembleDebug  # no exec bit needed on a Windows-made checkout
+          cp build/outputs/apk/debug/voix-debug.apk ../voix.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: voix-android
+          path: voix.apk
+      - if: startsWith(github.ref, 'refs/tags/')
+        run: gh release upload "$GITHUB_REF_NAME" voix.apk
         env:
           GH_TOKEN: ${{ github.token }}
