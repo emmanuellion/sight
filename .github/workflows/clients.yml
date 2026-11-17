@@ -1,0 +1,54 @@
+name: Clients Windows et macOS
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --release
+      - run: cargo build --release --bin client
+      - run: cp target/release/client.exe voix.exe
+        shell: bash
+      - uses: actions/upload-artifact@v4
+        with:
+          name: voix-windows
+          path: voix.exe
+      - if: startsWith(github.ref, 'refs/tags/')
+        run: gh release create "$GITHUB_REF_NAME" voix.exe --generate-notes
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  mac:
+    # Runs after `build` so the release already exists when the zip is attached.
+    needs: build
+    runs-on: macos-latest
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add x86_64-apple-darwin
+      - run: cargo test --release
+      - run: |
+          cargo build --release --bin client --target aarch64-apple-darwin
+          cargo build --release --bin client --target x86_64-apple-darwin
+          # One binary for both Apple Silicon and Intel Macs.
+          lipo -create -output voix target/aarch64-apple-darwin/release/client target/x86_64-apple-darwin/release/client
+          # Zip keeps the executable bit, a raw download would lose it.
+          zip voix-mac.zip voix
+      - uses: actions/upload-artifact@v4
+        with:
+          name: voix-mac
+          path: voix-mac.zip
+      - if: startsWith(github.ref, 'refs/tags/')
+        run: gh release upload "$GITHUB_REF_NAME" voix-mac.zip
+        env:
+          GH_TOKEN: ${{ github.token }}

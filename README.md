@@ -10,8 +10,13 @@ Au premier lancement :
 - SmartScreen → « Informations complémentaires » → « Exécuter quand même » ;
 - pare-feu → « Autoriser » (sinon pas de pair-à-pair : la voix passe par le serveur, un peu plus lentement).
 
-**macOS / Linux** : `cargo run --release --bin client -- <invitation>`
-(Linux : `sudo apt install cmake libasound2-dev` avant).
+**macOS** (Apple Silicon et Intel, macOS 11+) : télécharger `voix-mac.zip` (page *Releases*),
+double-cliquer dessus puis sur `voix` : il s'ouvre dans le Terminal. Au premier lancement :
+- macOS refuse (application non signée) → Réglages Système → Confidentialité et sécurité →
+  « Ouvrir quand même », puis relancer `voix` ;
+- accès au micro demandé pour le Terminal → « Autoriser ».
+
+**Linux** : `sudo apt install cmake libasound2-dev`, puis `cargo run --release --bin client -- <invitation>`.
 
 Au lancement, choisir le micro et la sortie audio par leur numéro (Entrée = périphérique par défaut).
 Ensuite, une ligne montre en permanence le niveau du micro ; `|` marque le seuil au-delà duquel
