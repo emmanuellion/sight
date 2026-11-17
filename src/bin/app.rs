@@ -867,7 +867,8 @@ fn keep_on_top(window: &Window) {
     const WS_EX_NOACTIVATE: isize = 0x0800_0000;
     const HWND_TOPMOST: isize = -1;
     const SWP_NOSIZE_NOMOVE_NOACTIVATE: u32 = 0x1 | 0x2 | 0x10;
-    let Ok(handle) = window.window_handle() else {
+    // GPUI's own `window_handle()` (a GPUI handle) shadows the raw one: name the trait.
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
         return;
     };
     let RawWindowHandle::Win32(h) = handle.as_raw() else {
