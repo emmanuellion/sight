@@ -279,7 +279,7 @@ fn receive(rx: UdpSocket, sh: &Shared, auth: &Key, mix: &Speakers) {
             }
             continue;
         }
-        let Some((id, seq, opus)) = open_voice(&sh.cipher, pkt) else {
+        let Some((id, seq, payload)) = open_voice(&sh.cipher, pkt) else {
             continue;
         };
         // shortcut: departed speakers are never removed (~15 KB each), fine for a game session.
@@ -291,8 +291,37 @@ fn receive(rx: UdpSocket, sh: &Shared, auth: &Key, mix: &Speakers) {
                 e.insert(sp)
             }
         };
-        sp.push(seq, opus);
+        push_voice(sp, seq, payload);
     }
+}
+
+/// Voice payload: this frame's length (2 bytes), this frame, then the previous frame again, so
+/// a lost packet is replayed from the next one (like WebRTC's RED) instead of concealed.
+/// `pkt[HEADER + 2..][..n]` holds the new frame; writes the rest, returns the payload length
+/// and keeps the frame in `prev` for the next packet.
+fn pack_frames(pkt: &mut [u8], n: usize, prev: &mut Vec<u8>) -> usize {
+    let body = HEADER + 2;
+    pkt[HEADER..body].copy_from_slice(&(n as u16).to_be_bytes());
+    pkt[body + n..][..prev.len()].copy_from_slice(prev);
+    let len = 2 + n + prev.len();
+    prev.clear();
+    prev.extend_from_slice(&pkt[body..body + n]); // within capacity: no allocation in the audio thread
+    len
+}
+
+/// Reads a payload made by `pack_frames`; a malformed one is dropped.
+fn push_voice(sp: &mut Speaker, seq: u32, p: &[u8]) {
+    let Some((len, rest)) = p.split_first_chunk::<2>() else {
+        return;
+    };
+    let Some((opus, prev)) = rest.split_at_checked(u16::from_be_bytes(*len) as usize) else {
+        return;
+    };
+    // The copy first: it fills the slot of a lost packet (or resyncs a speaker one frame earlier).
+    if !prev.is_empty() {
+        sp.push(seq.wrapping_sub(1), prev);
+    }
+    sp.push(seq, opus);
 }
 
 /// Capture → gate → Opus → encrypt → send to server (relay) and to each peer directly.
@@ -302,6 +331,7 @@ fn build_input(mic: &cpal::Device, shared: &Arc<Shared>) -> Result<cpal::Stream,
     let mut encoder = opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::LowDelay)?;
     encoder.set_bitrate(opus::Bitrate::Bits(32_000))?;
     let (mut frame, mut hang, ch) = (Vec::with_capacity(FRAME), 0u32, cfg.channels as usize);
+    let mut prev = Vec::with_capacity(MAX_OPUS); // last frame sent, repeated in the next packet
     let mut rs = Resampler {
         step: cfg.sample_rate as f32 / RATE as f32,
         t: 0.0,
@@ -326,17 +356,21 @@ fn build_input(mic: &cpal::Device, shared: &Arc<Shared>) -> Result<cpal::Stream,
                     sh.level.fetch_max(rms.to_bits(), Relaxed);
                     sh.talking.store(hang > 0, Relaxed);
                     if hang > 0 {
-                        let mut pkt = [0; HEADER + MAX_OPUS + TAG];
-                        if let Ok(n) =
-                            encoder.encode_float(&frame, &mut pkt[HEADER..HEADER + MAX_OPUS])
+                        let mut pkt = [0; HEADER + 2 + 2 * MAX_OPUS + TAG];
+                        let body = HEADER + 2;
+                        if let Ok(n) = encoder.encode_float(&frame, &mut pkt[body..body + MAX_OPUS])
                         {
+                            let payload = pack_frames(&mut pkt, n, &mut prev);
                             let seq = sh.seq.fetch_add(1, Relaxed);
-                            let len = seal_voice(&sh.cipher, sh.id, seq, &mut pkt, n);
+                            let len = seal_voice(&sh.cipher, sh.id, seq, &mut pkt, payload);
                             let _ = sh.sock.send_to(&pkt[..len], sh.server);
                             for p in sh.peers.lock().unwrap().iter() {
                                 let _ = sh.sock.send_to(&pkt[..len], p);
                             }
                         }
+                    } else {
+                        // The next packet starts a new sentence: a copy would replay words from before the silence.
+                        prev.clear();
                     }
                     frame.clear();
                 });
@@ -436,6 +470,46 @@ impl Resampler {
         self.t -= 1.0;
         self.prev = x;
     }
+}
+
+/// Packet 6 is lost on the way, yet the listener hears exactly what the sender said: the copy
+/// in packet 7 arrives before frame 6 is due.
+#[test]
+fn lost_packet_is_replayed_from_the_next_one() {
+    let mut enc =
+        opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::LowDelay).unwrap();
+    let mut prev = Vec::with_capacity(MAX_OPUS);
+    let payloads: Vec<Vec<u8>> = (0..12)
+        .map(|k| {
+            let f: Vec<f32> = (0..FRAME)
+                .map(|i| ((k * FRAME + i) as f32 * 0.06).sin() * 0.5)
+                .collect();
+            let mut pkt = [0; HEADER + 2 + 2 * MAX_OPUS + TAG];
+            let n = enc
+                .encode_float(&f, &mut pkt[HEADER + 2..HEADER + 2 + MAX_OPUS])
+                .unwrap();
+            let len = pack_frames(&mut pkt, n, &mut prev);
+            pkt[HEADER..HEADER + len].to_vec()
+        })
+        .collect();
+    let (mut all, mut lossy) = (Speaker::new().unwrap(), Speaker::new().unwrap());
+    let (mut heard, mut sent) = (Vec::new(), Vec::new());
+    for (k, p) in payloads.iter().enumerate() {
+        push_voice(&mut all, k as u32, p);
+        if k != 6 {
+            push_voice(&mut lossy, k as u32, p);
+        }
+        if k >= 3 {
+            let (mut a, mut b) = ([0.0; FRAME], [0.0; FRAME]);
+            all.mix_into(&mut a);
+            lossy.mix_into(&mut b);
+            sent.extend(a);
+            heard.extend(b);
+        }
+    }
+    assert!(sent.iter().any(|&x| x != 0.0));
+    assert_eq!(heard, sent);
+    push_voice(&mut lossy, 12, &[0, 99, 1]); // length past the end: ignored, no panic
 }
 
 /// A member hears from the server at every keepalive. When the server forgets us, the client

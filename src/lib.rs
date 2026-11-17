@@ -52,7 +52,9 @@ pub fn random<const N: usize>() -> [u8; N] {
 pub fn derive(secret: &Key) -> (Key, Key) {
     (
         blake3::derive_key("voix 2026 auth", secret),
-        blake3::derive_key("voix 2026 voice", secret),
+        // "2": packets carry a copy of the previous frame since v0.6. Another key, so an older
+        // client drops them (silence) instead of decoding them as noise.
+        blake3::derive_key("voix 2026 voice 2", secret),
     )
 }
 

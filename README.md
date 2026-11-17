@@ -33,6 +33,9 @@ Tout est sur la page [**Releases**](../../releases/latest).
 L'appli et la version terminal sont **aussi rapides l'une que l'autre** : la voix passe par le même
 code. L'appli est simplement plus confortable.
 
+Tout le monde doit avoir **la même version** (v0.6 ou plus) : entre une v0.6 et une plus ancienne,
+on ne s'entend pas.
+
 ### Premier lancement
 
 <details>
@@ -165,7 +168,7 @@ sudo voix-invite
 |---|---|
 | `sudo voix-invite` | Nouvelle invitation. L'ancienne ne marche plus, les joueurs reviennent avec la nouvelle. |
 | Redémarrage du VPS | Crée aussi une nouvelle invitation : `sudo voix-invite` pour la voir. |
-| Mise à jour | `git pull && cargo build --release --bin serveur --no-default-features`, recopier le binaire, puis `sudo systemctl restart voix`. |
+| Mise à jour | `git pull && cargo build --release --bin serveur --no-default-features`, puis `sudo systemctl stop voix` (Linux refuse d'écraser un programme en marche), recopier le binaire et `sudo voix-invite`. |
 
 ---
 
@@ -207,8 +210,12 @@ cd android && ./gradlew assembleDebug   # → build/outputs/apk/debug/voix-debug
   de secondes ne fait donc pas raccrocher (l'appli affiche « Reconnexion… »). Une invitation révoquée, elle, échoue et l'appel se termine.
 - Les paquets de voix rejoués (enregistrés puis renvoyés par un tiers) sont ignorés pendant l'appel.
   Changer d'invitation (`sudo voix-invite`) rend aussi inutilisables les appels enregistrés avant.
+- Chaque paquet contient aussi une copie du précédent : un paquet perdu (Wi-Fi qui hoquette) est
+  rejoué tel quel depuis le suivant, au lieu d'être remplacé par un son inventé qui rend la voix
+  robotique. Discord et Meet font pareil.
 - Côté réception, une file d'attente adaptative absorbe les variations du réseau : 10 ms au départ,
-  plus si des paquets arrivent en retard.
+  10 ms de plus si des paquets (ou leurs copies) arrivent en retard, de retour à 10 ms après 5 s de
+  calme.
 - Le code de l'appel (`src/session.rs`) est commun à la version terminal, à l'appli de bureau et à
   Android.
 
