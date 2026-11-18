@@ -44,6 +44,14 @@ pub struct Capture {
     pub error: Arc<Mutex<Option<String>>>,
 }
 
+impl Capture {
+    /// Stopped on its own: by the system (the player stopped sharing from the menu bar), the
+    /// camera unplugged, or an error (see `error`).
+    pub fn ended(&self) -> bool {
+        self.thread.as_ref().is_none_or(|t| t.is_finished())
+    }
+}
+
 impl Drop for Capture {
     fn drop(&mut self) {
         self.stop.store(true, Relaxed);
@@ -240,7 +248,13 @@ mod platform {
                 rgba: Mutex::default(),
             });
             let failed = |e: SCError| format!("partage d'écran impossible : {e}");
-            let mut stream = SCStream::new(&filter, &config).map_err(failed)?;
+            // Stopped by macOS: from the menu bar's sharing control, or the screen unplugged.
+            let ended = Arc::new(AtomicBool::new(false));
+            let flag = ended.clone();
+            let on_stop = screencapturekit::stream::delegate_trait::ErrorHandler::new(move |_| {
+                flag.store(true, Relaxed)
+            });
+            let mut stream = SCStream::new_with_delegate(&filter, &config, on_stop).map_err(failed)?;
             (stream.add_output_handler(Output(sink.clone()), SCStreamOutputType::Screen))
                 .map_err(failed)?;
             if sink.audio.is_some() {
@@ -248,7 +262,7 @@ mod platform {
                     .map_err(failed)?;
             }
             stream.start_capture().map_err(|e| refused(&e))?;
-            while !stop.load(Relaxed) {
+            while !stop.load(Relaxed) && !ended.load(Relaxed) {
                 std::thread::sleep(Duration::from_millis(100));
             }
             let _ = stream.stop_capture();

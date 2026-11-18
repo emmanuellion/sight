@@ -160,7 +160,7 @@ impl Encoder {
             Some(y) if y.dimensions() == (w as usize, h as usize) => y,
             slot => slot.insert(YUVBuffer::new(w as usize, h as usize)),
         };
-        yuv.read_rgb(RgbaSliceU8::new(&self.scaled, (w as usize, h as usize)));
+        yuv.read_rgba8(RgbaSliceU8::new(&self.scaled, (w as usize, h as usize)));
         if self.key_wanted {
             self.h264.force_intra_frame();
             self.key_wanted = false;

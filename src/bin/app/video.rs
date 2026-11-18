@@ -1,5 +1,5 @@
-//! La vidéo dans l'appli de bureau : ce qu'on envoie (caméra, écran) et la fenêtre « Vidéo »,
-//! une grille de tous les flux où un clic en agrandit un.
+//! La vidéo dans l'appli de bureau : ce qu'on envoie (caméra, écran) et la scène de l'appel,
+//! une grille avec chaque joueur et chaque écran partagé, où un clic agrandit une tuile.
 
 use super::*;
 use gpui::{ImageSource, ObjectFit, RenderImage, img};
@@ -38,40 +38,58 @@ pub fn share_quality(size: usize, fps: u32) -> Quality {
     Quality { width, height, fps }
 }
 
-/// One tile of the video window.
+/// One tile of the stage: a player (their camera, else their initial) or a shared screen.
+#[derive(Clone)]
 struct Tile {
+    /// The same from one image to the next: what the focus and the image cache go by.
+    key: String,
     label: String,
-    picture: Arc<Picture>,
+    picture: Option<Arc<Picture>>,
+    /// The player, on a player's tile.
+    person: Option<Person>,
 }
 
-/// The video window: every video of the call, ours included. It reads the call itself on its
-/// own timer (30 times a second), so the main window never has to push images to it.
-pub struct VideoWall {
+impl PartialEq for Tile {
+    fn eq(&self, o: &Tile) -> bool {
+        let same_picture = match (&self.picture, &o.picture) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        };
+        self.key == o.key && self.label == o.label && self.person == o.person && same_picture
+    }
+}
+
+/// The call in the main window: a grid with a tile per player and per shared screen, ours
+/// included; a click enlarges a tile. It reads the videos itself, 60 times a second, and draws
+/// again only when something changed.
+pub struct Stage {
     feed: VideoFeed,
-    /// Our own videos as we send them: kind and picture.
+    /// The call's players and our own videos as we send them: set by the main view.
+    pub people: Vec<Person>,
     pub mine: Vec<(Kind, Preview)>,
     tiles: Vec<Tile>,
-    /// The tile shown big, by label.
+    /// The tile shown big, by key.
     focus: Option<String>,
-    /// Pictures already turned into GPUI images, by label: redone only for a new picture.
+    /// Pictures already turned into GPUI images, by key: redone only for a new picture.
     images: HashMap<String, (Arc<Picture>, Arc<RenderImage>)>,
     _tick: Task<()>,
 }
 
-impl VideoWall {
-    fn new(feed: VideoFeed, cx: &mut Context<Self>) -> Self {
+impl Stage {
+    pub fn new(feed: VideoFeed, cx: &mut Context<Self>) -> Self {
         let tick = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
-                    .timer(Duration::from_millis(33))
+                    .timer(Duration::from_millis(16))
                     .await;
                 if this.update(cx, |this, cx| this.refresh(cx)).is_err() {
                     break;
                 }
             }
         });
-        VideoWall {
+        Stage {
             feed,
+            people: vec![],
             mine: vec![],
             tiles: vec![],
             focus: None,
@@ -81,45 +99,65 @@ impl VideoWall {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        let mut tiles: Vec<Tile> = (self.mine.iter())
-            .filter_map(|(kind, preview)| {
-                let picture = preview.lock().unwrap().clone()?;
-                let label = match kind {
-                    Kind::Camera => "Ta caméra".to_string(),
-                    Kind::Screen => "Ton écran".to_string(),
-                };
-                Some(Tile { label, picture })
-            })
-            .collect();
-        tiles.extend(self.feed.videos().into_iter().map(|v| {
+        let mine = |kind| {
+            (self.mine.iter().find(|(k, _)| *k == kind)).and_then(|(_, p)| p.lock().unwrap().clone())
+        };
+        let mut videos = self.feed.videos();
+        let mut tiles: Vec<Tile> = vec![];
+        let mut add = |base: String, label: String, picture, person| {
+            // Two players with the same name: each their own tile.
+            let mut key = base.clone();
+            for n in 2.. {
+                if !tiles.iter().any(|t| t.key == key) {
+                    break;
+                }
+                key = format!("{base}#{n}");
+            }
+            tiles.push(Tile {
+                key,
+                label,
+                picture,
+                person,
+            });
+        };
+        for p in &self.people {
+            // shortcut: a camera goes to the player by name, the only link videos have to players.
+            let picture = if p.me {
+                mine(Kind::Camera)
+            } else {
+                (videos.iter().position(|v| v.kind == Kind::Camera && v.name == p.name))
+                    .map(|i| videos.remove(i).picture)
+            };
+            let name = if p.name.is_empty() { "…" } else { &p.name };
+            let label = if p.me { format!("{name} (toi)") } else { name.to_string() };
+            add(format!("p:{}:{}", p.me, p.name), label, picture, Some(p.clone()));
+        }
+        if let Some(picture) = mine(Kind::Screen) {
+            add("s:me".into(), "Ton écran".into(), Some(picture), None);
+        }
+        // Screens, and cameras of players not listed yet.
+        for v in videos {
             let name = if v.name.is_empty() { "…" } else { &v.name };
             let label = match v.kind {
-                Kind::Camera => format!("Caméra {}", of(name)),
+                Kind::Camera => name.to_string(),
                 Kind::Screen => format!("Écran {}", of(name)),
             };
-            Tile {
-                label,
-                picture: v.picture,
-            }
-        }));
-        let changed = tiles.len() != self.tiles.len()
-            || (tiles.iter().zip(&self.tiles))
-                .any(|(a, b)| a.label != b.label || !Arc::ptr_eq(&a.picture, &b.picture));
-        if changed {
+            add(format!("{:?}:{}", v.kind, v.name), label, Some(v.picture), None);
+        }
+        if tiles != self.tiles {
             self.tiles = tiles;
             cx.notify();
         }
     }
 
-    /// The GPUI image of a tile: made once per new picture (BGRA, as GPUI wants), the previous one
-    /// freed from the GPU, or the window would fill it at 30 images a second.
-    fn image(&mut self, tile: &Tile, window: &mut Window) -> Arc<RenderImage> {
-        if let Some((pic, image)) = self.images.get(&tile.label)
-            && Arc::ptr_eq(pic, &tile.picture)
+    /// The GPUI image of a tile's picture: made once per new picture (BGRA, as GPUI wants), the
+    /// previous one freed from the GPU, or the window would fill it at 30 images a second.
+    fn image(&mut self, key: &str, p: &Arc<Picture>, window: &mut Window) -> Arc<RenderImage> {
+        if let Some((pic, image)) = self.images.get(key)
+            && Arc::ptr_eq(pic, p)
         {
             return image.clone();
         }
-        let p = &tile.picture;
         let mut bgra = p.rgba.clone();
         bgra.as_chunks_mut::<4>()
             .0
@@ -129,136 +167,171 @@ impl VideoWall {
             .map(image::Frame::new)
             .expect("picture size matches its data");
         let image = Arc::new(RenderImage::new(vec![frame]));
-        if let Some((_, old)) = (self.images).insert(tile.label.clone(), (p.clone(), image.clone()))
-        {
+        if let Some((_, old)) = (self.images).insert(key.to_string(), (p.clone(), image.clone())) {
             let _ = window.drop_image(old);
         }
         image
     }
 }
 
-impl Render for VideoWall {
+/// Columns of the grid and size of its 16:9 tiles that make `n` tiles as big as `w`×`h` allows.
+fn grid(n: usize, w: f32, h: f32, gap: f32) -> (usize, f32, f32) {
+    (1..=n.max(1))
+        .map(|cols| {
+            let rows = n.max(1).div_ceil(cols);
+            let cw = (w - gap * (cols - 1) as f32) / cols as f32;
+            let ch = (h - gap * (rows - 1) as f32) / rows as f32;
+            let tw = cw.min(ch * 16. / 9.).max(1.);
+            (cols, tw, tw * 9. / 16.)
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1))
+        .unwrap()
+}
+
+#[test]
+fn grid_fills_the_space() {
+    // One tile: as wide as the space allows at 16:9.
+    assert_eq!(grid(1, 1600., 900., 8.), (1, 1600., 900.));
+    // Two side by side in a wide space, stacked in a tall one.
+    assert_eq!(grid(2, 1600., 450., 0.).0, 2);
+    assert_eq!(grid(2, 800., 900., 0.).0, 1);
+    // Four in a 16:9 space: 2×2.
+    assert_eq!(grid(4, 1600., 900., 0.).0, 2);
+}
+
+impl Render for Stage {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         // Images of tiles that are gone: off the GPU too.
-        let shown: Vec<String> = self.tiles.iter().map(|t| t.label.clone()).collect();
-        for (_, (_, old)) in (self.images).extract_if(|label, _| !shown.contains(label)) {
+        let shown: Vec<String> = self.tiles.iter().map(|t| t.key.clone()).collect();
+        for (_, (_, old)) in (self.images).extract_if(|key, _| !shown.contains(key)) {
             let _ = window.drop_image(old);
         }
         if self.focus.as_ref().is_some_and(|f| !shown.contains(f)) {
             self.focus = None;
         }
         let tiles = std::mem::take(&mut self.tiles);
-        let images: Vec<Arc<RenderImage>> = tiles.iter().map(|t| self.image(t, window)).collect();
+        let images: Vec<Option<Arc<RenderImage>>> = (tiles.iter())
+            .map(|t| Some(self.image(&t.key, t.picture.as_ref()?, window)))
+            .collect();
+        // The stage's room: the window but the sidebar, the call's buttons and the margins.
         let size = window.viewport_size();
-        let (pad, gap) = (12., 8.);
-        let (w, h) = (
-            f32::from(size.width) - 2. * pad,
-            f32::from(size.height) - 2. * pad,
-        );
-        let tile = |i: usize, t: &Tile, tw: f32, th: f32, cx: &mut Context<Self>| {
-            let label = t.label.clone();
-            // The picture whole, centered: sized here, GPUI's own fitting keeps the picture's
-            // proportions over the tile's height (a portrait camera came out cropped).
-            let (pw, ph) = (t.picture.width as f32, t.picture.height as f32);
-            let scale = (tw / pw).min(th / ph);
+        let w = f32::from(size.width) - SIDEBAR_W - 2. * STAGE_PAD;
+        let h = f32::from(size.height) - CONTROLS_H - 2. * STAGE_PAD;
+        let gap = 10.;
+        let tile = |i: usize, tw: f32, th: f32, cx: &mut Context<Self>| {
+            let t = &tiles[i];
+            let key = t.key.clone();
+            let talking = t.person.as_ref().is_some_and(|p| p.talking);
+            let body = match (&images[i], &t.picture, &t.person) {
+                (Some(image), Some(p), _) => {
+                    // The picture whole, centered: sized here, GPUI's own fitting keeps the
+                    // picture's proportions over the tile's height (a portrait camera came out cropped).
+                    let (pw, ph) = (p.width as f32, p.height as f32);
+                    let scale = (tw / pw).min(th / ph);
+                    img(ImageSource::Render(image.clone()))
+                        .w(px(pw * scale))
+                        .h(px(ph * scale))
+                        .object_fit(ObjectFit::Fill)
+                        .into_any_element()
+                }
+                (_, _, Some(p)) => {
+                    let name = if p.name.is_empty() { "…" } else { &p.name };
+                    avatar(name, talking, (tw.min(th) * 0.34).clamp(28., 120.)).into_any_element()
+                }
+                _ => div().into_any_element(),
+            };
+            let muted = t.person.as_ref().is_some_and(|p| p.muted);
+            let deaf = t.person.as_ref().is_some_and(|p| p.deafened);
             div()
                 .id(SharedString::from(format!("tile-{i}")))
                 .w(px(tw))
                 .h(px(th))
+                .flex_none()
                 .relative()
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded(px(RADIUS))
+                .rounded(px(TILE_RADIUS))
                 .overflow_hidden()
                 .bg(rgb(SURFACE))
                 .cursor_pointer()
+                .child(body)
+                // The ring of who talks: drawn over the picture, it never moves it.
                 .child(
-                    img(ImageSource::Render(images[i].clone()))
-                        .w(px(pw * scale))
-                        .h(px(ph * scale))
-                        .object_fit(ObjectFit::Fill),
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .rounded(px(TILE_RADIUS))
+                        .border_2()
+                        .border_color(if talking {
+                            rgb(VOICE).into()
+                        } else {
+                            gpui::transparent_black()
+                        }),
                 )
                 .child(
                     div()
                         .absolute()
                         .left(px(8.))
                         .bottom(px(8.))
+                        .max_w(px((tw - 16.).max(0.)))
+                        .h(px(24.))
                         .px_2()
-                        .py_1()
+                        .flex()
+                        .items_center()
+                        .gap_1()
                         .rounded(px(RADIUS - 2.))
                         .bg(rgba(0x0F1316CC))
                         .text_xs()
-                        .child(t.label.clone()),
+                        .child(div().truncate().child(t.label.clone()))
+                        .when(muted, |d| d.child(icon("mic-off", 12., HANGUP)))
+                        .when(deaf, |d| d.child(icon("headphones-off", 12., HANGUP))),
                 )
                 .on_click(cx.listener(move |this, _, _, cx| {
                     // A click enlarges the tile; on the big one, back to the grid.
-                    this.focus = (this.focus.as_ref() != Some(&label)).then(|| label.clone());
+                    this.focus = (this.focus.as_ref() != Some(&key)).then(|| key.clone());
                     cx.notify();
                 }))
         };
         let body = match self.focus.clone() {
-            Some(focus) => {
-                // The chosen video big, the others in a strip below.
-                let strip = if tiles.len() > 1 { 96. } else { 0. };
-                let big = tiles.iter().position(|t| t.label == focus).unwrap_or(0);
+            Some(focus) if tiles.len() > 1 => {
+                // The chosen tile big, the others in a strip below.
+                let strip = 96.;
+                let big = tiles.iter().position(|t| t.key == focus).unwrap_or(0);
+                let (_, bw, bh) = grid(1, w, h - strip - gap, 0.);
                 div()
                     .flex()
                     .flex_col()
+                    .items_center()
                     .gap(px(gap))
-                    .child(tile(
-                        big,
-                        &tiles[big],
-                        w,
-                        h - strip - gap * (strip > 0.) as u8 as f32,
-                        cx,
-                    ))
-                    .when(strip > 0., |d| {
-                        d.child(
-                            div().flex().gap(px(gap)).children(
-                                (tiles.iter().enumerate())
-                                    .filter(|(i, _)| *i != big)
-                                    .map(|(i, t)| tile(i, t, strip * 16. / 9., strip, cx)),
-                            ),
-                        )
-                    })
+                    .child(tile(big, bw, bh, cx))
+                    .child(
+                        div().flex().gap(px(gap)).children(
+                            (0..tiles.len())
+                                .filter(|i| *i != big)
+                                .map(|i| tile(i, strip * 16. / 9., strip, cx)),
+                        ),
+                    )
                     .into_any_element()
             }
-            None if tiles.is_empty() => div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_color(rgb(MUTED))
-                .child("Personne ne montre de vidéo pour l'instant.")
-                .into_any_element(),
-            None => {
-                // A grid as square as possible, every tile the same size.
-                let n = tiles.len();
-                let cols = (n as f32).sqrt().ceil() as usize;
-                let rows = n.div_ceil(cols);
-                let tw = (w - gap * (cols - 1) as f32) / cols as f32;
-                let th = (h - gap * (rows - 1) as f32) / rows as f32;
+            _ => {
+                let (cols, tw, th) = grid(tiles.len(), w, h, gap);
                 div()
+                    .w(px(cols as f32 * tw + (cols - 1) as f32 * gap))
                     .flex()
                     .flex_wrap()
+                    .justify_center()
                     .gap(px(gap))
-                    .children(
-                        tiles
-                            .iter()
-                            .enumerate()
-                            .map(|(i, t)| tile(i, t, tw, th, cx)),
-                    )
+                    .children((0..tiles.len()).map(|i| tile(i, tw, th, cx)))
                     .into_any_element()
             }
         };
         self.tiles = tiles;
         div()
             .size_full()
-            .p(px(pad))
-            .bg(rgb(BG))
-            .text_color(rgb(TEXT))
-            .font_family(".SystemUIFont")
+            .flex()
+            .items_center()
+            .justify_center()
             .child(body)
     }
 }
@@ -281,24 +354,6 @@ fn names_are_elided() {
     assert_eq!(of("Alice"), "d'Alice");
     assert_eq!(of("Émile"), "d'Émile");
     assert_eq!(of("Bob"), "de Bob");
-}
-
-/// Opens the video window next to the main one: resizable, can go to another screen.
-pub fn open_wall(feed: VideoFeed, cx: &mut App) -> Option<WindowHandle<VideoWall>> {
-    let bounds = Bounds::centered(None, size(px(960.), px(600.)), cx);
-    cx.open_window(
-        WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some("voix : vidéo".into()),
-                ..Default::default()
-            }),
-            focus: false,
-            ..Default::default()
-        },
-        |_, cx| cx.new(|cx| VideoWall::new(feed, cx)),
-    )
-    .ok()
 }
 
 /// A small option button: the picked one stands out (screen, size, frame rate).

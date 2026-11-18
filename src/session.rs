@@ -32,6 +32,17 @@ const PRESENCE: u32 = 1 << 31;
 const VIDEO: u32 = 1 << 30;
 /// Someone shows as talking while their voice arrived this recently.
 const TALK_SHOWN: Duration = Duration::from_millis(200);
+/// Presence flag: "I am hanging up". The others play the leave sound at once instead of after
+/// MEMBER_TIMEOUT, and forget us. Older clients ignore it.
+const LEAVING: u8 = 4;
+/// Sequence number of that last presence: never reached by the others (2^31 of them, one every
+/// 2 s). Sent twice, the same packet: same nonce, same content, nothing leaks.
+const BYE_SEQ: u32 = u32::MAX;
+/// Who is already in the call when we join shows up within one presence (2 s): no join sound
+/// for them, ours plays instead.
+const SETTLING: Duration = Duration::from_secs(3);
+/// Length of the join and leave sounds.
+const CHIME: Duration = Duration::from_millis(240);
 
 /// The sound of each player: their voice, and their shared screen's sound (each its own buffer).
 type Speakers = Arc<Mutex<HashMap<([u8; 8], Track), Speaker>>>;
@@ -86,6 +97,12 @@ struct Shared {
     /// Shown to the others, sent with our presence.
     name: String,
     members: Mutex<HashMap<[u8; 8], Member>>,
+    /// Players who hung up during this call (each run of an app has its own id).
+    gone: Mutex<Vec<[u8; 8]>>,
+    /// When we joined: see SETTLING.
+    started: Instant,
+    /// Join and leave sounds waiting to be played, 48 kHz.
+    chimes: Mutex<VecDeque<f32>>,
     /// Volumes set by name (default 1): kept if they leave and come back during the call.
     /// Two players with the same name share theirs.
     volumes: Mutex<HashMap<String, f32>>,
@@ -142,6 +159,9 @@ impl Shared {
             id: random(),
             name,
             members: Mutex::default(),
+            gone: Mutex::default(),
+            started: Instant::now(),
+            chimes: Mutex::new(VecDeque::with_capacity(RATE as usize)),
             volumes: Mutex::default(),
             seq: AtomicU32::new(0),
             level: AtomicU32::new(0),
@@ -170,16 +190,33 @@ impl Shared {
 pub struct Session {
     shared: Arc<Shared>,
     speakers: Speakers,
-    input: cpal::Stream,
-    output: cpal::Stream,
+    /// Mic and speakers; None only while hanging up (see Drop).
+    input: Option<cpal::Stream>,
+    output: Option<cpal::Stream>,
     /// Devices in use, mic [0] and output [1], so `recover` tries the dead one last.
     devices: [Option<DeviceId>; 2],
     next_try: [Instant; 2],
 }
 
 impl Drop for Session {
+    /// Hangs up: the others are told (they hear us leave), and we hear the leave sound: the
+    /// speakers play it on their own for a moment, nothing else.
     fn drop(&mut self) {
-        self.shared.stop.store(true, Relaxed);
+        let sh = &self.shared;
+        sh.stop.store(true, Relaxed);
+        sh.muted.store(true, Relaxed); // the mic stays open below: nothing more from it
+        for _ in 0..2 {
+            sh.send_presence_flags(&sh.sock, BYE_SEQ, LEAVING); // twice: UDP may lose one
+        }
+        self.speakers.lock().unwrap().clear();
+        sh.chime(false);
+        // The mic too: closing it switches a Bluetooth headset out of call mode, which cuts
+        // the sound for a second, the leave sound with it.
+        let streams = (self.input.take(), self.output.take());
+        std::thread::spawn(move || {
+            std::thread::sleep(CHIME + Duration::from_millis(100));
+            drop(streams);
+        });
     }
 }
 
@@ -224,6 +261,10 @@ impl Session {
         let input = build_input(mic, &shared)?;
         let output = build_output(out, &speakers, &shared)?;
 
+        // A moment of silence first: the speakers (a headset switching to call mode as the mic
+        // opens) can take that long to really play.
+        (shared.chimes.lock().unwrap()).extend(std::iter::repeat_n(0.0, RATE as usize * 3 / 10));
+        shared.chime(true);
         let (sh, mix) = (shared.clone(), speakers.clone());
         std::thread::spawn(move || receive(rx, &sh, &auth, &mix));
         #[cfg(feature = "video")]
@@ -232,8 +273,8 @@ impl Session {
         Ok(Session {
             shared,
             speakers,
-            input,
-            output,
+            input: Some(input),
+            output: Some(output),
             devices: [mic.id().ok(), out.id().ok()],
             next_try: [Instant::now(); 2],
         })
@@ -241,7 +282,7 @@ impl Session {
 
     /// Switches microphone mid-call; on error the previous one keeps working.
     pub fn set_mic(&mut self, mic: &cpal::Device) -> Result<(), Box<dyn Error>> {
-        self.input = build_input(mic, &self.shared)?;
+        self.input = Some(build_input(mic, &self.shared)?);
         *self.shared.failed[0].lock().unwrap() = None;
         self.devices[0] = mic.id().ok();
         Ok(())
@@ -249,7 +290,7 @@ impl Session {
 
     /// Switches speakers/headphones mid-call; on error the previous ones keep working.
     pub fn set_output(&mut self, out: &cpal::Device) -> Result<(), Box<dyn Error>> {
-        self.output = build_output(out, &self.speakers, &self.shared)?;
+        self.output = Some(build_output(out, &self.speakers, &self.shared)?);
         *self.shared.failed[1].lock().unwrap() = None;
         self.devices[1] = out.id().ok();
         Ok(())
@@ -412,9 +453,15 @@ impl Shared {
     /// Our name and mute state, to the relay and to each peer, sealed like voice: the server
     /// relays it without reading it.
     fn send_presence(&self, sock: &UdpSocket, seq: u32) {
+        self.send_presence_flags(sock, seq, 0);
+    }
+
+    /// `extra`: LEAVING when hanging up.
+    fn send_presence_flags(&self, sock: &UdpSocket, seq: u32, extra: u8) {
         let name = self.name.as_bytes(); // NAME_MAX characters, up to 4 bytes each
         let mut pkt = [0; HEADER + 1 + 4 * NAME_MAX + TAG];
-        pkt[HEADER] = self.muted.load(Relaxed) as u8 | (self.deafened.load(Relaxed) as u8) << 1;
+        pkt[HEADER] =
+            self.muted.load(Relaxed) as u8 | (self.deafened.load(Relaxed) as u8) << 1 | extra;
         pkt[HEADER + 1..][..name.len()].copy_from_slice(name);
         let len = seal_voice(&self.cipher, self.id, seq, &mut pkt, 1 + name.len());
         let _ = sock.send_to(&pkt[..len], self.server);
@@ -444,8 +491,14 @@ impl Shared {
         seq: u32,
         payload: &'a [u8],
     ) -> Option<(Track, u32, &'a [u8])> {
+        if self.gone.lock().unwrap().contains(&id) {
+            return None; // hung up: packets still on the way must not bring them back
+        }
         let now = Instant::now();
         let mut members = self.members.lock().unwrap();
+        if !members.contains_key(&id) && self.started.elapsed() > SETTLING {
+            self.chime(true);
+        }
         let m = members.entry(id).or_insert_with(|| Member {
             name: String::new(),
             muted: false,
@@ -469,6 +522,12 @@ impl Shared {
             return None;
         }
         if let Some((&flags, name)) = payload.split_first() {
+            if flags & LEAVING != 0 {
+                members.remove(&id);
+                self.gone.lock().unwrap().push(id);
+                self.chime(false);
+                return None;
+            }
             m.muted = flags & 1 != 0;
             m.deafened = flags & 2 != 0;
             m.name = std::str::from_utf8(name)
@@ -477,6 +536,22 @@ impl Shared {
                 .unwrap_or_default();
         }
         None
+    }
+
+    /// Queues the join (`true`) or leave sound: two notes, up when someone arrives, down when
+    /// someone goes.
+    fn chime(&self, join: bool) {
+        let notes = if join { [587.3, 880.0] } else { [880.0, 587.3] }; // D5, A5
+        let note_len = (CHIME.as_secs_f32() / 2.0 * RATE as f32) as usize;
+        let sound = notes.iter().flat_map(|&f| {
+            (0..note_len).map(move |i| {
+                let t = i as f32 / RATE as f32;
+                let envelope = (t / 0.005).min(1.0) * (-t * 18.0).exp(); // 5 ms attack, a bell's fall
+                let phase = std::f32::consts::TAU * f * t;
+                0.22 * envelope * (phase.sin() + 0.3 * (2.0 * phase).sin())
+            })
+        });
+        self.chimes.lock().unwrap().extend(sound);
     }
 
     /// Every player's voice and screen sound into `mono`, each at its volume.
@@ -493,7 +568,11 @@ impl Shared {
     /// Nothing from them for MEMBER_TIMEOUT: they left. Their row and their decoder go.
     fn forget_departed(&self, mix: &Speakers) {
         let mut members = self.members.lock().unwrap();
+        let before = members.len();
         members.retain(|_, m| m.seen.elapsed() < MEMBER_TIMEOUT);
+        if members.len() < before {
+            self.chime(false); // gone without a word: crashed, or lost their connection
+        }
         mix.lock()
             .unwrap()
             .retain(|(id, _), _| members.contains_key(id));
@@ -908,6 +987,12 @@ impl Playback {
             mono.clear();
             mono.resize(48, 0.0);
             sh.mix(mix, mono);
+            let mut chimes = sh.chimes.lock().unwrap();
+            let n = chimes.len().min(mono.len());
+            mono.iter_mut()
+                .zip(chimes.drain(..n))
+                .for_each(|(m, c)| *m += c);
+            drop(chimes);
             if sh.deafened.load(Relaxed) {
                 mono.fill(0.0);
             }
@@ -1625,6 +1710,62 @@ fn rate_changes_add_no_hiss() {
         at(13_000.0),
         at(3000.0)
     );
+}
+
+/// Join and leave sounds: none for who is already there when we join; one when someone comes
+/// later, another when they hang up (at once, thanks to their last presence) or vanish; a player
+/// who hung up does not come back with a late packet. The two sounds differ.
+#[test]
+fn join_and_leave_sounds() {
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = sock.local_addr().unwrap();
+    let mut sh = Shared::new(sock, addr, &random(), "Moi".into(), vec![], 0.01);
+    let queued = |sh: &Shared| sh.chimes.lock().unwrap().drain(..).collect::<Vec<f32>>();
+    let presence = |flags: u8| [&[flags][..], b"Alice"].concat();
+
+    sh.heard([1; 8], PRESENCE, &presence(0));
+    assert!(
+        queued(&sh).is_empty(),
+        "sound for someone already in the call"
+    );
+
+    sh.started = Instant::now() - SETTLING * 2;
+    sh.heard([2; 8], 0, &[0, 1, 0xF8]); // voice first, name later: same
+    let join = queued(&sh);
+    assert!(!join.is_empty(), "no sound when Bob joins");
+    sh.heard([2; 8], PRESENCE + 1, &presence(0));
+    assert!(queued(&sh).is_empty(), "a second sound for the same player");
+
+    sh.heard([2; 8], BYE_SEQ, &presence(LEAVING));
+    let leave = queued(&sh);
+    assert!(!leave.is_empty(), "no sound when Bob hangs up");
+    assert_ne!(join, leave, "join and leave sound alike");
+    assert_eq!(sh.others().len(), 1, "Bob still listed");
+    assert!(
+        sh.heard([2; 8], 1, &[0, 1, 0xF8]).is_none(),
+        "a late packet brought Bob back"
+    );
+    assert!(queued(&sh).is_empty());
+
+    // Alice vanishes (no last presence): the leave sound once she times out.
+    for m in sh.members.lock().unwrap().values_mut() {
+        m.seen = Instant::now() - MEMBER_TIMEOUT;
+    }
+    sh.forget_departed(&Speakers::default());
+    assert_eq!(queued(&sh), leave);
+}
+
+/// The sounds reach the speakers, mixed with the voices.
+#[test]
+fn chimes_are_played() {
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = sock.local_addr().unwrap();
+    let sh = Shared::new(sock, addr, &random(), "Moi".into(), vec![], 0.01);
+    sh.chime(true);
+    let mut play = Playback::new(RATE);
+    play.top_up(&sh, &Speakers::default(), 4800);
+    assert!(play.played.iter().any(|x| x.abs() > 0.1), "silent");
+    assert!(play.played.iter().all(|x| x.abs() <= 1.0));
 }
 
 /// Only a dead stream may trigger a device switch: notices that the stream survives must not,

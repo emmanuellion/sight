@@ -92,7 +92,7 @@ pub struct VideoOut {
     sh: Arc<Shared>,
     kind: Kind,
     encoder: Encoder,
-    /// What we send, for our own tile: refreshed 10 times a second.
+    /// What we send, for our own tile: refreshed up to 30 times a second.
     preview: Preview,
     previewed: Instant,
 }
@@ -106,7 +106,7 @@ impl VideoOut {
         }
         let sh = &*self.sh;
         let sent = (self.encoder).push(rgba, width, height, |p| sh.send_relayed(p));
-        if sent && self.previewed.elapsed() > Duration::from_millis(100) {
+        if sent && self.previewed.elapsed() >= Duration::from_millis(30) {
             self.previewed = Instant::now();
             *self.preview.lock().unwrap() = Some(Arc::new(self.encoder.last_sent()));
         }

@@ -112,6 +112,9 @@ casque en mode « appel » : le son devient mono et de moindre qualité, comme a
 Débrancher ou éteindre un casque en cours d'appel repasse le micro et la sortie sur **Automatique**.
 Pendant un appel téléphonique, voix coupe le micro et le son, puis les remet comme avant à la fin.
 
+Un son de deux notes quand quelqu'un rejoint l'appel (montantes) ou le quitte (descendantes),
+vous compris.
+
 **Volume de chacun** : sur PC et Mac, `−` et `+` à côté de chaque joueur (de 0 à 200 %) ; sur
 Android, toucher le joueur ouvre un curseur. Retenu jusqu'au raccrochage.
 
@@ -131,8 +134,10 @@ PC, Mac et Android.
   téléphone soit tenu en portrait ou en paysage. Sur Android, le bouton en haut à droite de
   **Ta caméra** passe de la caméra avant à celle de dos.
 - Un téléphone qu'on tourne pendant le partage (un jeu en paysage) : l'image envoyée tourne aussi.
-- **PC et Mac** : toutes les vidéos s'affichent dans une fenêtre **Vidéo** à part, redimensionnable,
-  en grille ; un clic en agrandit une. **Android** : une grille dans l'appli, un toucher affiche
+- **PC et Mac** : l'appel s'affiche en grille dans la fenêtre, une tuile par joueur (sa caméra, ou
+  son initiale entourée de vert quand il parle) et une par écran partagé, les vôtres compris ; un
+  clic en agrandit une. Arrêter le partage depuis le système (barre des menus du Mac) éteint aussi
+  le bouton. **Android** : une grille dans l'appli, un toucher affiche
   une vidéo en plein écran.
 - La vidéo et le son de l'écran passent par le serveur, chiffrés comme la voix : chacun n'envoie
   son image qu'une fois. Le son d'un écran partagé s'entend aussi dans la version terminal.

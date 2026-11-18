@@ -5,7 +5,7 @@
 use cpal::traits::{DeviceTrait, HostTrait};
 use cpal::{Device, DeviceId};
 use gpui::{
-    App, Application, Bounds, Context, FocusHandle, FontWeight, Hsla, KeyDownEvent, SharedString,
+    App, Application, Bounds, Context, Entity, FocusHandle, FontWeight, Hsla, KeyDownEvent, SharedString,
     Task, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
     WindowKind, WindowOptions, div, point, prelude::*, px, relative, rgb, rgba, size, svg,
 };
@@ -13,10 +13,12 @@ use std::{borrow::Cow, path::PathBuf, time::Duration};
 use voix::{NAME_MAX, Person, Session, clean_name, default_device, level_pos, parse_invite};
 
 mod video;
-use video::{FPS, SIZES, Sending, SharePanel, VideoWall, choice, open_wall, share_quality};
+use video::{FPS, SIZES, Sending, SharePanel, Stage, choice, share_quality};
 use voix::video::{Kind, Quality};
 
 const BG: u32 = 0x0F1316;
+/// The sidebar, a shade lighter than the stage.
+const SIDEBAR: u32 = 0x141A1E;
 const SURFACE: u32 = 0x1A2025;
 const LINE: u32 = 0x2A3239;
 const TEXT: u32 = 0xE9EDF0;
@@ -26,6 +28,11 @@ const IDLE: u32 = 0x56616B;
 const HANGUP: u32 = 0xE5534B;
 /// Corner radius of fields, lists and buttons (discs and switches are fully round).
 const RADIUS: f32 = 8.;
+const TILE_RADIUS: f32 = 12.;
+/// The main window's layout: the sidebar's width, the stage's margin, the call buttons' height.
+const SIDEBAR_W: f32 = 320.;
+const STAGE_PAD: f32 = 20.;
+const CONTROLS_H: f32 = 116.;
 
 /// Threshold in dB (-60..0), -40 dB = RMS 0.01, the terminal client's default.
 const DEFAULT_DB: i32 = -40;
@@ -63,10 +70,10 @@ struct Voix {
     share_fps: u32,
     /// The screen's sound shared with it (saved).
     share_sound: bool,
-    /// The video window, during a call with video. Closed by the player: stays closed until a
-    /// new video starts (the count of videos then).
-    wall: Option<WindowHandle<VideoWall>>,
-    wall_closed_at: Option<usize>,
+    /// The call's grid (players, cameras, screens), during a call.
+    stage: Option<Entity<Stage>>,
+    /// The settings unfolded in the sidebar.
+    settings_open: bool,
     connecting: bool,
     status: (String, u32),
     /// Mic level on the -60..0 dB bar (0..1), smoothed like the Android meter.
@@ -112,8 +119,8 @@ impl Voix {
             share_size: saved.get(8).and_then(|s| s.parse().ok()).unwrap_or(0),
             share_fps: saved.get(9).and_then(|s| s.parse().ok()).unwrap_or(30),
             share_sound: saved.get(10).is_none_or(|s| s != "0"),
-            wall: None,
-            wall_closed_at: None,
+            stage: None,
+            settings_open: true,
             connecting: false,
             status: (String::new(), MUTED),
             level: 0.0,
@@ -270,52 +277,37 @@ impl Voix {
         }
     }
 
-    /// Our videos' failures (camera taken, access refused), the video window opened or closed.
+    /// Our videos stopped on their own (camera taken, sharing stopped from the system), and
+    /// what the stage shows.
     fn sync_video(&mut self, cx: &mut Context<Self>) {
         for (slot, what) in [
             (&mut self.camera, "Caméra arrêtée"),
             (&mut self.screen, "Partage d'écran arrêté"),
         ] {
-            let failed = slot
-                .as_ref()
-                .and_then(|v| v.capture.error.lock().unwrap().clone());
-            if let Some(e) = failed {
-                *slot = None;
+            let Some(v) = slot.as_ref().filter(|v| v.capture.ended()) else {
+                continue;
+            };
+            // An error is the player's to read; a stop they made themselves (system control) is not.
+            if let Some(e) = v.capture.error.lock().unwrap().clone() {
                 self.status = (format!("{what} : {e}"), HANGUP);
             }
+            *slot = None;
         }
         let Some(s) = &self.session else {
-            if let Some(w) = self.wall.take() {
-                let _ = w.update(cx, |_, window, _| window.remove_window());
-            }
-            self.wall_closed_at = None;
+            self.stage = None;
             return;
         };
         let mine: Vec<_> = [(Kind::Camera, &self.camera), (Kind::Screen, &self.screen)]
             .into_iter()
             .filter_map(|(kind, v)| Some((kind, v.as_ref()?.preview.clone())))
             .collect();
-        let videos = mine.len() + s.video_feed().videos().len();
-        if let Some(w) = &self.wall {
-            if videos == 0 {
-                let _ = w.update(cx, |_, window, _| window.remove_window()); // nothing left to show
-                self.wall = None;
-            } else if w.update(cx, |wall, _, _| wall.mine = mine).is_err() {
-                self.wall = None; // closed by the player
-                self.wall_closed_at = Some(videos);
-            }
-            return;
-        }
-        // Opens with the first video, or a new one after the player closed it.
-        if videos > self.wall_closed_at.unwrap_or(0) {
-            self.wall_closed_at = None;
-            self.wall = open_wall(s.video_feed(), cx);
-            if let Some(w) = &self.wall {
-                let _ = w.update(cx, |wall, _, _| wall.mine = mine);
-            }
-        } else if self.wall_closed_at.is_some_and(|n| videos < n) {
-            self.wall_closed_at = Some(videos); // a video ended: the next one reopens it
-        }
+        let people = s.people();
+        let feed = s.video_feed();
+        let stage = (self.stage).get_or_insert_with(|| cx.new(|cx| Stage::new(feed, cx)));
+        stage.update(cx, |stage, _| {
+            stage.people = people;
+            stage.mine = mine;
+        });
     }
 
     /// The screen sharing panel: which screen, what size, how many images a second.
@@ -344,15 +336,20 @@ impl Voix {
             }))
         });
         div()
-            .mt_4()
-            .p_4()
-            .rounded(px(RADIUS))
-            .bg(rgb(SURFACE))
+            .id("share-panel")
+            .w(px(440.))
+            .p_5()
+            .rounded(px(TILE_RADIUS))
+            .bg(rgb(SIDEBAR))
+            .border_1()
+            .border_color(rgb(LINE))
+            .shadow_lg()
+            .occlude() // clicks stay on the panel, not the tiles under it
             .flex()
             .flex_col()
             .child(
                 div()
-                    .text_sm()
+                    .text_base()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Partager l'écran"),
             )
@@ -686,8 +683,28 @@ impl Voix {
         let editing = self.name_focus.is_focused(window);
         let busy = self.connecting;
         div()
+            .w(px(400.))
+            .p_6()
+            .rounded(px(TILE_RADIUS + 4.))
+            .bg(rgb(SIDEBAR))
+            .border_1()
+            .border_color(rgb(LINE))
             .flex()
             .flex_col()
+            .child(
+                div()
+                    .text_xl()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Rejoindre l'appel"),
+            )
+            .child(
+                div()
+                    .mt_1()
+                    .mb_5()
+                    .text_sm()
+                    .text_color(rgb(MUTED))
+                    .child("Colle l'invitation reçue, choisis ton nom, c'est parti."),
+            )
             .child(field_label("Invitation"))
             .child(
                 div()
@@ -775,47 +792,58 @@ impl Voix {
             .child(self.note(None))
     }
 
-    /// In the call: who is there, who talks, and the call's buttons.
-    fn call_view(&self, s: &Session, cx: &mut Context<Self>) -> impl IntoElement {
+    /// In the sidebar during the call: who is there, who talks, each one's volume.
+    fn people_view(&self, s: &Session, cx: &mut Context<Self>) -> impl IntoElement {
         let people = s.people();
-        let others = s.players() - 1; // the server's count: someone unexpected shows up there
-        let mut summary = match others {
-            0 => "Personne d'autre pour l'instant".to_string(),
-            1 => "1 autre personne dans l'appel".to_string(),
-            n => format!("{n} autres personnes dans l'appel"),
-        };
+        let mut summary = format!("Dans l'appel · {}", s.players());
         if s.glitches() > 0 {
-            summary += &format!(", {} coupures audio", s.glitches());
+            summary += &format!(" · {} coupures audio", s.glitches());
         }
-        let (muted, deaf) = (s.muted(), s.deafened());
         div()
+            .mt_6()
             .flex()
             .flex_col()
-            .child(div().text_sm().text_color(rgb(MUTED)).child(summary))
+            .child(section_title(summary).mb_2())
+            .children(people.iter().enumerate().map(|(i, p)| {
+                div()
+                    .px_2()
+                    .mx(px(-8.))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded(px(RADIUS))
+                    .hover(|d| d.bg(rgb(SURFACE)))
+                    .child(div().flex_1().min_w(px(0.)).child(person_row(p, 32.)))
+                    .when(!p.me && !p.name.is_empty(), |d| {
+                        d.child(volume_control(i, p, cx))
+                    })
+            }))
+    }
+
+    /// Under the stage: the latest note, and the call's buttons.
+    fn controls(&self, s: &Session, cx: &mut Context<Self>) -> impl IntoElement {
+        let (muted, deaf) = (s.muted(), s.deafened());
+        let on = |sending: bool| if sending { VOICE } else { SURFACE };
+        div()
+            .h(px(CONTROLS_H))
+            .flex_none()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_end()
+            .pb_4()
+            .child(self.note(s.audio_error()).mb_2())
             .child(
                 div()
-                    .mt_3()
+                    .px_3()
+                    .pt_3()
+                    .pb_2()
                     .flex()
-                    .flex_col()
                     .gap_1()
-                    .children(people.iter().enumerate().map(|(i, p)| {
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(div().flex_1().min_w(px(0.)).child(person_row(p, 32.)))
-                            .when(!p.me && !p.name.is_empty(), |d| {
-                                d.child(volume_control(i, p, cx))
-                            })
-                    })),
-            )
-            .child(self.note(s.audio_error()))
-            .child(
-                div()
-                    .mt_4()
-                    .flex()
-                    .justify_center()
-                    .gap_1()
+                    .rounded(px(TILE_RADIUS + 6.))
+                    .bg(rgb(SIDEBAR))
+                    .border_1()
+                    .border_color(rgb(LINE))
                     .child(
                         control(
                             "mute",
@@ -845,45 +873,28 @@ impl Voix {
                         })),
                     )
                     .child(
-                        control(
-                            "camera",
-                            "video",
-                            "Caméra", // green while on: the label stays short
-                            if self.camera.is_some() {
-                                VOICE
-                            } else {
-                                SURFACE
-                            },
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.toggle_camera();
-                            cx.notify();
-                        })),
+                        // Green while on: the label stays short.
+                        control("camera", "video", "Caméra", on(self.camera.is_some()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toggle_camera();
+                                cx.notify();
+                            })),
                     )
                     .child(
-                        control(
-                            "screen",
-                            "screen-share",
-                            "Écran",
-                            if self.screen.is_some() {
-                                VOICE
-                            } else {
-                                SURFACE
-                            },
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            // Sharing: stops it. Else opens (or closes) the choice panel.
-                            if this.screen.take().is_none() {
-                                this.share_panel = match this.share_panel {
-                                    Some(_) => None,
-                                    None => Some(SharePanel {
-                                        screens: voix::capture::screens(),
-                                        screen: 0,
-                                    }),
-                                };
-                            }
-                            cx.notify();
-                        })),
+                        control("screen", "screen-share", "Écran", on(self.screen.is_some()))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                // Sharing: stops it. Else opens (or closes) the choice panel.
+                                if this.screen.take().is_none() {
+                                    this.share_panel = match this.share_panel {
+                                        Some(_) => None,
+                                        None => Some(SharePanel {
+                                            screens: voix::capture::screens(),
+                                            screen: 0,
+                                        }),
+                                    };
+                                }
+                                cx.notify();
+                            })),
                     )
                     .child(
                         control("hang-up", "hang-up", "Raccrocher", HANGUP).on_click(cx.listener(
@@ -894,13 +905,10 @@ impl Voix {
                         )),
                     ),
             )
-            .when_some(self.share_panel.as_ref(), |d, panel| {
-                d.child(self.share_view(panel, cx))
-            })
     }
 
     /// The latest problem or event, in red when it needs the player.
-    fn note(&self, audio_error: Option<String>) -> impl IntoElement {
+    fn note(&self, audio_error: Option<String>) -> gpui::Div {
         let (text, color) = match audio_error {
             Some(e) => (format!("{e} : choisis un autre périphérique."), HANGUP),
             None => self.status.clone(),
@@ -913,21 +921,38 @@ impl Voix {
             .child(text)
     }
 
-    /// Devices, voice threshold and the processing switches: before and during the call.
+    /// Devices, voice threshold and the processing switches, before and during the call:
+    /// folded away with a click on their title.
+    fn settings_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = self.settings_open;
+        let title = div()
+            .id("settings")
+            .mt_6()
+            .flex()
+            .items_center()
+            .justify_between()
+            .cursor_pointer()
+            .mb_3()
+            .child(section_title("Réglages".into()))
+            .child(icon(if open { "chevron-up" } else { "chevron-down" }, 16., MUTED))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.settings_open = !this.settings_open;
+                cx.notify();
+            }));
+        div()
+            .flex()
+            .flex_col()
+            .child(title)
+            .when(open, |d| d.child(self.audio_view(cx)))
+    }
+
     fn audio_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let talking = self.session.as_ref().is_some_and(|s| s.talking());
         let tick: Hsla = gpui::white();
         div()
-            .mt_6()
             .flex()
             .flex_col()
-            .child(
-                div()
-                    .text_base()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Audio"),
-            )
-            .child(field_label("Micro").mt_3())
+            .child(field_label("Micro"))
             .child(self.device_select(true, cx))
             .child(
                 div()
@@ -968,7 +993,7 @@ impl Voix {
                             .flex_1()
                             .min_w(px(0.))
                             .truncate()
-                            .child("Seuil de la voix (trait blanc)"),
+                            .child("Seuil (trait blanc)"),
                     )
                     .child(stepper(
                         ["lower".into(), "raise".into()],
@@ -1108,6 +1133,15 @@ impl gpui::AssetSource for Assets {
     fn list(&self, _: &str) -> gpui::Result<Vec<SharedString>> {
         Ok(vec![])
     }
+}
+
+/// The title of a sidebar section, small capitals.
+fn section_title(text: String) -> gpui::Div {
+    div()
+        .text_xs()
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(MUTED))
+        .child(text.to_uppercase())
 }
 
 fn field_label(text: &'static str) -> gpui::Div {
@@ -1310,25 +1344,63 @@ fn person_row(p: &Person, size: f32) -> impl IntoElement {
 
 impl Render for Voix {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let call = match &self.session {
-            Some(s) => self.call_view(s, cx).into_any_element(),
-            None => self.join_view(window, cx).into_any_element(),
-        };
-        div()
-            .id("root")
-            .size_full()
+        let sidebar = div()
+            .id("sidebar")
+            .w(px(SIDEBAR_W))
+            .flex_none()
+            .h_full()
             .overflow_y_scroll()
-            .bg(rgb(BG))
-            .text_color(rgb(TEXT))
-            .font_family(".SystemUIFont")
+            .bg(rgb(SIDEBAR))
+            .border_r_1()
+            .border_color(rgb(LINE))
             .px_5()
-            .pt_4()
+            .pt(px(if cfg!(target_os = "macos") { 44. } else { 16. })) // under the window's buttons
             .pb_6()
             .flex()
             .flex_col()
             .child(self.header())
-            .child(div().mt_6().child(call))
-            .child(self.audio_view(cx))
+            .when_some(self.session.as_ref(), |d, s| d.child(self.people_view(s, cx)))
+            .child(self.settings_view(cx));
+        let main = match (&self.session, &self.stage) {
+            (Some(s), Some(stage)) => div()
+                .flex_1()
+                .h_full()
+                .relative()
+                .flex()
+                .flex_col()
+                .child(div().flex_1().min_h(px(0.)).p(px(STAGE_PAD)).child(stage.clone()))
+                .child(self.controls(s, cx))
+                .when_some(self.share_panel.as_ref(), |d, panel| {
+                    // Above the call's buttons, over the stage.
+                    d.child(
+                        div()
+                            .absolute()
+                            .left_0()
+                            .right_0()
+                            .bottom(px(CONTROLS_H))
+                            .flex()
+                            .justify_center()
+                            .child(self.share_view(panel, cx)),
+                    )
+                }),
+            // Joined, the stage comes at the next tick (50 ms).
+            (Some(_), None) => div().flex_1(),
+            (None, _) => div()
+                .flex_1()
+                .h_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(self.join_view(window, cx)),
+        };
+        div()
+            .size_full()
+            .flex()
+            .bg(rgb(BG))
+            .text_color(rgb(TEXT))
+            .font_family(".SystemUIFont")
+            .child(sidebar)
+            .child(main)
     }
 }
 
@@ -1545,14 +1617,17 @@ fn save(lines: &[String]) {
 
 fn main() {
     Application::new().with_assets(Assets).run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(440.), px(840.)), cx);
+        let bounds = Bounds::centered(None, size(px(1120.), px(720.)), cx);
         let main = cx
             .open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(860.), px(560.))),
                     titlebar: Some(TitlebarOptions {
                         title: Some("voix".into()),
-                        ..Default::default()
+                        // macOS: the window's buttons over the dark sidebar, no white title bar.
+                        appears_transparent: cfg!(target_os = "macos"),
+                        traffic_light_position: Some(point(px(14.), px(16.))),
                     }),
                     ..Default::default()
                 },
