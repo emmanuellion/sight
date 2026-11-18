@@ -320,7 +320,7 @@ mod platform {
     #[cfg(windows)]
     fn windows_sound(mut out: AudioOut, stop: &AtomicBool) {
         use wasapi::{AudioClient, Direction, SampleType, StreamMode, WaveFormat, initialize_mta};
-        let run = || -> Result<(), Box<dyn std::error::Error>> {
+        let mut run = || -> Result<(), Box<dyn std::error::Error>> {
             initialize_mta().ok()?;
             let format = WaveFormat::new(32, 32, &SampleType::Float, 48_000, 2, None);
             let mut client =
