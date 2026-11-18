@@ -26,13 +26,30 @@ const HANG_FRAMES: u32 = 30;
 const RECV_TIMEOUT: Duration = Duration::from_millis(500);
 /// After the server forgot us: how long to try rejoining before the call is over.
 const REJOIN_FOR: Duration = Duration::from_secs(5);
-/// Sequence numbers with this bit carry presence (name, mute state), not voice. Voice numbers
-/// would only reach it after 248 days of talking.
+/// Sequence numbers with this bit carry presence (name, mute state), not voice.
 const PRESENCE: u32 = 1 << 31;
+/// And these (without PRESENCE) video. Voice numbers stay below: 124 days of talking.
+const VIDEO: u32 = 1 << 30;
 /// Someone shows as talking while their voice arrived this recently.
 const TALK_SHOWN: Duration = Duration::from_millis(200);
 
-type Speakers = Arc<Mutex<HashMap<[u8; 8], Speaker>>>;
+/// The sound of each player: their voice, and their shared screen's sound (each its own buffer).
+type Speakers = Arc<Mutex<HashMap<([u8; 8], Track), Speaker>>>;
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Track {
+    Voice,
+    Screen,
+}
+
+/// First byte of a relayed payload (VIDEO sequence numbers) carrying a shared screen's sound.
+/// Video payloads use 0 to 2 (see video.rs): every client tells them apart, video or not.
+const SCREEN_AUDIO: u8 = 3;
+
+#[cfg(feature = "video")]
+mod video;
+#[cfg(feature = "video")]
+pub use video::{Video, VideoFeed, VideoOut};
 
 /// Another player, as last heard: their presence every 2 s, their voice as it comes.
 struct Member {
@@ -52,7 +69,12 @@ pub struct Person {
     pub muted: bool,
     pub deafened: bool,
     pub me: bool,
+    /// How loud we play them, 0 to MAX_VOLUME (1 = as sent). 1 for us.
+    pub volume: f32,
 }
+
+/// Up to 200 %: a quiet friend can be raised, the mix is clipped once at the end anyway.
+pub const MAX_VOLUME: f32 = 2.0;
 
 /// What the audio callbacks and the network thread share. It outlives a device switch,
 /// so the packet sequence continues and other players hear no gap.
@@ -64,6 +86,9 @@ struct Shared {
     /// Shown to the others, sent with our presence.
     name: String,
     members: Mutex<HashMap<[u8; 8], Member>>,
+    /// Volumes set by name (default 1): kept if they leave and come back during the call.
+    /// Two players with the same name share theirs.
+    volumes: Mutex<HashMap<String, f32>>,
     seq: AtomicU32,
     /// Loudest frame RMS since the last `take_level`, as f32 bits (non-negative floats order like their bits).
     level: AtomicU32,
@@ -88,6 +113,14 @@ struct Shared {
     unecho: AtomicBool,
     /// What the speakers played (mono, 48 kHz) while echo cancellation is on, for the mic side.
     far: Mutex<VecDeque<f32>>,
+    /// Sequence numbers of what goes through the server only (video, screen sound): from VIDEO
+    /// up, PRESENCE excluded.
+    relay_seq: AtomicU32,
+    /// Numbering of our shared screen's sound, kept across shares: listeners keep the last one
+    /// they heard, and take smaller ones for old packets played again.
+    screen_seq: AtomicU32,
+    #[cfg(feature = "video")]
+    video: video::VideoState,
     /// Last failure of the mic [0] and output [1] streams (e.g. headset unplugged): that stream
     /// is dead until it is rebuilt.
     failed: [Mutex<Option<String>>; 2],
@@ -109,6 +142,7 @@ impl Shared {
             id: random(),
             name,
             members: Mutex::default(),
+            volumes: Mutex::default(),
             seq: AtomicU32::new(0),
             level: AtomicU32::new(0),
             threshold: AtomicU32::new(threshold.to_bits()),
@@ -124,6 +158,10 @@ impl Shared {
             denoise: AtomicBool::new(true),
             unecho: AtomicBool::new(false),
             far: Mutex::new(VecDeque::with_capacity(RATE as usize)),
+            relay_seq: AtomicU32::new(VIDEO),
+            screen_seq: AtomicU32::new(0),
+            #[cfg(feature = "video")]
+            video: Default::default(),
         }
     }
 }
@@ -188,6 +226,8 @@ impl Session {
 
         let (sh, mix) = (shared.clone(), speakers.clone());
         std::thread::spawn(move || receive(rx, &sh, &auth, &mix));
+        #[cfg(feature = "video")]
+        video::spawn(&shared);
 
         Ok(Session {
             shared,
@@ -305,6 +345,16 @@ impl Session {
         self.shared.talking.load(Relaxed)
     }
 
+    /// Plays the player named `name` louder or quieter: 0 to MAX_VOLUME, 1 as sent. Until hang-up.
+    pub fn set_volume(&self, name: &str, volume: f32) {
+        let volume = volume.clamp(0.0, MAX_VOLUME);
+        self.shared
+            .volumes
+            .lock()
+            .unwrap()
+            .insert(name.into(), volume);
+    }
+
     /// True once the server stopped answering; the call is over, start a new one.
     pub fn lost(&self) -> bool {
         self.shared.lost.load(Relaxed)
@@ -334,6 +384,7 @@ impl Session {
             muted: self.muted(),
             deafened: self.deafened(),
             me: true,
+            volume: 1.0,
         };
         std::iter::once(me).chain(self.shared.others()).collect()
     }
@@ -341,13 +392,17 @@ impl Session {
 
 impl Shared {
     fn others(&self) -> Vec<Person> {
-        let mut others: Vec<Person> = (self.members.lock().unwrap().values())
+        // Members first, like mix() on the audio thread: the other order could deadlock with it.
+        let members = self.members.lock().unwrap();
+        let volumes = self.volumes.lock().unwrap();
+        let mut others: Vec<Person> = (members.values())
             .map(|m| Person {
                 name: m.name.clone(),
                 talking: m.spoke.is_some_and(|t| t.elapsed() < TALK_SHOWN),
                 muted: m.muted,
                 deafened: m.deafened,
                 me: false,
+                volume: volumes.get(&m.name).copied().unwrap_or(1.0),
             })
             .collect();
         others.sort_by(|a, b| a.name.cmp(&b.name));
@@ -368,9 +423,27 @@ impl Shared {
         }
     }
 
-    /// A packet from another player: presence updates their row, voice lights it up.
-    /// Returns true for voice, to be played.
-    fn heard(&self, id: [u8; 8], seq: u32, payload: &[u8]) -> bool {
+    /// Seals `payload` with the next relay sequence number and sends it to the server only: it
+    /// redistributes video and screen sound, so our upload carries them once.
+    fn send_relayed(&self, payload: &[u8]) {
+        let seq = self.relay_seq.fetch_add(1, Relaxed);
+        if seq >= PRESENCE {
+            return; // 2^30 packets (weeks of video): nonces must never repeat, so stop instead
+        }
+        let mut pkt = [0; 1500];
+        pkt[HEADER..HEADER + payload.len()].copy_from_slice(payload);
+        let len = seal_voice(&self.cipher, self.id, seq, &mut pkt, payload.len());
+        let _ = self.sock.send_to(&pkt[..len], self.server);
+    }
+
+    /// A packet from another player: presence updates their row, voice lights it up, video
+    /// goes to the video thread. Returns what to play: voice, or a shared screen's sound.
+    fn heard<'a>(
+        &self,
+        id: [u8; 8],
+        seq: u32,
+        payload: &'a [u8],
+    ) -> Option<(Track, u32, &'a [u8])> {
         let now = Instant::now();
         let mut members = self.members.lock().unwrap();
         let m = members.entry(id).or_insert_with(|| Member {
@@ -381,9 +454,19 @@ impl Shared {
             spoke: None,
         });
         m.seen = now;
-        if seq & PRESENCE == 0 {
+        if seq & (PRESENCE | VIDEO) == 0 {
             m.spoke = Some(now);
-            return true;
+            return Some((Track::Voice, seq, payload));
+        }
+        if seq & PRESENCE == 0 {
+            drop(members);
+            // The screen's sound carries its own numbering: relay numbers mix it with video.
+            if let [SCREEN_AUDIO, a, b, c, d, opus @ ..] = payload {
+                return Some((Track::Screen, u32::from_be_bytes([*a, *b, *c, *d]), opus));
+            }
+            #[cfg(feature = "video")]
+            self.video.deliver(id, payload); // the terminal client has no video: dropped
+            return None;
         }
         if let Some((&flags, name)) = payload.split_first() {
             m.muted = flags & 1 != 0;
@@ -393,14 +476,102 @@ impl Shared {
                 .and_then(clean_name)
                 .unwrap_or_default();
         }
-        false
+        None
+    }
+
+    /// Every player's voice and screen sound into `mono`, each at its volume.
+    fn mix(&self, mix: &Speakers, mono: &mut [f32]) {
+        // Members, then the rest: the order forget_departed takes them in.
+        let members = self.members.lock().unwrap();
+        let volumes = self.volumes.lock().unwrap();
+        for ((id, _), sp) in mix.lock().unwrap().iter_mut() {
+            let volume = members.get(id).and_then(|m| volumes.get(&m.name));
+            sp.mix_into(mono, volume.copied().unwrap_or(1.0));
+        }
     }
 
     /// Nothing from them for MEMBER_TIMEOUT: they left. Their row and their decoder go.
     fn forget_departed(&self, mix: &Speakers) {
         let mut members = self.members.lock().unwrap();
         members.retain(|_, m| m.seen.elapsed() < MEMBER_TIMEOUT);
-        mix.lock().unwrap().retain(|id, _| members.contains_key(id));
+        mix.lock()
+            .unwrap()
+            .retain(|(id, _), _| members.contains_key(id));
+    }
+}
+
+/// A shared screen's sound, while sharing it: compressed and sent through the server, like video.
+pub struct AudioOut {
+    sh: Arc<Shared>,
+    encoder: opus::Encoder,
+    rs: Resampler,
+    rate: u32,
+    frame: Vec<f32>,
+}
+
+impl Session {
+    /// Starts sending a shared screen's sound (the capture, per system, is the app's).
+    pub fn screen_audio(&self) -> Result<AudioOut, Box<dyn Error>> {
+        AudioOut::new(self.shared.clone())
+    }
+}
+
+impl AudioOut {
+    fn new(sh: Arc<Shared>) -> Result<AudioOut, Box<dyn Error>> {
+        let mut encoder =
+            opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::LowDelay)?;
+        encoder.set_bitrate(opus::Bitrate::Bits(64_000))?; // music and game effects, not just speech
+        Ok(AudioOut {
+            sh,
+            encoder,
+            rs: Resampler {
+                step: 1.0,
+                t: 0.0,
+                prev: 0.0,
+            },
+            rate: RATE,
+            frame: Vec::with_capacity(FRAME),
+        })
+    }
+
+    /// Captured sound: interleaved, `channels` channels at `rate` Hz (mixed down to mono 48 kHz).
+    /// Silence is not sent.
+    pub fn push(&mut self, samples: &[f32], channels: usize, rate: u32) {
+        if rate != self.rate {
+            self.rate = rate;
+            self.rs = Resampler {
+                step: rate as f32 / RATE as f32,
+                t: 0.0,
+                prev: 0.0,
+            };
+        }
+        let AudioOut {
+            sh,
+            encoder,
+            rs,
+            frame,
+            ..
+        } = self;
+        for s in samples.chunks(channels.max(1)) {
+            rs.push(s.iter().sum::<f32>() / s.len() as f32, |y| {
+                frame.push(y);
+                if frame.len() < FRAME {
+                    return;
+                }
+                let rms = (frame.iter().map(|x| x * x).sum::<f32>() / FRAME as f32).sqrt();
+                let mut payload = [0; 5 + MAX_OPUS];
+                if rms > 1e-4
+                    && let Ok(n) = encoder.encode_float(frame, &mut payload[5..])
+                {
+                    // Its own numbering, for the listeners' jitter buffer (relay numbers mix it with video).
+                    let seq = sh.screen_seq.fetch_add(1, Relaxed);
+                    payload[0] = SCREEN_AUDIO;
+                    payload[1..5].copy_from_slice(&seq.to_be_bytes());
+                    sh.send_relayed(&payload[..5 + n]);
+                }
+                frame.clear();
+            });
+        }
     }
 }
 
@@ -461,18 +632,21 @@ fn receive(rx: UdpSocket, sh: &Shared, auth: &Key, mix: &Speakers) {
         let Some((id, seq, payload)) = open_voice(&sh.cipher, pkt) else {
             continue;
         };
-        if !sh.heard(id, seq, payload) {
+        let Some((track, seq, sound)) = sh.heard(id, seq, payload) else {
             continue;
-        }
+        };
         let mut speakers = mix.lock().unwrap();
-        let sp = match speakers.entry(id) {
+        let sp = match speakers.entry((id, track)) {
             Entry::Occupied(e) => e.into_mut(),
             Entry::Vacant(e) => {
                 let Ok(sp) = Speaker::new() else { continue };
                 e.insert(sp)
             }
         };
-        push_voice(sp, seq, payload);
+        match track {
+            Track::Voice => push_voice(sp, seq, sound),
+            Track::Screen => sp.push(seq, sound),
+        }
     }
 }
 
@@ -526,12 +700,14 @@ fn build_input(mic: &cpal::Device, shared: &Arc<Shared>) -> Result<cpal::Stream,
         t: 0.0,
         prev: 0.0,
     };
+    // Raised from 16 kHz (Bluetooth), linear steps leave echoes of the voice up high: removed.
+    let mut lp = Lowpass::below(cfg.sample_rate);
     let stream = mic.build_input_stream(
         cfg,
         move |data: &[f32], _: &_| {
             for s in data.chunks(ch) {
                 rs.push(s[0], |y| {
-                    frame.push(y);
+                    frame.push(lp.run(y));
                     if frame.len() == FRAME {
                         tx.frame(&mut frame);
                         frame.clear();
@@ -676,19 +852,62 @@ fn build_output(
     shared: &Arc<Shared>,
 ) -> Result<cpal::Stream, Box<dyn Error>> {
     let cfg = pick_config(out.supported_output_configs()?)?;
-    if cfg.sample_rate != RATE {
-        return Err("la sortie audio ne supporte pas 48 kHz".into());
-    }
     let (mix, och, sh) = (speakers.clone(), cfg.channels as usize, shared.clone());
-    let mut mono = Vec::with_capacity(8192);
+    let mut play = Playback::new(cfg.sample_rate);
     let stream = out.build_output_stream(
         cfg,
         move |data: &mut [f32], _: &_| {
-            mono.clear();
-            mono.resize(data.len() / och, 0.0);
-            for sp in mix.lock().unwrap().values_mut() {
-                sp.mix_into(&mut mono);
+            let n = data.len() / och;
+            play.top_up(&sh, &mix, n);
+            for (f, s) in data.chunks_mut(och).zip(play.played.drain(..n)) {
+                f.fill(s);
             }
+        },
+        audio_error(1, shared.clone()),
+        None,
+    )?;
+    stream.play()?;
+    Ok(stream)
+}
+
+/// The call's sound at the output's own rate (Windows outputs often run at 44.1 kHz, Bluetooth
+/// headsets in call mode at 16 or 24 kHz): mixed at 48 kHz, what the echo canceller compares the
+/// mic with, then resampled. At 48 kHz it passes through, one sample late.
+struct Playback {
+    mono: Vec<f32>,
+    /// Lowered to 16 kHz (Bluetooth in call mode), the highs would fold back as a hiss: removed first.
+    lp: Lowpass,
+    rs: Resampler,
+    /// Ready to play, at the output's rate.
+    played: VecDeque<f32>,
+}
+
+impl Playback {
+    fn new(rate: u32) -> Playback {
+        Playback {
+            mono: Vec::with_capacity(48),
+            lp: Lowpass::below(rate),
+            rs: Resampler {
+                step: RATE as f32 / rate as f32,
+                t: 0.0,
+                prev: 0.0,
+            },
+            played: VecDeque::with_capacity(8192),
+        }
+    }
+
+    /// Mixes 1 ms at a time until `n` samples are ready.
+    fn top_up(&mut self, sh: &Shared, mix: &Speakers, n: usize) {
+        let Playback {
+            mono,
+            lp,
+            rs,
+            played,
+        } = self;
+        while played.len() < n {
+            mono.clear();
+            mono.resize(48, 0.0);
+            sh.mix(mix, mono);
             if sh.deafened.load(Relaxed) {
                 mono.fill(0.0);
             }
@@ -699,17 +918,13 @@ fn build_output(
                 if far.len() + mono.len() > RATE as usize {
                     far.clear(); // nobody read it for 1 s (mic stream dead): start afresh
                 }
-                far.extend(&mono); // within capacity: no allocation in the audio thread
+                far.extend(mono.iter()); // within capacity: no allocation in the audio thread
             }
-            for (f, &s) in data.chunks_mut(och).zip(&mono) {
-                f.fill(s);
+            for &x in mono.iter() {
+                rs.push(lp.run(x), |y| played.push_back(y));
             }
-        },
-        audio_error(1, shared.clone()),
-        None,
-    )?;
-    stream.play()?;
-    Ok(stream)
+        }
+    }
 }
 
 /// `side`: 0 = mic, 1 = output, as in `Shared::failed`.
@@ -749,6 +964,44 @@ fn pick_config(
         cfg.buffer_size = BufferSize::Fixed((cfg.sample_rate / 200).clamp(min, max)); // 5 ms
     }
     Ok(cfg)
+}
+
+/// Low-pass at 48 kHz, cut at 45 % of a lower `rate` (two Butterworth biquads, RBJ's cookbook):
+/// what that rate cannot carry goes before a rate change, and the echoes linear interpolation
+/// leaves after one. At 48 kHz or more it passes the sound through untouched.
+struct Lowpass {
+    /// b0, b1, b2, a1, a2 (a0 = 1).
+    c: [f32; 5],
+    /// Per stage: the last two inputs, the last two outputs.
+    z: [[f32; 4]; 2],
+}
+
+impl Lowpass {
+    fn below(rate: u32) -> Lowpass {
+        let c = if rate >= RATE {
+            [1.0, 0.0, 0.0, 0.0, 0.0]
+        } else {
+            let w = std::f32::consts::TAU * 0.45 * rate as f32 / RATE as f32;
+            let (cos, alpha) = (w.cos(), w.sin() / std::f32::consts::SQRT_2); // Q = 1/√2
+            let a0 = 1.0 + alpha;
+            let b = (1.0 - cos) / 2.0 / a0;
+            [b, 2.0 * b, b, -2.0 * cos / a0, (1.0 - alpha) / a0]
+        };
+        Lowpass {
+            c,
+            z: [[0.0; 4]; 2],
+        }
+    }
+
+    fn run(&mut self, mut x: f32) -> f32 {
+        let [b0, b1, b2, a1, a2] = self.c;
+        for z in &mut self.z {
+            let y = b0 * x + b1 * z[0] + b2 * z[1] - a1 * z[2] - a2 * z[3];
+            *z = [x, z[0], y, z[2]];
+            x = y;
+        }
+        x
+    }
 }
 
 /// Windows mics only open at their native rate (often 44.1 kHz, 16 kHz for Bluetooth headsets):
@@ -1012,11 +1265,12 @@ fn players_show_with_their_name_and_who_talks() {
         muted: false,
         deafened: true,
         me: false,
+        volume: 1.0,
     };
     assert_eq!(sh.others(), vec![alice(false)]);
     send(0, &[0, 1, 0xF8]); // 1 byte of Opus, no copy
     assert_eq!(sh.others(), vec![alice(true)]);
-    assert!(mix.lock().unwrap().contains_key(&[9; 8]));
+    assert!(mix.lock().unwrap().contains_key(&([9; 8], Track::Voice)));
     std::thread::sleep(TALK_SHOWN);
     assert_eq!(sh.others(), vec![alice(false)]);
 
@@ -1027,6 +1281,98 @@ fn players_show_with_their_name_and_who_talks() {
     sh.forget_departed(&mix);
     assert!(sh.others().is_empty() && mix.lock().unwrap().is_empty());
     sh.stop.store(true, Relaxed);
+}
+
+/// Alice shares her screen's sound (stereo, 44.1 kHz): through a fake server it reaches Bob, who
+/// plays it on its own track, apart from Alice's voice. Silence is not sent.
+#[test]
+fn screen_sound_reaches_the_others() {
+    let voice = random();
+    let relay = UdpSocket::bind("127.0.0.1:0").unwrap();
+    relay
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .unwrap();
+    let player = |name: &str| {
+        let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sh = Arc::new(Shared::new(
+            sock.try_clone().unwrap(),
+            relay.local_addr().unwrap(),
+            &voice,
+            name.into(),
+            vec![],
+            0.01,
+        ));
+        sock.set_read_timeout(Some(RECV_TIMEOUT)).unwrap();
+        let (rx_sh, mix) = (sh.clone(), Speakers::default());
+        let rx_mix = mix.clone();
+        std::thread::spawn(move || receive(sock, &rx_sh, &random(), &rx_mix));
+        (sh, mix)
+    };
+    let ((alice, _), (bob, bob_mix)) = (player("Alice"), player("Bob"));
+    let mut out = AudioOut::new(alice.clone()).unwrap();
+    let relayed = |out: &mut AudioOut, samples: &[f32]| {
+        out.push(samples, 2, 44_100);
+        let mut buf = [0; 1500];
+        let mut n_sent = 0;
+        while let Ok((n, from)) = relay.recv_from(&mut buf) {
+            // Alice's relayed packets: VIDEO bit in their sequence number (byte 9).
+            if from == alice.sock.local_addr().unwrap() && n > HEADER && buf[9] & 0xC0 == 0x40 {
+                relay
+                    .send_to(&buf[..n], bob.sock.local_addr().unwrap())
+                    .unwrap();
+                n_sent += 1;
+            }
+        }
+        n_sent
+    };
+    // 100 ms of a 440 Hz tone, stereo 44.1 kHz.
+    let tone: Vec<f32> = (0..4410 * 2)
+        .map(|i| ((i / 2) as f32 * 440.0 * std::f32::consts::TAU / 44_100.0).sin() * 0.3)
+        .collect();
+    assert!(relayed(&mut out, &tone) >= 9, "about 10 frames of 10 ms");
+    let silence = vec![0.0; 4410 * 2];
+    relayed(&mut out, &silence); // the tone's last few samples still go
+    assert_eq!(relayed(&mut out, &silence), 0, "silence sent");
+    std::thread::sleep(Duration::from_millis(100));
+    let mut speakers = bob_mix.lock().unwrap();
+    assert!(!speakers.contains_key(&(alice.id, Track::Voice)));
+    let sp = speakers
+        .get_mut(&(alice.id, Track::Screen))
+        .expect("no screen track at Bob's");
+    let mut played = [0.0; FRAME];
+    sp.mix_into(&mut played, 1.0);
+    assert!(played.iter().any(|&x| x.abs() > 0.05), "nothing to play");
+    drop(speakers);
+    // A second share (a new AudioOut) after a longer first one: its sound must play, not be
+    // taken for old packets of the first share played again.
+    for _ in 0..10 {
+        relayed(&mut out, &tone);
+    }
+    std::thread::sleep(Duration::from_millis(100));
+    let screen = (alice.id, Track::Screen);
+    let mut all = vec![0.0; RATE as usize * 2];
+    bob_mix
+        .lock()
+        .unwrap()
+        .get_mut(&screen)
+        .unwrap()
+        .mix_into(&mut all, 1.0); // heard through
+    let mut again = AudioOut::new(alice.clone()).unwrap();
+    assert!(relayed(&mut again, &tone) >= 9);
+    std::thread::sleep(Duration::from_millis(100));
+    let mut played = [0.0; FRAME];
+    bob_mix
+        .lock()
+        .unwrap()
+        .get_mut(&screen)
+        .unwrap()
+        .mix_into(&mut played, 1.0);
+    assert!(
+        played.iter().any(|&x| x.abs() > 0.05),
+        "second share silent"
+    );
+    alice.stop.store(true, Relaxed);
+    bob.stop.store(true, Relaxed);
 }
 
 /// Packet 6 is lost on the way, yet the listener hears exactly what the sender said: the copy
@@ -1058,8 +1404,8 @@ fn lost_packet_is_replayed_from_the_next_one() {
         }
         if k >= 3 {
             let (mut a, mut b) = ([0.0; FRAME], [0.0; FRAME]);
-            all.mix_into(&mut a);
-            lossy.mix_into(&mut b);
+            all.mix_into(&mut a, 1.0);
+            lossy.mix_into(&mut b, 1.0);
             sent.extend(a);
             heard.extend(b);
         }
@@ -1123,6 +1469,162 @@ fn call_survives_a_network_drop_but_not_a_revoked_invite() {
     }
     assert!(t0.elapsed() >= MEMBER_TIMEOUT * 2 + REJOIN_FOR);
     assert!(sh.peers.lock().unwrap().is_empty());
+}
+
+/// A volume set by name scales that player alone; a player whose name has not arrived yet, or
+/// anyone else, plays as sent.
+#[test]
+fn volume_scales_one_player() {
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = sock.local_addr().unwrap();
+    let sh = Shared::new(sock, addr, &random(), "Moi".into(), vec![], 0.01);
+    sh.volumes.lock().unwrap().insert("Léa".into(), 0.5);
+    let mut enc =
+        opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::LowDelay).unwrap();
+    let tone: Vec<Vec<u8>> = (0..3)
+        .map(|k| {
+            let f: Vec<f32> = (0..FRAME)
+                .map(|i| {
+                    ((k * FRAME + i) as f32 * 440.0 * std::f32::consts::TAU / RATE as f32).sin()
+                        * 0.3
+                })
+                .collect();
+            let mut out = [0; MAX_OPUS];
+            let n = enc.encode_float(&f, &mut out).unwrap();
+            out[..n].to_vec()
+        })
+        .collect();
+    // The same sound from one player named `name`, alone in the call: how loud it plays.
+    let played = |name: &str| {
+        let id = [7; 8];
+        sh.members.lock().unwrap().insert(
+            id,
+            Member {
+                name: name.into(),
+                muted: false,
+                deafened: false,
+                seen: Instant::now(),
+                spoke: None,
+            },
+        );
+        let mix = Speakers::default();
+        let mut sp = Speaker::new().unwrap();
+        for (seq, p) in tone.iter().enumerate() {
+            sp.push(seq as u32, p);
+        }
+        mix.lock().unwrap().insert((id, Track::Voice), sp);
+        let mut mono = [0.0; 3 * FRAME];
+        sh.mix(&mix, &mut mono);
+        mono.iter().map(|x| x * x).sum::<f32>().sqrt()
+    };
+    let (lea, bob, unnamed) = (played("Léa"), played("Bob"), played(""));
+    assert!(bob > 1.0, "nothing played");
+    assert!(
+        (lea / bob - 0.5).abs() < 0.01,
+        "Léa at {} of Bob",
+        lea / bob
+    );
+    assert_eq!(unnamed, bob);
+    assert_eq!(sh.others()[0].volume, 1.0); // the last one, unnamed
+}
+
+/// An output at 44.1 kHz gets exactly the samples it asks for, the voice at its pitch; at
+/// 48 kHz they pass through unchanged.
+#[test]
+fn playback_follows_the_output_rate() {
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = sock.local_addr().unwrap();
+    let sh = Shared::new(sock, addr, &random(), "Moi".into(), vec![], 0.01);
+    let mut enc =
+        opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::LowDelay).unwrap();
+    // 200 ms of 1 kHz from one player.
+    let mut heard = |rate: u32| {
+        let mix = Speakers::default();
+        let mut sp = Speaker::new().unwrap();
+        for k in 0..20 {
+            let f: Vec<f32> = (0..FRAME)
+                .map(|i| ((k * FRAME + i) as f32 * std::f32::consts::TAU / 48.0).sin() * 0.5)
+                .collect();
+            let mut out = [0; MAX_OPUS];
+            let n = enc.encode_float(&f, &mut out).unwrap();
+            sp.push(k as u32, &out[..n]);
+        }
+        mix.lock().unwrap().insert(([1; 8], Track::Voice), sp);
+        let mut play = Playback::new(rate);
+        let mut got = vec![];
+        for _ in 0..30 {
+            play.top_up(&sh, &mix, 441); // the callback's size changes nothing
+            got.extend(play.played.drain(..441));
+        }
+        got
+    };
+    let at_44 = heard(44_100);
+    assert_eq!(at_44.len(), 30 * 441);
+    // 1 kHz: 2 zero crossings per ms, over the 100 ms in the middle of the tone.
+    let middle = &at_44[4410..8820];
+    let crossings = middle
+        .windows(2)
+        .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
+        .count();
+    assert!(
+        (195..=205).contains(&crossings),
+        "{crossings} crossings in 100 ms"
+    );
+    let at_48 = heard(48_000);
+    assert!(at_48.iter().any(|&x| x.abs() > 0.3), "silent at 48 kHz");
+}
+
+/// Played on a 16 kHz output, a 12 kHz sound would fold back to 4 kHz, right in the voice:
+/// the low-pass removes it first, while the voice itself (1 kHz) goes through. Raising a 16 kHz
+/// mic to 48 kHz leaves little above 8 kHz.
+#[test]
+fn rate_changes_add_no_hiss() {
+    let tone = |f: f32| {
+        (0..4800).map(move |i| (i as f32 * std::f32::consts::TAU * f / 48_000.0).sin() * 0.5)
+    };
+    let rms = |x: &[f32]| (x.iter().map(|v| v * v).sum::<f32>() / x.len() as f32).sqrt();
+    let lowered = |f: f32| {
+        let mut p = Playback::new(16_000);
+        let Playback { lp, rs, played, .. } = &mut p;
+        tone(f).for_each(|x| rs.push(lp.run(x), |y| played.push_back(y)));
+        rms(&played.iter().skip(160).copied().collect::<Vec<_>>())
+    };
+    let (voice, high) = (lowered(1000.0), lowered(12_000.0));
+    assert!(voice > 0.3, "voice cut: {voice}");
+    assert!(
+        high < voice / 10.0,
+        "12 kHz folds back at {high} (voice {voice})"
+    );
+
+    // A 16 kHz mic: 3 kHz in, raised to 48 kHz; its echo at 13 kHz must stay faint.
+    let (mut rs, mut lp) = (
+        Resampler {
+            step: 16_000.0 / 48_000.0,
+            t: 0.0,
+            prev: 0.0,
+        },
+        Lowpass::below(16_000),
+    );
+    let mut up = vec![];
+    for i in 0..1600 {
+        let x = (i as f32 * std::f32::consts::TAU * 3000.0 / 16_000.0).sin() * 0.5;
+        rs.push(x, |y| up.push(lp.run(y)));
+    }
+    let at = |f: f32| {
+        // Strength of frequency f in `up` (one DFT bin), after the filter settled.
+        let x = &up[480..];
+        let (re, im) = x.iter().enumerate().fold((0.0, 0.0), |(re, im), (i, v)| {
+            let a = i as f32 * std::f32::consts::TAU * f / 48_000.0;
+            (re + v * a.cos(), im + v * a.sin())
+        });
+        (re * re + im * im).sqrt() / x.len() as f32
+    };
+    assert!(
+        at(13_000.0) < at(3000.0) / 30.0,
+        "echo at 13 kHz: {} vs {}",
+        at(13_000.0),
+        at(3000.0)
+    );
 }
 
 /// Only a dead stream may trigger a device switch: notices that the stream survives must not,

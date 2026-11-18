@@ -12,10 +12,16 @@ use chacha20poly1305::{
 mod speaker;
 #[cfg(feature = "client")]
 pub use speaker::Speaker;
+#[cfg(feature = "app")]
+pub mod capture;
 #[cfg(feature = "client")]
 mod session;
+#[cfg(feature = "video")]
+pub mod video;
 #[cfg(feature = "client")]
-pub use session::{Person, Session, default_device};
+pub use session::{AudioOut, MAX_VOLUME, Person, Session, default_device};
+#[cfg(feature = "video")]
+pub use session::{Video, VideoFeed, VideoOut};
 
 use std::{
     collections::HashMap,

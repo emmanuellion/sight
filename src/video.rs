@@ -1,0 +1,560 @@
+//! Vidéo (caméra, partage d'écran) : compression H.264, découpage en paquets, reconstitution.
+//! Le transport et le chiffrement sont dans `session.rs`, la capture dans chaque appli.
+
+use openh264::{
+    OpenH264API, Timestamp,
+    decoder::Decoder,
+    encoder::{BitRate, Encoder as H264, EncoderConfig, FrameRate, FrameType, UsageType},
+    formats::{RgbaSliceU8, YUVBuffer, YUVSource},
+};
+use std::time::{Duration, Instant};
+
+/// A video payload's first byte: a fragment of a camera or screen image, or a keyframe request.
+const CAMERA: u8 = 0;
+const SCREEN: u8 = 1;
+const KEY_REQUEST: u8 = 2;
+/// Fragment header: type, image number (4), fragment index (2), count (2), flags (1).
+const FRAG_HEADER: usize = 10;
+/// Image bytes per packet: with the header, the encryption and UDP/IP, under the usual 1280-byte
+/// minimum of IPv6 links, so no packet is split on the way.
+pub const CHUNK: usize = 1100;
+const KEYFRAME: u8 = 1;
+
+/// The two videos a player can send.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub enum Kind {
+    Camera,
+    Screen,
+}
+
+impl Kind {
+    fn byte(self) -> u8 {
+        match self {
+            Kind::Camera => CAMERA,
+            Kind::Screen => SCREEN,
+        }
+    }
+
+    fn from_byte(b: u8) -> Option<Kind> {
+        match b {
+            CAMERA => Some(Kind::Camera),
+            SCREEN => Some(Kind::Screen),
+            _ => None,
+        }
+    }
+}
+
+/// Size and frame rate a video is sent at (the screen's are the sharer's choice).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Quality {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+}
+
+impl Quality {
+    pub const CAMERA: Quality = Quality {
+        width: 640,
+        height: 360,
+        fps: 30,
+    };
+
+    /// About 0.08 bit per pixel: 0.5 Mbit/s for the camera, 1.1 for 720p at 15 images/s,
+    /// 5 for 1080p at 30. Capped at 8 Mbit/s.
+    pub fn bitrate(self) -> u32 {
+        let pixels = self.width as u64 * self.height as u64 * self.fps as u64;
+        (pixels * 8 / 100).clamp(300_000, 8_000_000) as u32
+    }
+}
+
+/// What a sender sees of its own video, as sent: the latest picture, refreshed by the capture.
+pub type Preview = std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<Picture>>>>;
+
+/// A decoded image, RGBA.
+pub struct Picture {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    /// Different for every picture ever made: tells a new image from the one already shown,
+    /// where a memory address would be reused once the old picture is freed.
+    pub seq: u64,
+}
+
+fn next_seq() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Compresses one video: images in (any size), packet payloads out, ready to seal and send.
+pub struct Encoder {
+    h264: H264,
+    kind: Kind,
+    quality: Quality,
+    frame: u32,
+    next_at: Instant,
+    /// Video time of the next image, for the encoder's bitrate budget: one period per image.
+    time: Duration,
+    scaled: Vec<u8>,
+    /// Size of `scaled`: the last image sent.
+    size: (u32, u32),
+    yuv: Option<YUVBuffer>,
+    key_wanted: bool,
+    last_key: Instant,
+}
+
+impl Encoder {
+    pub fn new(kind: Kind, quality: Quality) -> Result<Encoder, openh264::Error> {
+        let config = EncoderConfig::new()
+            .bitrate(BitRate::from_bps(quality.bitrate()))
+            .max_frame_rate(FrameRate::from_hz(quality.fps as f32))
+            .usage_type(match kind {
+                Kind::Camera => UsageType::CameraVideoRealTime,
+                Kind::Screen => UsageType::ScreenContentRealTime,
+            })
+            // Camera-only tools: OpenH264 turns them off for screens, with a warning.
+            .adaptive_quantization(kind == Kind::Camera)
+            .background_detection(kind == Kind::Camera);
+        Ok(Encoder {
+            h264: H264::with_api_config(OpenH264API::from_source(), config)?,
+            kind,
+            quality,
+            frame: 0,
+            next_at: Instant::now(),
+            time: Duration::ZERO,
+            scaled: vec![],
+            size: (0, 0),
+            yuv: None,
+            key_wanted: true,
+            last_key: Instant::now(),
+        })
+    }
+
+    /// A viewer lost a piece, or just arrived: the next image is complete on its own. At most
+    /// one every 500 ms, so several viewers asking at once cost one big image.
+    pub fn want_keyframe(&mut self) {
+        if self.last_key.elapsed() > Duration::from_millis(500) {
+            self.key_wanted = true;
+        }
+    }
+
+    /// Time for a new image (the frame rate): else `push` would skip it. Lets a capture skip
+    /// copying an image nobody will send.
+    pub fn due(&self) -> bool {
+        Instant::now() >= self.next_at
+    }
+
+    /// Encodes `rgba` (`width`×`height`) if it is time for a new image (the frame rate), and
+    /// hands each packet payload to `send`. Returns false when the image was skipped.
+    pub fn push(&mut self, rgba: &[u8], width: u32, height: u32, send: impl FnMut(&[u8])) -> bool {
+        let now = Instant::now();
+        if now < self.next_at || width < 2 || height < 2 {
+            return false;
+        }
+        // Next slot from the previous one, not from now: the rate holds even if images arrive late.
+        let period = Duration::from_secs(1) / self.quality.fps;
+        self.next_at = (self.next_at + period).max(now - period);
+        let (w, h) = fit(width, height, self.quality.width, self.quality.height);
+        scale(rgba, width, height, &mut self.scaled, w, h);
+        self.size = (w, h);
+        let yuv = match &mut self.yuv {
+            Some(y) if y.dimensions() == (w as usize, h as usize) => y,
+            slot => slot.insert(YUVBuffer::new(w as usize, h as usize)),
+        };
+        yuv.read_rgb(RgbaSliceU8::new(&self.scaled, (w as usize, h as usize)));
+        if self.key_wanted {
+            self.h264.force_intra_frame();
+            self.key_wanted = false;
+            self.last_key = now;
+        }
+        let at = Timestamp::from_millis(self.time.as_millis() as u64);
+        self.time += period;
+        let Ok(bits) = self.h264.encode_at(&*yuv, at) else {
+            return false;
+        };
+        let key = matches!(bits.frame_type(), FrameType::IDR | FrameType::I);
+        let data = bits.to_vec();
+        if data.is_empty() {
+            return false; // the encoder skipped it to keep to the bitrate
+        }
+        fragments(self.kind, self.frame, key, &data, send);
+        self.frame = self.frame.wrapping_add(1);
+        true
+    }
+}
+
+impl Encoder {
+    /// The last image sent, as sent (scaled), for the sender's own preview.
+    pub fn last_sent(&self) -> Picture {
+        Picture {
+            width: self.size.0,
+            height: self.size.1,
+            rgba: self.scaled.clone(),
+            seq: next_seq(),
+        }
+    }
+}
+
+/// The largest even size with `width`×`height`'s proportions inside `max_w`×`max_h`, the box
+/// turned the image's way (a portrait phone in 720p: 720 wide, not 720 high), no upscaling.
+pub fn fit(width: u32, height: u32, max_w: u32, max_h: u32) -> (u32, u32) {
+    let (long, short) = (max_w.max(max_h), max_w.min(max_h));
+    let (max_w, max_h) = if height > width {
+        (short, long)
+    } else {
+        (long, short)
+    };
+    let ratio = (max_w as f32 / width as f32)
+        .min(max_h as f32 / height as f32)
+        .min(1.0);
+    let even = |x: f32| ((x as u32) & !1).max(2);
+    (even(width as f32 * ratio), even(height as f32 * ratio))
+}
+
+/// Downscales RGBA `src` into `dst`: each pixel averages 4 samples around its source position.
+/// Cost follows the output size, not the screen's (a 4K screen sent in 720p stays cheap), and
+/// text stays readable better than with one sample.
+fn scale(src: &[u8], sw: u32, sh: u32, dst: &mut Vec<u8>, dw: u32, dh: u32) {
+    let (sw, sh, dw, dh) = (sw as usize, sh as usize, dw as usize, dh as usize);
+    dst.resize(dw * dh * 4, 0);
+    if (sw, sh) == (dw, dh) {
+        dst.copy_from_slice(&src[..dw * dh * 4]);
+        return;
+    }
+    let (fx, fy) = (sw as f32 / dw as f32, sh as f32 / dh as f32);
+    for y in 0..dh {
+        let y0 = ((y as f32 + 0.25) * fy) as usize;
+        let y1 = (((y as f32 + 0.75) * fy) as usize).min(sh - 1);
+        for x in 0..dw {
+            let x0 = ((x as f32 + 0.25) * fx) as usize;
+            let x1 = (((x as f32 + 0.75) * fx) as usize).min(sw - 1);
+            let px = |x: usize, y: usize, c: usize| src[(y * sw + x) * 4 + c] as u16;
+            for c in 0..4 {
+                let sum = px(x0, y0, c) + px(x1, y0, c) + px(x0, y1, c) + px(x1, y1, c);
+                dst[(y * dw + x) * 4 + c] = (sum / 4) as u8;
+            }
+        }
+    }
+}
+
+/// Cuts an encoded image into payloads of at most FRAG_HEADER + CHUNK bytes.
+fn fragments(kind: Kind, frame: u32, key: bool, data: &[u8], mut send: impl FnMut(&[u8])) {
+    let count = data.len().div_ceil(CHUNK);
+    let mut buf = [0; FRAG_HEADER + CHUNK];
+    for (i, chunk) in data.chunks(CHUNK).enumerate() {
+        buf[0] = kind.byte();
+        buf[1..5].copy_from_slice(&frame.to_be_bytes());
+        buf[5..7].copy_from_slice(&(i as u16).to_be_bytes());
+        buf[7..9].copy_from_slice(&(count as u16).to_be_bytes());
+        buf[9] = if key { KEYFRAME } else { 0 };
+        buf[FRAG_HEADER..FRAG_HEADER + chunk.len()].copy_from_slice(chunk);
+        send(&buf[..FRAG_HEADER + chunk.len()]);
+    }
+}
+
+/// "Send a complete image of your `kind` video": addressed to player `to`, read by everyone.
+pub fn key_request(to: [u8; 8], kind: Kind) -> [u8; 10] {
+    let mut p = [0; 10];
+    p[0] = KEY_REQUEST;
+    p[1..9].copy_from_slice(&to);
+    p[9] = kind.byte();
+    p
+}
+
+/// What a video payload asks of the receiver.
+pub enum Payload<'a> {
+    /// A piece of an image of the sender's `Kind` video.
+    Fragment(Kind, &'a [u8]),
+    /// Someone wants a complete image of player `[u8; 8]`'s `Kind` video.
+    KeyRequest([u8; 8], Kind),
+}
+
+pub fn parse(p: &[u8]) -> Option<Payload<'_>> {
+    match *p.first()? {
+        KEY_REQUEST if p.len() == 10 => Some(Payload::KeyRequest(
+            p[1..9].try_into().unwrap(),
+            Kind::from_byte(p[9])?,
+        )),
+        b if p.len() > FRAG_HEADER => Some(Payload::Fragment(Kind::from_byte(b)?, p)),
+        _ => None,
+    }
+}
+
+/// One incoming video: puts its images back together and decodes them. After a lost piece it
+/// shows nothing new until a complete image (keyframe) arrives: decoding on top of a missing
+/// image would show garbage.
+pub struct Assembler {
+    decoder: Decoder,
+    frame: Option<u32>,
+    parts: Vec<Option<Vec<u8>>>,
+    missing: usize,
+    key: bool,
+    /// Decoding from a complete image on, nothing lost since.
+    synced: bool,
+    last_request: Option<Instant>,
+}
+
+/// What a fragment brought.
+pub enum Assembled {
+    Nothing,
+    Picture(Picture),
+    /// Images were lost: ask the sender for a complete one (already rate-limited).
+    NeedKey,
+}
+
+impl Assembler {
+    pub fn new() -> Result<Assembler, openh264::Error> {
+        Ok(Assembler {
+            decoder: Decoder::new()?,
+            frame: None,
+            parts: vec![],
+            missing: 0,
+            key: false,
+            synced: false,
+            last_request: None,
+        })
+    }
+
+    /// `p`: a whole fragment payload (header included), as checked by `parse`.
+    pub fn push(&mut self, p: &[u8]) -> Assembled {
+        let frame = u32::from_be_bytes(p[1..5].try_into().unwrap());
+        let index = u16::from_be_bytes([p[5], p[6]]) as usize;
+        let count = u16::from_be_bytes([p[7], p[8]]) as usize;
+        if index >= count || count > 4096 {
+            return Assembled::Nothing; // forged or corrupt: 4096 pieces is 4.5 MB, no real image
+        }
+        match self.frame {
+            Some(f) if frame == f => {}
+            // A little older: late, dropped. Much older: the sender restarted its video from 0.
+            Some(f) if (frame.wrapping_sub(f) as i32) < 0 && f.wrapping_sub(frame) < 100 => {
+                return Assembled::Nothing;
+            }
+            current => {
+                // A new image: the previous one is complete, or lost (also when images were skipped).
+                let gap = current.is_some_and(|f| self.missing > 0 || frame != f.wrapping_add(1));
+                if gap {
+                    self.synced = false;
+                }
+                self.frame = Some(frame);
+                self.parts.clear();
+                self.parts.resize(count, None);
+                self.missing = count;
+                self.key = p[9] & KEYFRAME != 0;
+            }
+        }
+        if self.parts.len() != count || self.parts[index].is_some() {
+            return Assembled::Nothing; // a duplicate, or a count that changed mid-image
+        }
+        self.parts[index] = Some(p[FRAG_HEADER..].to_vec());
+        self.missing -= 1;
+        if self.missing > 0 {
+            return Assembled::Nothing;
+        }
+        if !self.synced && !self.key {
+            return self.need_key();
+        }
+        let data: Vec<u8> = self.parts.iter().flatten().flatten().copied().collect();
+        let Ok(Some(yuv)) = self.decoder.decode(&data) else {
+            self.synced = false;
+            return self.need_key();
+        };
+        self.synced = true;
+        let (w, h) = yuv.dimensions();
+        let mut rgba = vec![0; w * h * 4];
+        yuv.write_rgba8(&mut rgba);
+        Assembled::Picture(Picture {
+            width: w as u32,
+            height: h as u32,
+            rgba,
+            seq: next_seq(),
+        })
+    }
+
+    fn need_key(&mut self) -> Assembled {
+        if self
+            .last_request
+            .is_some_and(|t| t.elapsed() < Duration::from_millis(300))
+        {
+            return Assembled::Nothing;
+        }
+        self.last_request = Some(Instant::now());
+        Assembled::NeedKey
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A moving test card: gradients and sharp stripes, like a screen with text.
+    fn card(w: u32, h: u32, t: u32) -> Vec<u8> {
+        let mut px = vec![0; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                px[i] = ((x + t * 4) % 256) as u8;
+                px[i + 1] = (y % 256) as u8;
+                px[i + 2] = if (x / 8 + y / 12) % 7 == 0 { 255 } else { 40 };
+                px[i + 3] = 255;
+            }
+        }
+        px
+    }
+
+    /// Encodes until `n` images went out (the encoder skips some to keep to its bitrate, as it
+    /// would live): each image's packets.
+    fn send(enc: &mut Encoder, n: usize) -> Vec<Vec<Vec<u8>>> {
+        let mut images = vec![];
+        for t in 0.. {
+            if images.len() == n {
+                break;
+            }
+            enc.next_at = Instant::now(); // no waiting for the frame rate in tests
+            let mut packets = vec![];
+            enc.push(&card(1280, 720, t), 1280, 720, |p| packets.push(p.to_vec()));
+            if !packets.is_empty() {
+                images.push(packets);
+            }
+        }
+        images
+    }
+
+    /// The encoder keeps to its bitrate, even on images that change completely each time: a
+    /// screen share must not flood the player's connection during a game.
+    #[test]
+    fn bitrate_is_kept() {
+        let q = Quality::CAMERA;
+        let mut enc = Encoder::new(Kind::Camera, q).unwrap();
+        let mut bytes = 0;
+        for t in 0..q.fps * 3 {
+            enc.next_at = Instant::now();
+            enc.push(&card(1280, 720, t * 50), 1280, 720, |p| bytes += p.len());
+        }
+        let bps = bytes as u32 * 8 / 3; // measured: +8% on target, +33% without frame skipping
+        assert!(
+            bps < q.bitrate() * 6 / 5,
+            "{bps} bit/s for a {} target",
+            q.bitrate()
+        );
+    }
+
+    #[test]
+    fn video_goes_through_at_the_chosen_size() {
+        let q = Quality {
+            width: 640,
+            height: 480,
+            fps: 30,
+        };
+        let mut enc = Encoder::new(Kind::Screen, q).unwrap();
+        let mut asm = Assembler::new().unwrap();
+        let mut shown = 0;
+        for packets in send(&mut enc, 10) {
+            assert!(packets.iter().all(|p| p.len() <= FRAG_HEADER + CHUNK));
+            for p in &packets {
+                let Some(Payload::Fragment(Kind::Screen, p)) = parse(p) else {
+                    panic!("not a screen fragment")
+                };
+                if let Assembled::Picture(pic) = asm.push(p) {
+                    // 16:9 inside 640×480: 640×360, proportions kept.
+                    assert_eq!((pic.width, pic.height), (640, 360));
+                    shown += 1;
+                }
+            }
+        }
+        assert_eq!(shown, 10);
+    }
+
+    /// A lost piece: nothing more is shown, a complete image is asked for (once), and pictures
+    /// come back with it. Shown garbage would be the bug.
+    #[test]
+    fn lost_piece_asks_for_a_complete_image() {
+        let mut enc = Encoder::new(Kind::Camera, Quality::CAMERA).unwrap();
+        let mut asm = Assembler::new().unwrap();
+        let feed = |asm: &mut Assembler, packets: &[Vec<u8>]| {
+            let mut out = (0, 0);
+            for p in packets {
+                match asm.push(p) {
+                    Assembled::Picture(_) => out.0 += 1,
+                    Assembled::NeedKey => out.1 += 1,
+                    Assembled::Nothing => {}
+                }
+            }
+            out
+        };
+        let images = send(&mut enc, 6);
+        assert_eq!(feed(&mut asm, &images[0]), (1, 0)); // the first image is a keyframe
+        assert_eq!(feed(&mut asm, &images[1]), (1, 0));
+        // Image 2 loses its first piece; 3 and 4 depend on it: nothing shown, one request.
+        let (pictures, requests) =
+            [&images[2][1..], &images[3], &images[4]]
+                .iter()
+                .fold((0, 0), |acc, i| {
+                    let r = feed(&mut asm, i);
+                    (acc.0 + r.0, acc.1 + r.1)
+                });
+        assert_eq!((pictures, requests), (0, 1));
+        // The sender heard it: its next image is complete, and pictures come back.
+        enc.last_key = Instant::now() - Duration::from_secs(1); // the last forced one is long gone
+        enc.want_keyframe();
+        let next = send(&mut enc, 1);
+        assert_eq!(feed(&mut asm, &next[0]), (1, 0));
+    }
+
+    #[test]
+    fn requests_and_bad_payloads() {
+        let r = key_request([7; 8], Kind::Screen);
+        assert!(matches!(
+            parse(&r),
+            Some(Payload::KeyRequest([7, 7, 7, 7, 7, 7, 7, 7], Kind::Screen))
+        ));
+        assert!(parse(&[9; 20]).is_none());
+        assert!(parse(&[CAMERA; 5]).is_none());
+        // A piece index past its count is ignored, not a crash.
+        let mut asm = Assembler::new().unwrap();
+        let mut bad = [0u8; 20];
+        bad[5..7].copy_from_slice(&9u16.to_be_bytes());
+        bad[7..9].copy_from_slice(&2u16.to_be_bytes());
+        assert!(matches!(asm.push(&bad), Assembled::Nothing));
+    }
+
+    /// The sharer stops and starts again: a new encoder counts its images from 0 again. They
+    /// must show, not be taken for late pieces of the old video.
+    #[test]
+    fn restarted_video_shows_again() {
+        let mut asm = Assembler::new().unwrap();
+        let shown = |asm: &mut Assembler, images: Vec<Vec<Vec<u8>>>| {
+            let pictures = images.iter().flatten().map(|p| asm.push(p));
+            pictures
+                .filter(|r| matches!(r, Assembled::Picture(_)))
+                .count()
+        };
+        let mut first = Encoder::new(Kind::Camera, Quality::CAMERA).unwrap();
+        first.frame = 500; // long into the first video
+        assert_eq!(shown(&mut asm, send(&mut first, 3)), 3);
+        let mut again = Encoder::new(Kind::Camera, Quality::CAMERA).unwrap();
+        assert_eq!(shown(&mut asm, send(&mut again, 3)), 3);
+    }
+
+    /// Android tells a new image by this number: it must change even when the old picture's
+    /// memory is reused for the new one.
+    #[test]
+    fn every_picture_has_its_own_number() {
+        let make = || Picture {
+            width: 2,
+            height: 2,
+            rgba: vec![0; 16],
+            seq: next_seq(),
+        };
+        let first = make().seq; // dropped at once: the next one may take its memory
+        assert_ne!(make().seq, first);
+    }
+
+    #[test]
+    fn sizes_keep_proportions_and_stay_even() {
+        assert_eq!(fit(2560, 1440, 1280, 720), (1280, 720));
+        assert_eq!(fit(1920, 1200, 1280, 720), (1152, 720));
+        assert_eq!(fit(800, 600, 1920, 1080), (800, 600)); // never upscaled
+        assert_eq!(fit(1001, 333, 640, 360), (640, 212));
+        assert_eq!(fit(720, 1280, 640, 360), (360, 640)); // a portrait camera, not 202×360
+        assert_eq!(fit(1080, 2400, 1280, 720), (576, 1280));
+    }
+}

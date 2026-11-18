@@ -94,14 +94,14 @@ impl Speaker {
         self.slots[slot].data[..opus.len()].copy_from_slice(opus);
     }
 
-    /// Adds this speaker's audio to `out` (mono, 48 kHz).
-    pub fn mix_into(&mut self, out: &mut [f32]) {
+    /// Adds this speaker's audio to `out` (mono, 48 kHz), times `gain` (their volume).
+    pub fn mix_into(&mut self, out: &mut [f32], gain: f32) {
         for o in out {
             // `>=`: a frame that decoded to nothing (avail 0) must not be read past its end.
             if self.pos >= self.avail && !self.next_frame() {
                 return;
             }
-            *o += self.pcm[self.pos];
+            *o += self.pcm[self.pos] * gain;
             self.pos += 1;
         }
     }
@@ -193,7 +193,7 @@ mod tests {
 
     fn pull(sp: &mut Speaker) -> f32 {
         let mut out = [0.0; FRAME];
-        sp.mix_into(&mut out);
+        sp.mix_into(&mut out, 1.0);
         out.iter().map(|x| x.abs()).sum()
     }
 

@@ -147,6 +147,14 @@
         android:orientation="vertical"
         android:visibility="gone">
 
+        <!-- The call's videos (ours included), two per row; a tap shows one full screen. -->
+        <LinearLayout
+            android:id="@+id/videos"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginBottom="12dp"
+            android:orientation="vertical" />
+
         <TextView
             android:id="@+id/summary"
             android:layout_width="match_parent"
@@ -200,6 +208,32 @@
             <LinearLayout style="@style/Control">
 
                 <ImageButton
+                    android:id="@+id/camera"
+                    style="@style/ControlButton"
+                    android:contentDescription="Allumer la caméra"
+                    android:src="@drawable/ic_video" />
+
+                <TextView
+                    style="@style/ControlLabel"
+                    android:text="Caméra" />
+            </LinearLayout>
+
+            <LinearLayout style="@style/Control">
+
+                <ImageButton
+                    android:id="@+id/screen"
+                    style="@style/ControlButton"
+                    android:contentDescription="Partager l’écran"
+                    android:src="@drawable/ic_screen_share" />
+
+                <TextView
+                    style="@style/ControlLabel"
+                    android:text="Écran" />
+            </LinearLayout>
+
+            <LinearLayout style="@style/Control">
+
+                <ImageButton
                     android:id="@+id/hang_up"
                     style="@style/ControlButton"
                     android:backgroundTint="@color/hangup"
@@ -209,6 +243,108 @@
                 <TextView
                     style="@style/ControlLabel"
                     android:text="Raccrocher" />
+            </LinearLayout>
+        </LinearLayout>
+
+        <!-- Screen sharing: the sharer picks the size and frame rate, and the sound. -->
+        <LinearLayout
+            android:id="@+id/share_panel"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:background="@drawable/field"
+            android:orientation="vertical"
+            android:padding="16dp"
+            android:visibility="gone">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="Partager l’écran"
+                android:textColor="@color/text"
+                android:textSize="15sp"
+                android:textStyle="bold" />
+
+            <TextView
+                style="@style/Label"
+                android:layout_marginTop="12dp"
+                android:text="Qualité" />
+
+            <RadioGroup
+                android:id="@+id/share_size"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+
+                <RadioButton android:id="@+id/size_720" style="@style/Choice" android:text="720p" />
+                <RadioButton android:id="@+id/size_1080" style="@style/Choice" android:text="1080p" />
+                <RadioButton android:id="@+id/size_native" style="@style/Choice" android:text="Natif" />
+            </RadioGroup>
+
+            <TextView
+                style="@style/Label"
+                android:layout_marginTop="8dp"
+                android:text="Images par seconde" />
+
+            <RadioGroup
+                android:id="@+id/share_fps"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:orientation="horizontal">
+
+                <RadioButton android:id="@+id/fps_15" style="@style/Choice" android:text="15" />
+                <RadioButton android:id="@+id/fps_30" style="@style/Choice" android:text="30" />
+                <RadioButton android:id="@+id/fps_60" style="@style/Choice" android:text="60" />
+            </RadioGroup>
+
+            <LinearLayout
+                android:id="@+id/share_sound_row"
+                style="@style/SettingRow">
+
+                <LinearLayout style="@style/SettingText">
+
+                    <TextView
+                        style="@style/SettingTitle"
+                        android:text="Partager aussi le son" />
+
+                    <TextView
+                        style="@style/SettingDetail"
+                        android:text="Le jeu, une vidéo… sans les voix de l’appel." />
+                </LinearLayout>
+
+                <Switch
+                    android:id="@+id/share_sound"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:checked="true"
+                    android:contentDescription="Partager aussi le son" />
+            </LinearLayout>
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="16dp"
+                android:orientation="horizontal">
+
+                <Button
+                    android:id="@+id/share_go"
+                    android:layout_width="0dp"
+                    android:layout_height="44dp"
+                    android:layout_marginEnd="8dp"
+                    android:layout_weight="1"
+                    android:background="@drawable/pill"
+                    android:backgroundTint="@color/voice"
+                    android:stateListAnimator="@null"
+                    android:text="Partager"
+                    android:textAllCaps="false"
+                    android:textColor="@color/bg"
+                    android:textStyle="bold" />
+
+                <Button
+                    android:id="@+id/share_cancel"
+                    style="@style/Small"
+                    android:layout_height="44dp"
+                    android:text="Annuler" />
             </LinearLayout>
         </LinearLayout>
     </LinearLayout>
@@ -363,4 +499,34 @@
     </LinearLayout>
 </LinearLayout>
 </ScrollView>
+
+<!-- One video full screen (a tap on its tile); a tap closes it. -->
+<FrameLayout
+    android:id="@+id/video_full"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#000000"
+    android:clickable="true"
+    android:focusable="true"
+    android:visibility="gone">
+
+    <ImageView
+        android:id="@+id/video_full_image"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:contentDescription="Vidéo en grand"
+        android:scaleType="fitCenter" />
+
+    <TextView
+        android:id="@+id/video_full_label"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="bottom|start"
+        android:layout_margin="16dp"
+        android:background="@drawable/overlay_panel"
+        android:paddingHorizontal="10dp"
+        android:paddingVertical="4dp"
+        android:textColor="@color/text"
+        android:textSize="14sp" />
+</FrameLayout>
 </FrameLayout>

@@ -2,12 +2,14 @@ package app.voix;
 
 import android.Manifest;
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
+import android.content.res.Configuration;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.graphics.Typeface;
@@ -37,14 +39,21 @@ import android.widget.Button;
 import android.widget.CompoundButton;
 import android.widget.EditText;
 import android.widget.ImageButton;
+import android.widget.FrameLayout;
+import android.widget.RadioGroup;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.SeekBar;
 import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
+import android.graphics.Bitmap;
+import android.media.projection.MediaProjectionManager;
+import java.nio.ByteBuffer;
 import java.util.ArrayList;
-import java.util.Arrays;
+import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.List;
 
 public class MainActivity extends Activity {
@@ -56,7 +65,34 @@ public class MainActivity extends Activity {
     private String shownPeople = "";
     private boolean inFront;
     private Button paste, join;
-    private ImageButton mute, deafen;
+    private ImageButton mute, deafen, camera, screen;
+    /** The screen sharing panel and its choices; the video grid and the one shown full screen. */
+    private View sharePanel, videoFull;
+    private RadioGroup shareSize, shareFps;
+    private CompoundButton shareSound;
+    private LinearLayout videos;
+    private ImageView fullImage;
+    private TextView fullLabel;
+    /** Shown tiles by key (kind, ours or not, name), in grid order; the full screen one. */
+    private final Map<String, Tile> tiles = new LinkedHashMap<>();
+    /** The videos the grid shows now: laid out again when the phone turns. */
+    private Map<String, String[]> shownVideos = new LinkedHashMap<>();
+    private String fullKey;
+    /** Back closes the full screen video (Android 13+: onBackPressed is no longer called). */
+    private android.window.OnBackInvokedCallback backCloses;
+    /** Camera and screen sharing on, as the buttons show. */
+    private boolean cameraShown, screenShown;
+    private static final int ASK_CAMERA = 2, ASK_SCREEN = 3;
+
+    /** One video of the grid: its picture as a Bitmap, refreshed when its version changes. */
+    private static final class Tile {
+        View root;
+        ImageView image;
+        String label;
+        Bitmap bitmap;
+        ByteBuffer pixels;
+        long version;
+    }
     private TextView muteLabel, deafenLabel, summary, stateText;
     /** Before the call (invite, name, join) and during it (players, call buttons). */
     private View joinBox, callBox, callState, stateDot;
@@ -72,6 +108,12 @@ public class MainActivity extends Activity {
     private AudioManager audio;
     private SharedPreferences prefs;
     private boolean connected;
+    /** A phone call (or another app's call) is on: mic and sound off until it ends, then back as they were. */
+    private boolean phoneCall, mutedBefore, deafenedBefore;
+    /** We put the phone in call mode ourselves (Bluetooth mic, see route()): not someone else's call. */
+    private boolean ourCallMode;
+    /** Volumes set during this call, in %, by player name (the call keeps them by name too). */
+    private final Map<String, Integer> volumes = new HashMap<>();
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     private final Runnable poll = new Runnable() {
@@ -86,6 +128,7 @@ public class MainActivity extends Activity {
                 hangUp();
                 return;
             }
+            checkPhoneCall();
             showOff(Voix.muted(), Voix.deafened());
             String now = Voix.people();
             if (!now.equals(shownPeople)) {
@@ -94,6 +137,10 @@ public class MainActivity extends Activity {
                 if (overlay != null) showPeople(overlay, now, true);
             }
             syncOverlay();
+            showSending();
+            showVideos(Voix.videos());
+            String problem = CallService.takeProblem();
+            if (problem != null) setStatus(problem, R.color.hangup);
             recovered(true);
             recovered(false);
             boolean talking = Voix.talking();
@@ -197,6 +244,40 @@ public class MainActivity extends Activity {
         invite.setImeOptions(EditorInfo.IME_ACTION_GO);
         invite.setOnEditorActionListener((v, action, e) -> join.performClick());
         findViewById(R.id.hang_up).setOnClickListener(v -> hangUp());
+        camera = findViewById(R.id.camera);
+        screen = findViewById(R.id.screen);
+        sharePanel = findViewById(R.id.share_panel);
+        shareSize = findViewById(R.id.share_size);
+        shareFps = findViewById(R.id.share_fps);
+        shareSound = findViewById(R.id.share_sound);
+        videos = findViewById(R.id.videos);
+        videoFull = findViewById(R.id.video_full);
+        fullImage = findViewById(R.id.video_full_image);
+        fullLabel = findViewById(R.id.video_full_label);
+        shareSize.check(prefs.getInt("share_size", R.id.size_720));
+        shareFps.check(prefs.getInt("share_fps", R.id.fps_30));
+        shareSound.setChecked(prefs.getBoolean("share_sound", true));
+        // Other apps' sound can be captured from Android 10 on.
+        if (Build.VERSION.SDK_INT < 29) findViewById(R.id.share_sound_row).setVisibility(View.GONE);
+        camera.setOnClickListener(v -> {
+            if (CallService.cameraOn()) CallService.camera(this, false);
+            else if (checkSelfPermission(Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED) CallService.camera(this, true);
+            else requestPermissions(new String[] {Manifest.permission.CAMERA}, ASK_CAMERA);
+        });
+        screen.setOnClickListener(v -> {
+            if (CallService.screenOn()) CallService.stopScreen(this);
+            else sharePanel.setVisibility(sharePanel.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
+        });
+        findViewById(R.id.share_cancel).setOnClickListener(v -> sharePanel.setVisibility(View.GONE));
+        findViewById(R.id.share_go).setOnClickListener(v -> {
+            prefs.edit().putInt("share_size", shareSize.getCheckedRadioButtonId())
+                    .putInt("share_fps", shareFps.getCheckedRadioButtonId())
+                    .putBoolean("share_sound", shareSound.isChecked()).apply();
+            sharePanel.setVisibility(View.GONE);
+            // Android asks the player; the answer comes back in onActivityResult.
+            startActivityForResult(getSystemService(MediaProjectionManager.class).createScreenCaptureIntent(), ASK_SCREEN);
+        });
+        videoFull.setOnClickListener(v -> closeFull());
         join.setOnClickListener(v -> {
             if (connected) return;
             if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) connect();
@@ -307,8 +388,173 @@ public class MainActivity extends Activity {
 
     @Override
     public void onRequestPermissionsResult(int code, String[] perms, int[] results) {
-        if (results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED) connect();
+        boolean granted = results.length > 0 && results[0] == PackageManager.PERMISSION_GRANTED;
+        if (code == ASK_CAMERA) {
+            if (granted && connected) CallService.camera(this, true);
+            else if (!granted) setStatus("Sans accès à la caméra, impossible de la montrer.", R.color.hangup);
+        } else if (granted) connect();
         else setStatus("Sans accès au micro, impossible de parler.", R.color.hangup);
+    }
+
+    @Override
+    protected void onActivityResult(int code, int result, Intent data) {
+        if (code != ASK_SCREEN || result != RESULT_OK || data == null || !connected) return;
+        int size = shareSize.getCheckedRadioButtonId();
+        int fps = shareFps.getCheckedRadioButtonId() == R.id.fps_15 ? 15 : shareFps.getCheckedRadioButtonId() == R.id.fps_60 ? 60 : 30;
+        // The largest image sent: 720p, 1080p, or the screen's own size ("Natif").
+        int w = size == R.id.size_1080 ? 1920 : size == R.id.size_native ? 7680 : 1280;
+        int h = size == R.id.size_1080 ? 1080 : size == R.id.size_native ? 4320 : 720;
+        CallService.shareScreen(this, result, data, w, h, fps, shareSound.isChecked());
+    }
+
+    @Override
+    @SuppressWarnings("deprecation") // Android 12 and older; 13+ uses backCloses
+    public void onBackPressed() {
+        if (fullKey != null) closeFull();
+        else super.onBackPressed();
+    }
+
+    /** Camera and screen buttons green while on. */
+    private void showSending() {
+        boolean cam = CallService.cameraOn(), scr = CallService.screenOn();
+        if (cam == cameraShown && scr == screenShown) return;
+        cameraShown = cam;
+        screenShown = scr;
+        for (ImageButton b : new ImageButton[] {camera, screen}) {
+            boolean on = b == camera ? cam : scr;
+            b.setBackgroundTintList(ColorStateList.valueOf(getColor(on ? R.color.voice : R.color.surface)));
+            b.setImageTintList(ColorStateList.valueOf(getColor(on ? R.color.bg : R.color.text)));
+        }
+        camera.setContentDescription(cam ? "Éteindre la caméra" : "Allumer la caméra");
+        screen.setContentDescription(scr ? "Arrêter le partage d’écran" : "Partager l’écran");
+    }
+
+    /**
+     * The video grid from Voix.videos(): tiles made or removed when videos start or stop, a
+     * picture copied only when its version changed.
+     */
+    private void showVideos(String list) {
+        Map<String, String[]> now = new LinkedHashMap<>();
+        if (!list.isEmpty()) {
+            for (String line : list.split("\n")) {
+                String[] f = line.split("\\|", 6);
+                if (f.length == 6) now.put(f[1] + f[2] + f[5], f);
+            }
+        }
+        shownVideos = now;
+        if (!new ArrayList<>(now.keySet()).equals(new ArrayList<>(tiles.keySet()))) layoutTiles(now);
+        for (Map.Entry<String, String[]> e : now.entrySet()) {
+            String[] f = e.getValue();
+            Tile t = tiles.get(e.getKey());
+            long version = Long.parseLong(f[0]);
+            if (t == null || t.version == version) continue;
+            int w = Integer.parseInt(f[3]), h = Integer.parseInt(f[4]);
+            if (t.bitmap == null || t.bitmap.getWidth() != w || t.bitmap.getHeight() != h) {
+                t.bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
+                t.pixels = ByteBuffer.allocateDirect(w * h * 4);
+                t.image.setImageBitmap(t.bitmap);
+                if (e.getKey().equals(fullKey)) fullImage.setImageBitmap(t.bitmap);
+            }
+            if (!Voix.videoCopy(version, t.pixels)) continue;
+            t.pixels.rewind();
+            t.bitmap.copyPixelsFromBuffer(t.pixels);
+            t.version = version;
+            t.image.invalidate();
+            if (e.getKey().equals(fullKey)) fullImage.invalidate();
+        }
+        if (fullKey != null && !tiles.containsKey(fullKey)) closeFull();
+    }
+
+    /** Rebuilds the grid: two tiles a row (one alone takes the width), 16:9, labelled. */
+    private void layoutTiles(Map<String, String[]> now) {
+        Map<String, Tile> kept = new LinkedHashMap<>(tiles);
+        tiles.clear();
+        videos.removeAllViews();
+        int width = getResources().getDisplayMetrics().widthPixels - dp(40);
+        int perRow = now.size() == 1 ? 1 : 2;
+        int tileW = (width - dp(8) * (perRow - 1)) / perRow;
+        LinearLayout row = null;
+        for (Map.Entry<String, String[]> e : now.entrySet()) {
+            String[] f = e.getValue();
+            Tile t = kept.containsKey(e.getKey()) ? kept.get(e.getKey()) : new Tile();
+            if (t.root == null) {
+                FrameLayout box = new FrameLayout(this);
+                box.setBackgroundResource(R.drawable.field);
+                t.image = new ImageView(this);
+                t.image.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                box.addView(t.image, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+                TextView label = new TextView(this);
+                boolean me = f[2].equals("1"), cam = f[1].equals("c");
+                t.label = me ? (cam ? "Ta caméra" : "Ton écran") : (cam ? "Caméra " : "Écran ") + of(f[5]);
+                label.setText(t.label);
+                label.setTextColor(getColor(R.color.text));
+                label.setTextSize(12);
+                label.setBackgroundResource(R.drawable.overlay_panel);
+                label.setPadding(dp(8), dp(2), dp(8), dp(2));
+                FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.START);
+                lp.setMargins(dp(6), 0, 0, dp(6));
+                box.addView(label, lp);
+                box.setContentDescription(t.label);
+                if (me && cam) {
+                    // Our camera: flip it between the selfie one and the back one.
+                    ImageButton flip = new ImageButton(this);
+                    flip.setImageResource(R.drawable.ic_flip_camera);
+                    flip.setImageTintList(ColorStateList.valueOf(getColor(R.color.text)));
+                    flip.setBackgroundResource(R.drawable.circle);
+                    flip.setBackgroundTintList(ColorStateList.valueOf(getColor(R.color.bg)));
+                    flip.setContentDescription("Retourner la caméra");
+                    flip.setOnClickListener(v -> CallService.flipCamera(this));
+                    FrameLayout.LayoutParams fp = new FrameLayout.LayoutParams(dp(40), dp(40), Gravity.TOP | Gravity.END);
+                    fp.setMargins(0, dp(6), dp(6), 0);
+                    box.addView(flip, fp);
+                }
+                String key = e.getKey();
+                box.setOnClickListener(v -> openFull(key));
+                t.root = box;
+            }
+            ViewGroup parent = (ViewGroup) t.root.getParent();
+            if (parent != null) parent.removeView(t.root);
+            if (row == null || row.getChildCount() == perRow) {
+                row = new LinearLayout(this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                rp.topMargin = videos.getChildCount() == 0 ? 0 : dp(8);
+                videos.addView(row, rp);
+            }
+            LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(tileW, tileW * 9 / 16);
+            if (row.getChildCount() > 0) tp.setMarginStart(dp(8));
+            row.addView(t.root, tp);
+            tiles.put(e.getKey(), t);
+        }
+    }
+
+    private void openFull(String key) {
+        Tile t = tiles.get(key);
+        if (t == null) return;
+        fullKey = key;
+        fullImage.setImageBitmap(t.bitmap);
+        fullLabel.setText(t.label);
+        videoFull.setVisibility(View.VISIBLE);
+        if (Build.VERSION.SDK_INT >= 33 && backCloses == null) {
+            backCloses = this::closeFull;
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, backCloses);
+        }
+    }
+
+    private void closeFull() {
+        fullKey = null;
+        videoFull.setVisibility(View.GONE);
+        if (Build.VERSION.SDK_INT >= 33 && backCloses != null) {
+            getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backCloses);
+            backCloses = null;
+        }
+    }
+
+    /** "de Léa", "d'Alice": elided before a vowel or a mute h. */
+    private static String of(String name) {
+        if (name.isEmpty()) return "de …";
+        char c = Character.toLowerCase(name.charAt(0));
+        return "aeiouyhàâéèêîôû".indexOf(c) >= 0 ? "d’" + name : "de " + name;
     }
 
     /**
@@ -324,13 +570,44 @@ public class MainActivity extends Activity {
         for (AudioDeviceInfo m : audio.getDevices(AudioManager.GET_DEVICES_INPUTS)) {
             int type = m.getType();
             if (m.getId() != micId || (type != AudioDeviceInfo.TYPE_BLUETOOTH_SCO && type != AudioDeviceInfo.TYPE_BLE_HEADSET)) continue;
+            if (phoneCall) break; // never take the call mode from a phone call: set again once it ends
             audio.setMode(AudioManager.MODE_IN_COMMUNICATION);
             for (AudioDeviceInfo d : audio.getAvailableCommunicationDevices()) {
-                if (d.getType() == type && audio.setCommunicationDevice(d)) return;
+                if (d.getType() == type && audio.setCommunicationDevice(d)) {
+                    ourCallMode = true;
+                    return;
+                }
             }
         }
         audio.clearCommunicationDevice();
         audio.setMode(AudioManager.MODE_NORMAL);
+        ourCallMode = false;
+    }
+
+    /**
+     * A phone call takes the mic and the earpiece: the call's sound would play into it and the
+     * streams come out of it dead or on the wrong device. So mic and sound go off while it lasts
+     * (the others see "micro coupé"), then the streams are rebuilt and both are back as they were.
+     */
+    private void checkPhoneCall() {
+        int mode = audio.getMode();
+        boolean now = mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_CALL_SCREENING
+                || (mode == AudioManager.MODE_IN_COMMUNICATION && !ourCallMode);
+        if (now == phoneCall) return;
+        phoneCall = now;
+        if (now) {
+            mutedBefore = Voix.muted();
+            deafenedBefore = Voix.deafened();
+            Voix.setMuted(true);
+            Voix.setDeafened(true);
+            setStatus("Appel téléphonique : micro et son coupés jusqu’à la fin de l’appel.", R.color.muted);
+        } else {
+            Voix.setMuted(mutedBefore);
+            Voix.setDeafened(deafenedBefore);
+            refreshDevices(); // the call may have closed or moved our streams
+            setStatus("", R.color.muted);
+        }
+        CallService.refresh(this);
     }
 
     /** Slider 0..60 = threshold -60..0 dB, as RMS. */
@@ -396,6 +673,8 @@ public class MainActivity extends Activity {
 
     private void hangUp() {
         Voix.stop();
+        phoneCall = false;
+        volumes.clear();
         route(-1);
         CallService.stop(this);
         connected = false;
@@ -406,12 +685,24 @@ public class MainActivity extends Activity {
         callBox.setVisibility(View.GONE);
         callState.setVisibility(View.GONE);
         joinBox.setVisibility(View.VISIBLE);
+        sharePanel.setVisibility(View.GONE);
+        closeFull();
+        tiles.clear();
+        videos.removeAllViews();
+        showSending();
         ui.removeCallbacks(poll);
         setEditable(true);
         setStatus("", R.color.muted);
         state.setText("○ silence");
         state.setTextColor(getColor(R.color.muted));
         meter.idle(threshold());
+    }
+
+    /** The phone turned (the activity stays, so the call does): tiles to the new width. */
+    @Override
+    public void onConfigurationChanged(Configuration c) {
+        super.onConfigurationChanged(c);
+        layoutTiles(shownVideos);
     }
 
     @Override
@@ -435,12 +726,32 @@ public class MainActivity extends Activity {
     private static final TransformationMethod HIDE_KEY = new TransformationMethod() {
         @Override
         public CharSequence getTransformation(CharSequence source, View view) {
-            String s = source.toString();
-            int slash = s.lastIndexOf('/');
-            if (slash < 0) return source;
-            char[] dots = new char[s.length() - slash - 1];
-            Arrays.fill(dots, '•');
-            return s.substring(0, slash + 1) + new String(dots);
+            // A live view of the text being typed, not a copy: a copy keeps its old length while
+            // the player edits, and the field crashes measuring it.
+            return new CharSequence() {
+                @Override
+                public int length() {
+                    return source.length();
+                }
+
+                @Override
+                public char charAt(int i) {
+                    int slash = TextUtils.lastIndexOf(source, '/');
+                    return slash >= 0 && i > slash ? '•' : source.charAt(i);
+                }
+
+                @Override
+                public CharSequence subSequence(int start, int end) {
+                    return toString().substring(start, end);
+                }
+
+                @Override
+                public String toString() {
+                    StringBuilder b = new StringBuilder(length());
+                    for (int i = 0; i < length(); i++) b.append(charAt(i));
+                    return b.toString();
+                }
+            };
         }
 
         @Override
@@ -525,10 +836,54 @@ public class MainActivity extends Activity {
             lp.setMarginStart(dp(small ? 8 : 12));
             row.addView(label, lp);
 
+            int volume = volumes.getOrDefault(who, 100);
+            if (!small && volume != 100) {
+                TextView v = new TextView(this);
+                v.setText(volume + " %");
+                v.setTextSize(13);
+                v.setTextColor(getColor(R.color.muted));
+                row.addView(v);
+            }
+            if (!small && line.charAt(3) == '0' && line.length() > 4) {
+                row.setOnClickListener(x -> askVolume(who));
+                label.setContentDescription(label.getContentDescription() + ", volume " + volume + " %, touche pour le régler");
+            }
             if (line.charAt(1) == '1') row.addView(mark(R.drawable.ic_mic_off, "micro coupé", small));
             if (line.charAt(2) == '1') row.addView(mark(R.drawable.ic_headphones_off, "son coupé", small));
             box.addView(row, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(small ? 30 : 48)));
         }
+    }
+
+    /** A slider for how loud `who` plays, 0 to 200 %, applied while it moves. */
+    private void askVolume(String who) {
+        SeekBar bar = new SeekBar(this);
+        bar.setMax(200);
+        bar.setKeyProgressIncrement(10);
+        bar.setProgress(volumes.getOrDefault(who, 100));
+        bar.setPadding(dp(24), dp(20), dp(24), dp(8));
+        AlertDialog dialog = new AlertDialog.Builder(this)
+                .setTitle("Volume " + of(who) + " : " + bar.getProgress() + " %")
+                .setView(bar)
+                .setPositiveButton("OK", null)
+                .setNeutralButton("100 %", null) // its listener is set below: this one would close
+                .setOnDismissListener(d -> showPeople(people, shownPeople, false))
+                .create();
+        bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
+            @Override
+            public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
+                volumes.put(who, p);
+                Voix.setVolume(who, p / 100f);
+                dialog.setTitle("Volume " + of(who) + " : " + p + " %");
+            }
+
+            @Override
+            public void onStartTrackingTouch(SeekBar s) {}
+
+            @Override
+            public void onStopTrackingTouch(SeekBar s) {}
+        });
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(x -> bar.setProgress(100));
     }
 
     /** A red icon at the end of a player's row. */

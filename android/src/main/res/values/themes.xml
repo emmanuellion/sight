@@ -33,7 +33,8 @@
 
     <!-- A round call button and its label below (Micro, Son, Raccrocher). -->
     <style name="Control">
-        <item name="android:layout_width">96dp</item>
+        <item name="android:layout_width">0dp</item>
+        <item name="android:layout_weight">1</item>
         <item name="android:layout_height">wrap_content</item>
         <item name="android:gravity">center_horizontal</item>
         <item name="android:orientation">vertical</item>
@@ -41,8 +42,8 @@
 
     <!-- Grey, red while its thing is off (tint set in code); hanging up is always red. -->
     <style name="ControlButton">
-        <item name="android:layout_width">56dp</item>
-        <item name="android:layout_height">56dp</item>
+        <item name="android:layout_width">52dp</item>
+        <item name="android:layout_height">52dp</item>
         <item name="android:background">@drawable/circle</item>
         <item name="android:backgroundTint">@color/surface</item>
         <item name="android:scaleType">center</item>
@@ -56,6 +57,16 @@
         <item name="android:layout_marginTop">6dp</item>
         <item name="android:textColor">@color/muted</item>
         <item name="android:textSize">12sp</item>
+    </style>
+
+    <!-- A choice in the screen sharing panel (size, frame rate): one of a group. -->
+    <style name="Choice">
+        <item name="android:layout_width">wrap_content</item>
+        <item name="android:layout_height">wrap_content</item>
+        <item name="android:layout_marginEnd">12dp</item>
+        <item name="android:buttonTint">@color/voice</item>
+        <item name="android:textColor">@color/text</item>
+        <item name="android:textSize">14sp</item>
     </style>
 
     <!-- A setting: name and detail on the left, its switch on the right. -->

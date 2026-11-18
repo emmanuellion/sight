@@ -28,7 +28,7 @@ Tout est sur la page [**Releases**](../../releases/latest).
 | Plateforme | Appli (fenêtre) | Version terminal (minimale) |
 |---|---|---|
 | Windows | `voix.exe` | `voix-terminal.exe` |
-| macOS 11+ (Apple Silicon et Intel) | `voix.dmg` | `voix-terminal.dmg` |
+| macOS 12.3+ (Apple Silicon et Intel) | `voix.dmg` | `voix-terminal.dmg` |
 | Android 8+ | `voix.apk` | — |
 
 L'appli et la version terminal sont **aussi rapides l'une que l'autre** : la voix passe par le même
@@ -109,10 +109,39 @@ ainsi que les périphériques sur PC et Mac.
 
 Sur Android (12 et plus), le micro d'un casque Bluetooth apparaît dans la liste. Le choisir met le
 casque en mode « appel » : le son devient mono et de moindre qualité, comme au téléphone.
+Débrancher ou éteindre un casque en cours d'appel repasse le micro et la sortie sur **Automatique**.
+Pendant un appel téléphonique, voix coupe le micro et le son, puis les remet comme avant à la fin.
+
+**Volume de chacun** : sur PC et Mac, `−` et `+` à côté de chaque joueur (de 0 à 200 %) ; sur
+Android, toucher le joueur ouvre un curseur. Retenu jusqu'au raccrochage.
 
 Sur Android, **Automatique** suit le casque branché. L'appel continue écran éteint ou dans une autre
 appli : la notification « Appel voix en cours » permet de couper le micro ou de raccrocher. Fermer
 l'appli raccroche.
+
+### Caméra et partage d'écran
+
+Pendant l'appel, **Caméra** et **Écran** (verts quand ils sont actifs) dans la barre du bas, sur
+PC, Mac et Android.
+
+- **Écran** ouvre un panneau : la qualité (720p, 1080p… ou la taille de l'écran), le nombre
+  d'images par seconde (15, 30 ou 60) et **Partager aussi le son** (le jeu, une vidéo, sans les
+  voix de l'appel). Sur PC et Mac, aussi le choix de l'écran et le débit envoyé.
+- La caméra part en 640×360 à 30 images par seconde (environ 0,5 Mbit/s), droite que le
+  téléphone soit tenu en portrait ou en paysage. Sur Android, le bouton en haut à droite de
+  **Ta caméra** passe de la caméra avant à celle de dos.
+- Un téléphone qu'on tourne pendant le partage (un jeu en paysage) : l'image envoyée tourne aussi.
+- **PC et Mac** : toutes les vidéos s'affichent dans une fenêtre **Vidéo** à part, redimensionnable,
+  en grille ; un clic en agrandit une. **Android** : une grille dans l'appli, un toucher affiche
+  une vidéo en plein écran.
+- La vidéo et le son de l'écran passent par le serveur, chiffrés comme la voix : chacun n'envoie
+  son image qu'une fois. Le son d'un écran partagé s'entend aussi dans la version terminal.
+- Autorisations demandées la première fois : caméra et enregistrement de l'écran (Mac) ; caméra,
+  puis la capture de l'écran à chaque partage (Android, c'est le système qui l'impose).
+- Le son de l'écran : Windows 10 (mise à jour de mai 2020) et plus, macOS 13 et plus, Android 10
+  et plus. Sur Android, une appli peut refuser qu'on capture son son.
+
+La version terminal ne montre pas la vidéo.
 
 ### L'overlay : qui parle, par-dessus le jeu
 
@@ -120,7 +149,8 @@ Comme celui de Discord : une petite liste des joueurs en haut à gauche de l'éc
 où le nom de celui qui parle s'allume en vert.
 
 - **PC et Mac** : affiché pendant les appels, sauf si vous coupez **Overlay en jeu** dans la
-  partie Audio (choix retenu). Il ne prend jamais le clavier ni la souris au jeu.
+  partie Audio (choix retenu). Il ne prend jamais le clavier ni la souris au jeu : les clics le
+  traversent. **Opacité du fond de l'overlay** (`−`/`+`, de 0 à 100 %) règle sa transparence.
 - **Android** : activer **Overlay en jeu** dans la partie Audio, puis autoriser voix
   dans le réglage qu'Android ouvre. La liste flotte au-dessus du jeu dès que vous quittez l'appli, et
   laisse passer les touches.
@@ -226,7 +256,7 @@ SDK Android, NDK et JDK 17+ installés, puis :
 ```sh
 rustup target add aarch64-linux-android x86_64-linux-android
 cargo install cargo-ndk
-cargo ndk -P 26 -t arm64-v8a -t x86_64 -o android/src/main/jniLibs build --release -p voix-android
+cargo ndk -P 26 -t arm64-v8a -t x86_64 --link-libcxx-shared -o android/src/main/jniLibs build --release -p voix-android
 cd android && ./gradlew assembleDebug   # → build/outputs/apk/debug/voix-debug.apk
 ```
 
@@ -236,6 +266,9 @@ cd android && ./gradlew assembleDebug   # → build/outputs/apk/debug/voix-debug
 <summary><b>Comment ça marche</b></summary>
 
 - UDP, codec Opus en trames de 10 ms.
+- Vidéo : H.264 (OpenH264), découpée en paquets de 1 100 octets chiffrés comme la voix, envoyée au
+  serveur qui la redistribue ; le son d'un écran partagé suit le même chemin (Opus à 64 kbit/s). Un morceau perdu : l'image suivante complète est demandée à
+  l'envoyeur, rien d'abîmé ne s'affiche entre-temps.
 - Réduction de bruit sur le micro (RNNoise) : ventilateur, souffle de la pièce, rue… sont retirés
   avant l'envoi, la voix passe. Coût mesuré : 10 ms de latence. Activée par défaut, désactivable.
 - Annulation d'écho (AEC3 de WebRTC, comme Chrome et Meet) : sans casque, le micro entend les

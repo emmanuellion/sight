@@ -13,21 +13,46 @@ opus = { version = "0.4.0", optional = true }
 nnnoiseless = { version = "0.5.2", optional = true, default-features = false }
 # Echo cancellation (WebRTC's AEC3 in pure Rust): no echo for the others when playing without a headset.
 sonora = { version = "0.3.0", optional = true }
+# Camera and screen sharing: H.264 (Cisco's OpenH264, built from source).
+openh264 = { version = "0.9.10", optional = true }
+# Desktop app: camera and screen capture, and images GPUI can draw.
+nokhwa = { version = "0.10.11", optional = true, features = ["input-native"] }
+image = { version = "0.25.10", optional = true, default-features = false }
 socket2 = "0.6.5"
 # Desktop app only. runtime_shaders: no Xcode/fxc needed at build time; the Windows manifest
 # comes from assets/app.rc (gpui's own does not reach our binary with MSVC).
 gpui = { version = "0.2.2", optional = true, default-features = false, features = ["font-kit", "runtime_shaders"] }
-
-# Desktop app on Windows: the overlay window's handle, to keep it above games.
-[target.'cfg(windows)'.dependencies]
+# Desktop app: the overlay window's handle, so clicks go through it to the game.
 raw-window-handle = { version = "0.6.2", optional = true }
+
+# Desktop app on Windows: the sound of everything but voix, for screen sharing.
+[target.'cfg(windows)'.dependencies]
+wasapi = { version = "0.21.0", optional = true }
+
+# Desktop app: screen capture. On a Mac, ScreenCaptureKit (image and sound, voix's own sound
+# left out); elsewhere xcap.
+[target.'cfg(target_os = "macos")'.dependencies]
+screencapturekit = { version = "11.1.2", optional = true }
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+xcap = { version = "0.9.10", optional = true }
 
 [features]
 default = ["client"]
 # The server builds without audio libs: `cargo build --release --bin serveur --no-default-features`.
 client = ["dep:cpal", "dep:opus", "dep:nnnoiseless", "dep:sonora", "dep:embed-resource"]
 # Desktop app (GPUI): `cargo build --release --bin app --features app`.
-app = ["client", "dep:gpui", "dep:raw-window-handle"]
+# Video (camera, screen sharing): the desktop app and Android, not the terminal client.
+video = ["client", "dep:openh264"]
+app = [
+    "video",
+    "dep:gpui",
+    "dep:raw-window-handle",
+    "dep:nokhwa",
+    "dep:image",
+    "dep:xcap",
+    "dep:screencapturekit",
+    "dep:wasapi",
+]
 
 [[bin]]
 name = "client"

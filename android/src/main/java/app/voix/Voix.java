@@ -1,6 +1,7 @@
 package app.voix;
 
 import android.content.Context;
+import java.nio.ByteBuffer;
 
 /**
  * The call itself runs in Rust: android/native/src/lib.rs. Devices are AudioDeviceInfo ids,
@@ -41,6 +42,9 @@ final class Voix {
 
     static native void setThreshold(float threshold);
 
+    /** How loud the player named `name` plays: 0 to 2, 1 as sent. Until hang-up. */
+    static native void setVolume(String name, float volume);
+
     /** Noise reduction: +10 ms of latency. On by default. */
     static native void setNoiseReduction(boolean on);
 
@@ -65,4 +69,35 @@ final class Voix {
     static native void setDeafened(boolean on);
 
     static native boolean deafened();
+
+    /** Starts sending the camera; images then come through cameraFrame. "" or the error. */
+    static native String cameraStart();
+
+    static native void cameraStop();
+
+    /**
+     * One camera image, YUV_420_888 planes. size = width << 32 | height; strides = Y row stride
+     * << 32 | chroma row stride << 16 | chroma pixel stride; rotation: degrees clockwise to upright.
+     */
+    static native void cameraFrame(ByteBuffer y, ByteBuffer u, ByteBuffer v, long size, long strides, int rotation);
+
+    /** Starts sharing the screen, at most width×height and fps images/s, its sound too if asked. */
+    static native String screenStart(int width, int height, int fps, boolean sound);
+
+    static native void screenStop();
+
+    /** One screen image: RGBA rows of rowStride bytes (direct buffer). */
+    static native void screenFrame(ByteBuffer pixels, int width, int height, int rowStride);
+
+    /** The screen's sound: bytes of mono float samples at 48 kHz (direct buffer). */
+    static native void screenSound(ByteBuffer samples, int bytes);
+
+    /**
+     * The videos to show, ours first, one line each: "version|kind|me|width|height|name", kind c
+     * (camera) or s (screen). version changes with each new image.
+     */
+    static native String videos();
+
+    /** Copies image `version` into dst (RGBA, width×height×4, a Bitmap's layout). */
+    static native boolean videoCopy(long version, ByteBuffer dst);
 }

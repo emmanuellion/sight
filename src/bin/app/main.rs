@@ -12,6 +12,10 @@ use gpui::{
 use std::{borrow::Cow, path::PathBuf, time::Duration};
 use voix::{NAME_MAX, Person, Session, clean_name, default_device, level_pos, parse_invite};
 
+mod video;
+use video::{FPS, SIZES, Sending, SharePanel, VideoWall, choice, open_wall, share_quality};
+use voix::video::{Kind, Quality};
+
 const BG: u32 = 0x0F1316;
 const SURFACE: u32 = 0x1A2025;
 const LINE: u32 = 0x2A3239;
@@ -34,6 +38,8 @@ struct Voix {
     /// Always-on-top list of who talks, during calls (setting saved).
     overlay_on: bool,
     overlay: Option<WindowHandle<Overlay>>,
+    /// Opacity of the overlay's background, in % (setting saved): the names stay readable.
+    overlay_opacity: u8,
     /// Mic processing, each a latency cost (settings saved): noise reduction, echo cancellation.
     denoise: bool,
     unecho: bool,
@@ -48,6 +54,19 @@ struct Voix {
     /// The device list unfolded, if any: Some(true) the mics, Some(false) the outputs.
     open_list: Option<bool>,
     session: Option<Session>,
+    /// Our camera and our screen while we send them.
+    camera: Option<Sending>,
+    screen: Option<Sending>,
+    /// The screen sharing panel, while open; the size and frame rate picked (saved).
+    share_panel: Option<SharePanel>,
+    share_size: usize,
+    share_fps: u32,
+    /// The screen's sound shared with it (saved).
+    share_sound: bool,
+    /// The video window, during a call with video. Closed by the player: stays closed until a
+    /// new video starts (the count of videos then).
+    wall: Option<WindowHandle<VideoWall>>,
+    wall_closed_at: Option<usize>,
     connecting: bool,
     status: (String, u32),
     /// Mic level on the -60..0 dB bar (0..1), smoothed like the Android meter.
@@ -74,6 +93,7 @@ impl Voix {
             name_focus: cx.focus_handle(),
             overlay_on: saved.get(5).is_none_or(|s| s != "0"),
             overlay: None,
+            overlay_opacity: saved.get(11).and_then(|s| s.parse().ok()).unwrap_or(85),
             denoise: saved.get(6).is_none_or(|s| s != "0"),
             unecho: saved.get(7).is_some_and(|s| s == "1"),
             threshold_db: saved
@@ -86,6 +106,14 @@ impl Voix {
             out: saved.get(3).and_then(|s| s.parse().ok()),
             open_list: None,
             session: None,
+            camera: None,
+            screen: None,
+            share_panel: None,
+            share_size: saved.get(8).and_then(|s| s.parse().ok()).unwrap_or(0),
+            share_fps: saved.get(9).and_then(|s| s.parse().ok()).unwrap_or(30),
+            share_sound: saved.get(10).is_none_or(|s| s != "0"),
+            wall: None,
+            wall_closed_at: None,
             connecting: false,
             status: (String::new(), MUTED),
             level: 0.0,
@@ -97,6 +125,7 @@ impl Voix {
 
     fn tick(&mut self, cx: &mut Context<Self>) {
         self.sync_overlay(cx); // the one place: after joining, hanging up or toggling it
+        self.sync_video(cx);
         let Some(s) = &mut self.session else { return };
         if s.lost() {
             self.hang_up();
@@ -175,6 +204,10 @@ impl Voix {
             (self.overlay_on as u8).to_string(),
             (self.denoise as u8).to_string(),
             (self.unecho as u8).to_string(),
+            self.share_size.to_string(),
+            self.share_fps.to_string(),
+            (self.share_sound as u8).to_string(),
+            self.overlay_opacity.to_string(),
         ]);
     }
 
@@ -203,6 +236,208 @@ impl Voix {
         self.save();
     }
 
+    /// Starts or stops our camera.
+    fn toggle_camera(&mut self) {
+        if self.camera.take().is_some() {
+            return;
+        }
+        let Some(s) = &self.session else { return };
+        match s.video_out(Kind::Camera, Quality::CAMERA) {
+            Ok(out) => {
+                let preview = out.preview();
+                let capture = voix::capture::camera(out);
+                self.camera = Some(Sending { capture, preview });
+            }
+            Err(e) => self.status = (format!("Caméra impossible : {e}"), HANGUP),
+        }
+    }
+
+    /// Shares the screen picked in the panel, at the size and frame rate picked.
+    fn start_share(&mut self) {
+        let (Some(s), Some(panel)) = (&self.session, self.share_panel.take()) else {
+            return;
+        };
+        self.save();
+        let quality = share_quality(self.share_size, self.share_fps);
+        match s.video_out(Kind::Screen, quality) {
+            Ok(out) => {
+                let preview = out.preview();
+                let sound = self.share_sound.then(|| s.screen_audio().ok()).flatten();
+                let capture = voix::capture::screen(panel.screen, quality, out, sound);
+                self.screen = Some(Sending { capture, preview });
+            }
+            Err(e) => self.status = (format!("Partage d'écran impossible : {e}"), HANGUP),
+        }
+    }
+
+    /// Our videos' failures (camera taken, access refused), the video window opened or closed.
+    fn sync_video(&mut self, cx: &mut Context<Self>) {
+        for (slot, what) in [
+            (&mut self.camera, "Caméra arrêtée"),
+            (&mut self.screen, "Partage d'écran arrêté"),
+        ] {
+            let failed = slot
+                .as_ref()
+                .and_then(|v| v.capture.error.lock().unwrap().clone());
+            if let Some(e) = failed {
+                *slot = None;
+                self.status = (format!("{what} : {e}"), HANGUP);
+            }
+        }
+        let Some(s) = &self.session else {
+            if let Some(w) = self.wall.take() {
+                let _ = w.update(cx, |_, window, _| window.remove_window());
+            }
+            self.wall_closed_at = None;
+            return;
+        };
+        let mine: Vec<_> = [(Kind::Camera, &self.camera), (Kind::Screen, &self.screen)]
+            .into_iter()
+            .filter_map(|(kind, v)| Some((kind, v.as_ref()?.preview.clone())))
+            .collect();
+        let videos = mine.len() + s.video_feed().videos().len();
+        if let Some(w) = &self.wall {
+            if videos == 0 {
+                let _ = w.update(cx, |_, window, _| window.remove_window()); // nothing left to show
+                self.wall = None;
+            } else if w.update(cx, |wall, _, _| wall.mine = mine).is_err() {
+                self.wall = None; // closed by the player
+                self.wall_closed_at = Some(videos);
+            }
+            return;
+        }
+        // Opens with the first video, or a new one after the player closed it.
+        if videos > self.wall_closed_at.unwrap_or(0) {
+            self.wall_closed_at = None;
+            self.wall = open_wall(s.video_feed(), cx);
+            if let Some(w) = &self.wall {
+                let _ = w.update(cx, |wall, _, _| wall.mine = mine);
+            }
+        } else if self.wall_closed_at.is_some_and(|n| videos < n) {
+            self.wall_closed_at = Some(videos); // a video ended: the next one reopens it
+        }
+    }
+
+    /// The screen sharing panel: which screen, what size, how many images a second.
+    fn share_view(&self, panel: &SharePanel, cx: &mut Context<Self>) -> impl IntoElement {
+        let quality = share_quality(self.share_size, self.share_fps);
+        let mbits = quality.bitrate() as f32 / 1e6;
+        let row = |title: &'static str| {
+            div()
+                .mt_3()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().text_xs().text_color(rgb(MUTED)).child(title))
+        };
+        let screens = (panel.screens.iter().enumerate()).map(|(i, sc)| {
+            choice(
+                SharedString::from(format!("screen-{i}")),
+                format!("{} ({}×{})", sc.name, sc.width, sc.height),
+                i == panel.screen,
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if let Some(p) = &mut this.share_panel {
+                    p.screen = i;
+                }
+                cx.notify();
+            }))
+        });
+        div()
+            .mt_4()
+            .p_4()
+            .rounded(px(RADIUS))
+            .bg(rgb(SURFACE))
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Partager l'écran"),
+            )
+            .when(panel.screens.len() > 1, |d| {
+                d.child(row("Écran").child(div().flex().flex_wrap().gap_2().children(screens)))
+            })
+            .child(row("Qualité").child(div().flex().gap_2().children(
+                SIZES.iter().enumerate().map(|(i, (label, _, _))| {
+                    choice(
+                        SharedString::from(format!("size-{i}")),
+                        label.to_string(),
+                        i == self.share_size,
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.share_size = i;
+                        cx.notify();
+                    }))
+                }),
+            )))
+            .child(
+                row("Images par seconde").child(div().flex().gap_2().children(FPS.iter().map(
+                    |&fps| {
+                        choice(
+                            SharedString::from(format!("fps-{fps}")),
+                            fps.to_string(),
+                            fps == self.share_fps,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.share_fps = fps;
+                            cx.notify();
+                        }))
+                    },
+                ))),
+            )
+            .child(
+                switch_row(
+                    "share-sound",
+                    "Partager aussi le son",
+                    "Le jeu, une vidéo… sans les voix de l'appel.",
+                    self.share_sound,
+                )
+                .mt_2()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.share_sound = !this.share_sound;
+                    cx.notify();
+                })),
+            )
+            .child(div().mt_1().text_xs().text_color(rgb(MUTED)).child(format!(
+                    "Jusqu'à {} Mbit/s envoyés pendant le partage.",
+                    format!("{:.1}", mbits + if self.share_sound { 0.064 } else { 0.0 })
+                        .replace('.', ",")
+                )))
+            .child(
+                div()
+                    .mt_3()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        div()
+                            .id("share-go")
+                            .flex_1()
+                            .h(px(36.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(RADIUS))
+                            .bg(rgb(VOICE))
+                            .text_color(rgb(BG))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .cursor_pointer()
+                            .child("Partager")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.start_share();
+                                cx.notify();
+                            })),
+                    )
+                    .child(small_button("share-cancel", "Annuler").h(px(36.)).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.share_panel = None;
+                            cx.notify();
+                        }),
+                    )),
+            )
+    }
+
     /// Opens, refreshes or closes the overlay to match the call and the setting. The overlay
     /// gets its rows from here: reading this view from its own window would panic in GPUI.
     fn sync_overlay(&mut self, cx: &mut Context<Self>) {
@@ -210,10 +445,12 @@ impl Voix {
             .filter(|_| self.overlay_on)
             .map(|s| s.people());
         match (&self.overlay, people) {
-            (None, Some(people)) => self.overlay = open_overlay(people, cx),
+            (None, Some(people)) => self.overlay = open_overlay(people, self.overlay_opacity, cx),
             (Some(w), Some(people)) => {
+                let opacity = self.overlay_opacity;
                 let _ = w.update(cx, |o, _, cx| {
                     o.people = people;
+                    o.opacity = opacity;
                     cx.notify();
                 });
             }
@@ -293,6 +530,10 @@ impl Voix {
     }
 
     fn hang_up(&mut self) {
+        // Captures first: they feed the call's video.
+        self.camera = None;
+        self.screen = None;
+        self.share_panel = None;
         self.session = None;
         self.level = 0.0;
         self.status = (String::new(), MUTED);
@@ -557,7 +798,16 @@ impl Voix {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .children(people.iter().map(|p| person_row(p, 32.))),
+                    .children(people.iter().enumerate().map(|(i, p)| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().min_w(px(0.)).child(person_row(p, 32.)))
+                            .when(!p.me && !p.name.is_empty(), |d| {
+                                d.child(volume_control(i, p, cx))
+                            })
+                    })),
             )
             .child(self.note(s.audio_error()))
             .child(
@@ -565,13 +815,13 @@ impl Voix {
                     .mt_4()
                     .flex()
                     .justify_center()
-                    .gap_8()
+                    .gap_1()
                     .child(
                         control(
                             "mute",
                             if muted { "mic-off" } else { "mic" },
                             if muted { "Micro coupé" } else { "Micro" },
-                            muted,
+                            if muted { HANGUP } else { SURFACE },
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(s) = &this.session {
@@ -585,7 +835,7 @@ impl Voix {
                             "deafen",
                             if deaf { "headphones-off" } else { "headphones" },
                             if deaf { "Son coupé" } else { "Son" },
-                            deaf,
+                            if deaf { HANGUP } else { SURFACE },
                         )
                         .on_click(cx.listener(|this, _, _, cx| {
                             if let Some(s) = &this.session {
@@ -594,13 +844,59 @@ impl Voix {
                             cx.notify();
                         })),
                     )
-                    .child(control("hang-up", "hang-up", "Raccrocher", true).on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.hang_up();
+                    .child(
+                        control(
+                            "camera",
+                            "video",
+                            "Caméra", // green while on: the label stays short
+                            if self.camera.is_some() {
+                                VOICE
+                            } else {
+                                SURFACE
+                            },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.toggle_camera();
                             cx.notify();
-                        }),
-                    )),
+                        })),
+                    )
+                    .child(
+                        control(
+                            "screen",
+                            "screen-share",
+                            "Écran",
+                            if self.screen.is_some() {
+                                VOICE
+                            } else {
+                                SURFACE
+                            },
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            // Sharing: stops it. Else opens (or closes) the choice panel.
+                            if this.screen.take().is_none() {
+                                this.share_panel = match this.share_panel {
+                                    Some(_) => None,
+                                    None => Some(SharePanel {
+                                        screens: voix::capture::screens(),
+                                        screen: 0,
+                                    }),
+                                };
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        control("hang-up", "hang-up", "Raccrocher", HANGUP).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                this.hang_up();
+                                cx.notify();
+                            },
+                        )),
+                    ),
             )
+            .when_some(self.share_panel.as_ref(), |d, panel| {
+                d.child(self.share_view(panel, cx))
+            })
     }
 
     /// The latest problem or event, in red when it needs the player.
@@ -674,26 +970,17 @@ impl Voix {
                             .truncate()
                             .child("Seuil de la voix (trait blanc)"),
                     )
-                    .child(
-                        small_button("lower", "−").on_click(cx.listener(|this, _, _, cx| {
-                            this.set_threshold(this.threshold_db - 2);
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        div()
-                            .w(px(52.))
-                            .text_color(rgb(TEXT))
-                            .flex()
-                            .justify_center()
-                            .child(format!("{} dB", self.threshold_db)),
-                    )
-                    .child(
-                        small_button("raise", "+").on_click(cx.listener(|this, _, _, cx| {
-                            this.set_threshold(this.threshold_db + 2);
-                            cx.notify();
-                        })),
-                    ),
+                    .child(stepper(
+                        ["lower".into(), "raise".into()],
+                        format!("{} dB", self.threshold_db),
+                        TEXT,
+                        [-2, 2].map(|delta| {
+                            cx.listener(move |this: &mut Voix, _, _, cx| {
+                                this.set_threshold(this.threshold_db + delta);
+                                cx.notify();
+                            })
+                        }),
+                    )),
             )
             .child(field_label("Sortie").mt_4())
             .child(self.device_select(false, cx))
@@ -740,8 +1027,36 @@ impl Voix {
                             this.save();
                             cx.notify();
                         })),
-                    ),
+                    )
+                    .when(self.overlay_on, |d| d.child(self.opacity_row(cx))),
             )
+    }
+}
+
+impl Voix {
+    /// "Opacité du fond − 85 % +": 0 (names only) to 100 %, by steps of 10.
+    fn opacity_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .pb_2()
+            .flex()
+            .items_center()
+            .gap_2()
+            .text_sm()
+            .text_color(rgb(MUTED))
+            .child(div().flex_1().child("Opacité du fond de l'overlay"))
+            .child(stepper(
+                ["overlay-clearer".into(), "overlay-darker".into()],
+                format!("{} %", self.overlay_opacity),
+                TEXT,
+                [-1, 1].map(|delta: i8| {
+                    cx.listener(move |this: &mut Voix, _, _, cx| {
+                        let now = (this.overlay_opacity as i8 / 10 + delta) * 10;
+                        this.overlay_opacity = now.clamp(0, 100) as u8;
+                        this.save();
+                        cx.notify();
+                    })
+                }),
+            ))
     }
 }
 
@@ -770,7 +1085,7 @@ impl gpui::AssetSource for Assets {
         macro_rules! icons {
             ($($name:literal),*) => {
                 match path {
-                    $(concat!("icons/", $name, ".svg") => include_bytes!(concat!("../../assets/icons/", $name, ".svg")).as_slice(),)*
+                    $(concat!("icons/", $name, ".svg") => include_bytes!(concat!("../../../assets/icons/", $name, ".svg")).as_slice(),)*
                     _ => return Ok(None),
                 }
             };
@@ -783,7 +1098,9 @@ impl gpui::AssetSource for Assets {
             "hang-up",
             "chevron-down",
             "chevron-up",
-            "check"
+            "check",
+            "video",
+            "screen-share"
         );
         Ok(Some(Cow::Borrowed(svg)))
     }
@@ -797,7 +1114,7 @@ fn field_label(text: &'static str) -> gpui::Div {
     div().mb_2().text_xs().text_color(rgb(MUTED)).child(text)
 }
 
-fn small_button(id: &'static str, text: &'static str) -> gpui::Stateful<gpui::Div> {
+fn small_button(id: impl Into<gpui::ElementId>, text: &'static str) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .h(px(28.))
@@ -815,15 +1132,17 @@ fn small_button(id: &'static str, text: &'static str) -> gpui::Stateful<gpui::Di
         .child(text)
 }
 
-/// A round call button with its label below; red while its thing is off (and for hanging up).
+/// A round call button with its label below. `bg`: red while its thing is off (and for hanging
+/// up), green while we send video, grey otherwise.
 fn control(
     id: &'static str,
     icon_name: &'static str,
     label: &'static str,
-    red: bool,
+    bg: u32,
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
+        .w(px(76.))
         .flex()
         .flex_col()
         .items_center()
@@ -837,10 +1156,16 @@ fn control(
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(rgb(if red { HANGUP } else { SURFACE }))
-                .child(icon(icon_name, 22., TEXT)),
+                .bg(rgb(bg))
+                .child(icon(icon_name, 22., if bg == VOICE { BG } else { TEXT })),
         )
-        .child(div().text_xs().text_color(rgb(MUTED)).child(label))
+        .child(
+            div()
+                .text_xs()
+                .whitespace_nowrap()
+                .text_color(rgb(MUTED))
+                .child(label),
+        )
 }
 
 /// A setting: its name, what it does and costs, and a switch.
@@ -913,6 +1238,49 @@ fn avatar(name: &str, talking: bool, size: f32) -> impl IntoElement {
         .child(initial)
 }
 
+/// "− 100 % +": how loud another player plays for us, by steps of 10 %, 0 to 200 %.
+fn volume_control(row: usize, p: &Person, cx: &mut Context<Voix>) -> impl IntoElement {
+    stepper(
+        [("volume-down", row).into(), ("volume-up", row).into()],
+        format!("{:.0} %", p.volume * 100.),
+        if p.volume == 1. { MUTED } else { TEXT },
+        [-1., 1.].map(|delta| {
+            let (name, now) = (p.name.clone(), p.volume);
+            cx.listener(move |this: &mut Voix, _, _, cx| {
+                if let Some(s) = &this.session {
+                    s.set_volume(&name, ((now * 10.).round() + delta) / 10.);
+                }
+                cx.notify();
+            })
+        }),
+    )
+}
+
+/// "− value +": two small buttons around a value (voice threshold, volumes, opacity).
+fn stepper(
+    ids: [gpui::ElementId; 2],
+    value: String,
+    color: u32,
+    [down, up]: [impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static; 2],
+) -> gpui::Div {
+    let [down_id, up_id] = ids;
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .text_sm()
+        .child(small_button(down_id, "−").on_click(down))
+        .child(
+            div()
+                .w(px(52.))
+                .flex()
+                .justify_center()
+                .text_color(rgb(color))
+                .child(value),
+        )
+        .child(small_button(up_id, "+").on_click(up))
+}
+
 /// One player: initial (ringed while talking), name, red icons when muted or deaf.
 fn person_row(p: &Person, size: f32) -> impl IntoElement {
     let name = if p.name.is_empty() { "…" } else { &p.name };
@@ -970,6 +1338,8 @@ impl Render for Voix {
 struct Overlay {
     people: Vec<Person>,
     rows: usize,
+    /// Background opacity, in %.
+    opacity: u8,
 }
 
 const OVERLAY_W: f32 = 200.;
@@ -990,7 +1360,7 @@ impl Render for Overlay {
             .size_full()
             .p(px(OVERLAY_PAD))
             .rounded(px(RADIUS + 2.))
-            .bg(rgba(0x0F1316D9)) // BG, see-through over the game
+            .bg(rgba(BG << 8 | (self.opacity as u32 * 255 / 100))) // see-through over the game
             .font_family(".SystemUIFont")
             .text_color(rgb(TEXT))
             .flex()
@@ -1019,7 +1389,7 @@ impl Render for Overlay {
 }
 
 /// Top-left of the main screen, never taking the focus from the game.
-fn open_overlay(people: Vec<Person>, cx: &mut App) -> Option<WindowHandle<Overlay>> {
+fn open_overlay(people: Vec<Person>, opacity: u8, cx: &mut App) -> Option<WindowHandle<Overlay>> {
     let origin = cx
         .primary_display()
         .map(|d| d.bounds().origin)
@@ -1044,18 +1414,55 @@ fn open_overlay(people: Vec<Person>, cx: &mut App) -> Option<WindowHandle<Overla
             |window, cx| {
                 #[cfg(windows)]
                 keep_on_top(window);
-                #[cfg(not(windows))]
-                let _ = window;
+                #[cfg(target_os = "macos")]
+                click_through(window);
                 let rows = people.len();
-                cx.new(|_| Overlay { people, rows })
+                cx.new(|_| Overlay {
+                    people,
+                    rows,
+                    opacity,
+                })
             },
         )
         .ok()?;
     Some(handle)
 }
 
-/// Windows: GPUI's pop-up windows are not "topmost". Make it so, and never activated by a
-/// click, so the game keeps the keyboard and mouse.
+/// macOS: clicks and scrolls go through the overlay to the window behind it.
+#[cfg(target_os = "macos")]
+fn click_through(window: &Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use std::ffi::{c_char, c_void};
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn sel_registerName(name: *const c_char) -> *const c_void;
+        fn objc_msgSend();
+    }
+    let Ok(handle) = HasWindowHandle::window_handle(window) else {
+        return;
+    };
+    let RawWindowHandle::AppKit(h) = handle.as_raw() else {
+        return;
+    };
+    // objc_msgSend has to be called through the exact signature of each method (arm64).
+    type GetWindow = unsafe extern "C" fn(*mut c_void, *const c_void) -> *mut c_void;
+    type SetBool = unsafe extern "C" fn(*mut c_void, *const c_void, bool);
+    unsafe {
+        let get: GetWindow = std::mem::transmute(objc_msgSend as *const ());
+        let set: SetBool = std::mem::transmute(objc_msgSend as *const ());
+        let ns_window = get(h.ns_view.as_ptr(), sel_registerName(c"window".as_ptr()));
+        if !ns_window.is_null() {
+            set(
+                ns_window,
+                sel_registerName(c"setIgnoresMouseEvents:".as_ptr()),
+                true,
+            );
+        }
+    }
+}
+
+/// Windows: GPUI's pop-up windows are not "topmost". Make it so, never activated by a click
+/// so the game keeps the keyboard, and transparent to the mouse: clicks reach the game.
 #[cfg(windows)]
 fn keep_on_top(window: &Window) {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -1063,6 +1470,7 @@ fn keep_on_top(window: &Window) {
     unsafe extern "system" {
         fn GetWindowLongPtrW(hwnd: isize, index: i32) -> isize;
         fn SetWindowLongPtrW(hwnd: isize, index: i32, value: isize) -> isize;
+        fn SetLayeredWindowAttributes(hwnd: isize, key: u32, alpha: u8, flags: u32) -> i32;
         fn SetWindowPos(
             hwnd: isize,
             after: isize,
@@ -1075,6 +1483,11 @@ fn keep_on_top(window: &Window) {
     }
     const GWL_EXSTYLE: i32 = -20;
     const WS_EX_NOACTIVATE: isize = 0x0800_0000;
+    // Layered + transparent: the mouse goes through. A layered window shows nothing until it
+    // gets an opacity, hence SetLayeredWindowAttributes (fully opaque: GPUI draws the see-through).
+    const WS_EX_LAYERED: isize = 0x0008_0000;
+    const WS_EX_TRANSPARENT: isize = 0x0000_0020;
+    const LWA_ALPHA: u32 = 0x2;
     const HWND_TOPMOST: isize = -1;
     const SWP_NOSIZE_NOMOVE_NOACTIVATE: u32 = 0x1 | 0x2 | 0x10;
     // GPUI's own `window_handle()` (a GPUI handle) shadows the raw one: name the trait.
@@ -1087,13 +1500,16 @@ fn keep_on_top(window: &Window) {
     let hwnd = h.hwnd.get();
     unsafe {
         let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_NOACTIVATE);
+        let through = WS_EX_LAYERED | WS_EX_TRANSPARENT;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, style | WS_EX_NOACTIVATE | through);
+        SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
         SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE_NOMOVE_NOACTIVATE);
     }
 }
 
 /// Settings file, one per line: invite, threshold (dB), mic id, output id, name, overlay on,
-/// noise reduction on, echo cancellation on.
+/// noise reduction on, echo cancellation on, screen sharing size (index of SIZES), frame rate,
+/// sound on, and the overlay's background opacity (%).
 fn config_path() -> Option<PathBuf> {
     let env = |k| std::env::var_os(k).map(PathBuf::from);
     let base = if cfg!(windows) {
@@ -1129,7 +1545,7 @@ fn save(lines: &[String]) {
 
 fn main() {
     Application::new().with_assets(Assets).run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(420.), px(840.)), cx);
+        let bounds = Bounds::centered(None, size(px(440.), px(840.)), cx);
         let main = cx
             .open_window(
                 WindowOptions {
