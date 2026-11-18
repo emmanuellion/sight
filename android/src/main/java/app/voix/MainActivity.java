@@ -315,6 +315,8 @@ public class MainActivity extends Activity {
      * A Bluetooth mic only sends sound in the headset's call mode, which Android switches on for the
      * "communication device" (Android 12+; older versions do not list Bluetooth mics). The headset
      * then also plays in call mode, mono and in lower quality, until another mic is chosen.
+     * The phone must be in call mode too: in normal mode Android keeps the sound on the headset's
+     * music mode, which call mode suspends (nothing heard, nothing recorded).
      * Any other id (-1 at hang-up) gives the headset back its normal mode.
      */
     private void route(int micId) {
@@ -322,11 +324,13 @@ public class MainActivity extends Activity {
         for (AudioDeviceInfo m : audio.getDevices(AudioManager.GET_DEVICES_INPUTS)) {
             int type = m.getType();
             if (m.getId() != micId || (type != AudioDeviceInfo.TYPE_BLUETOOTH_SCO && type != AudioDeviceInfo.TYPE_BLE_HEADSET)) continue;
+            audio.setMode(AudioManager.MODE_IN_COMMUNICATION);
             for (AudioDeviceInfo d : audio.getAvailableCommunicationDevices()) {
                 if (d.getType() == type && audio.setCommunicationDevice(d)) return;
             }
         }
         audio.clearCommunicationDevice();
+        audio.setMode(AudioManager.MODE_NORMAL);
     }
 
     /** Slider 0..60 = threshold -60..0 dB, as RMS. */
