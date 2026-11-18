@@ -5,11 +5,11 @@
 use cpal::traits::{DeviceTrait, HostTrait};
 use cpal::{Device, DeviceId};
 use gpui::{
-    App, Application, Bounds, Context, FocusHandle, Hsla, KeyDownEvent, SharedString, Task,
-    TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
-    WindowOptions, div, point, prelude::*, px, relative, rgb, rgba, size,
+    App, Application, Bounds, Context, FocusHandle, FontWeight, Hsla, KeyDownEvent, SharedString,
+    Task, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
+    WindowKind, WindowOptions, div, point, prelude::*, px, relative, rgb, rgba, size, svg,
 };
-use std::{path::PathBuf, time::Duration};
+use std::{borrow::Cow, path::PathBuf, time::Duration};
 use voix::{NAME_MAX, Person, Session, clean_name, default_device, level_pos, parse_invite};
 
 const BG: u32 = 0x0F1316;
@@ -20,6 +20,8 @@ const MUTED: u32 = 0x8B959E;
 const VOICE: u32 = 0x4CD6A8;
 const IDLE: u32 = 0x56616B;
 const HANGUP: u32 = 0xE5534B;
+/// Corner radius of fields, lists and buttons (discs and switches are fully round).
+const RADIUS: f32 = 8.;
 
 /// Threshold in dB (-60..0), -40 dB = RMS 0.01, the terminal client's default.
 const DEFAULT_DB: i32 = -40;
@@ -43,6 +45,8 @@ struct Voix {
     /// None = system default.
     mic: Option<DeviceId>,
     out: Option<DeviceId>,
+    /// The device list unfolded, if any: Some(true) the mics, Some(false) the outputs.
+    open_list: Option<bool>,
     session: Option<Session>,
     connecting: bool,
     status: (String, u32),
@@ -80,6 +84,7 @@ impl Voix {
             outs: vec![],
             mic: saved.get(2).and_then(|s| s.parse().ok()),
             out: saved.get(3).and_then(|s| s.parse().ok()),
+            open_list: None,
             session: None,
             connecting: false,
             status: (String::new(), MUTED),
@@ -324,7 +329,8 @@ impl Voix {
         self.save();
     }
 
-    fn device_list(&self, input: bool, cx: &mut Context<Self>) -> impl IntoElement {
+    /// A device picker: the device in use, and the whole list once opened.
+    fn device_select(&self, input: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let (rows, chosen) = if input {
             (&self.mics, &self.mic)
         } else {
@@ -335,285 +341,302 @@ impl Voix {
             .iter()
             .position(|(id, _)| id.is_some() && id == chosen)
             .unwrap_or(0);
+        let open = self.open_list == Some(input);
+        let current = rows.get(selected).map(|r| r.1.clone()).unwrap_or_default();
         div()
             .flex()
             .flex_col()
-            .gap_1()
-            .children(rows.iter().cloned().enumerate().map(|(i, (id, name))| {
-                let on = i == selected;
+            .child(
                 div()
-                    .id(SharedString::from(format!("{input}-{i}")))
+                    .id(if input { "mic-select" } else { "out-select" })
+                    .h(px(36.))
                     .px_3()
-                    .py_2()
-                    .rounded_md()
-                    .cursor_pointer()
-                    .bg(rgb(if on { LINE } else { SURFACE }))
-                    .border_1()
-                    .border_color(rgb(if on { VOICE } else { SURFACE }))
-                    .text_color(rgb(if on { TEXT } else { MUTED }))
-                    .hover(|s| s.bg(rgb(LINE)))
-                    .child(name)
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.pick(input, id.clone());
-                        cx.notify();
-                    }))
-            }))
-    }
-}
-
-/// `1.2.3.4:4000/••••` : the key is the secret, never shown.
-fn masked(invite: &str) -> String {
-    match invite.rsplit_once('/') {
-        Some((addr, _)) => format!("{addr}/••••••••"),
-        None => String::new(),
-    }
-}
-
-fn label(text: &'static str) -> impl IntoElement {
-    div()
-        .mt_5()
-        .mb_2()
-        .text_sm()
-        .text_color(rgb(MUTED))
-        .child(text)
-}
-
-fn button(
-    id: &'static str,
-    text: impl Into<SharedString>,
-    bg: u32,
-    fg: u32,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .px_4()
-        .py_2()
-        .rounded_md()
-        .cursor_pointer()
-        .bg(rgb(bg))
-        .text_color(rgb(fg))
-        .active(|s| s.opacity(0.8))
-        .flex()
-        .justify_center()
-        .child(text.into())
-}
-
-impl Render for Voix {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let connected = self.session.as_ref();
-        let talking = connected.is_some_and(|s| s.talking());
-        let muted = connected.is_some_and(|s| s.muted());
-        // Who is in the call stays visible even when a note (error) shows below it.
-        let call = connected.map(|s| {
-            let glitches = match s.glitches() {
-                0 => String::new(),
-                g => format!(" · coupures : {g}"),
-            };
-            match s.players() {
-                _ if s.reconnecting() => format!("Reconnexion…{glitches}"),
-                n if n <= 1 => format!("Connecté · seul pour l'instant{glitches}"),
-                n => format!("Connecté · {n} personnes{glitches}"),
-            }
-        });
-        let people = connected.map(|s| s.people()).unwrap_or_default();
-        let (note, note_color) = match connected.and_then(|s| s.audio_error()) {
-            Some(e) => (format!("{e} : choisis un autre périphérique."), HANGUP),
-            None => self.status.clone(),
-        };
-        let invite_text = if self.invite.is_empty() {
-            "Aucune invitation".to_string()
-        } else {
-            masked(&self.invite)
-        };
-        let (join_text, join_bg, join_fg) = if connected.is_some() {
-            ("Raccrocher", HANGUP, TEXT)
-        } else if self.connecting {
-            ("Connexion…", IDLE, TEXT)
-        } else {
-            ("Rejoindre", VOICE, BG)
-        };
-        let tick: Hsla = gpui::white();
-
-        div()
-            .id("root")
-            .size_full()
-            .overflow_y_scroll()
-            .bg(rgb(BG))
-            .text_color(rgb(TEXT))
-            .font_family(".SystemUIFont")
-            .px_6()
-            .py_6()
-            .child(
-                div()
-                    .text_3xl()
-                    .font_weight(gpui::FontWeight::BOLD)
-                    .child("voix"),
-            )
-            .child(
-                div()
-                    .text_color(rgb(MUTED))
-                    .child("Chat vocal chiffré, sur invitation"),
-            )
-            .child(label("Invitation"))
-            .child(
-                div()
                     .flex()
                     .items_center()
                     .gap_2()
+                    .rounded(px(RADIUS))
+                    .bg(rgb(SURFACE))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(LINE)))
+                    .child(div().flex_1().text_sm().truncate().child(current))
+                    .child(icon(
+                        if open { "chevron-up" } else { "chevron-down" },
+                        16.,
+                        MUTED,
+                    ))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let opening = this.open_list != Some(input);
+                        this.open_list = opening.then_some(input);
+                        if opening {
+                            this.refresh_devices(); // a headset plugged in meanwhile shows up
+                        }
+                        cx.notify();
+                    })),
+            )
+            .when(open, |d| {
+                d.child(
+                    div()
+                        .mt_1()
+                        .p_1()
+                        .rounded(px(RADIUS))
+                        .bg(rgb(SURFACE))
+                        .flex()
+                        .flex_col()
+                        .children(rows.iter().cloned().enumerate().map(|(i, (id, name))| {
+                            let on = i == selected;
+                            div()
+                                .id(SharedString::from(format!("{input}-{i}")))
+                                .h(px(32.))
+                                .px_2()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .rounded(px(RADIUS - 2.))
+                                .cursor_pointer()
+                                .hover(|s| s.bg(rgb(LINE)))
+                                .text_sm()
+                                .text_color(rgb(if on { TEXT } else { MUTED }))
+                                .child(
+                                    div()
+                                        .w(px(16.))
+                                        .flex_none()
+                                        .when(on, |d| d.child(icon("check", 14., VOICE))),
+                                )
+                                .child(div().flex_1().truncate().child(name))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.pick(input, id.clone());
+                                    this.open_list = None;
+                                    cx.notify();
+                                }))
+                        })),
+                )
+            })
+    }
+
+    /// "voix", and the call's state when there is one.
+    fn header(&self) -> impl IntoElement {
+        let state = match &self.session {
+            Some(s) if s.reconnecting() => Some(("Reconnexion…", IDLE)),
+            Some(_) => Some(("En appel", VOICE)),
+            None if self.connecting => Some(("Connexion…", IDLE)),
+            None => None,
+        };
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(div().text_xl().font_weight(FontWeight::BOLD).child("voix"))
+            .when_some(state, |d, (text, color)| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .text_sm()
+                        .text_color(rgb(MUTED))
+                        .child(div().size(px(8.)).rounded_full().bg(rgb(color)))
+                        .child(text),
+                )
+            })
+    }
+
+    /// Before the call: the invite, the name, and the button that joins.
+    fn join_view(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let editing = self.name_focus.is_focused(window);
+        let busy = self.connecting;
+        div()
+            .flex()
+            .flex_col()
+            .child(field_label("Invitation"))
+            .child(
+                div()
+                    .h(px(40.))
+                    .pl_3()
+                    .pr_1()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded(px(RADIUS))
+                    .bg(rgb(SURFACE))
                     .child(
                         div()
                             .flex_1()
-                            .px_3()
-                            .py_2()
-                            .rounded_md()
-                            .bg(rgb(SURFACE))
-                            .font_family(".ZedMono")
+                            .truncate()
                             .text_sm()
                             .text_color(rgb(if self.invite.is_empty() { IDLE } else { TEXT }))
-                            .child(invite_text),
+                            .child(if self.invite.is_empty() {
+                                "Copie l'invitation reçue, puis colle-la ici".to_string()
+                            } else {
+                                masked(&self.invite)
+                            }),
                     )
-                    .when(connected.is_none() && !self.connecting, |d| {
-                        d.child(
-                            button("paste", "Coller", SURFACE, TEXT)
-                                .border_1()
-                                .border_color(rgb(LINE))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.paste(cx);
-                                    cx.notify();
-                                })),
-                        )
-                    }),
+                    .child(
+                        small_button("paste", "Coller")
+                            .h(px(32.))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.paste(cx);
+                                cx.notify();
+                            })),
+                    ),
             )
-            .child(label("Ton nom (vu par les autres)"))
-            .child({
-                let editing = connected.is_none() && self.name_focus.is_focused(window);
-                let shown = match (&self.name, editing) {
-                    (n, true) => format!("{n}|"),
-                    (n, false) if n.is_empty() => "Clique ici pour écrire ton nom".into(),
-                    (n, false) => n.clone(),
-                };
+            .child(field_label("Ton nom, vu par les autres").mt_4())
+            .child(
                 div()
                     .id("name")
                     .track_focus(&self.name_focus)
+                    .h(px(40.))
                     .px_3()
-                    .py_2()
-                    .rounded_md()
+                    .flex()
+                    .items_center()
+                    .rounded(px(RADIUS))
                     .bg(rgb(SURFACE))
                     .border_1()
                     .border_color(rgb(if editing { VOICE } else { SURFACE }))
+                    .cursor_text()
                     .text_sm()
-                    .text_color(rgb(if self.name.is_empty() { IDLE } else { TEXT }))
-                    .child(shown)
-                    // The name travels with each presence: fixed for the whole call.
-                    .when(connected.is_none(), |d| {
-                        d.cursor_text()
-                            .on_click(
-                                cx.listener(|this, _, window, _| window.focus(&this.name_focus)),
-                            )
-                            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                                this.type_name(ev);
-                                cx.notify();
-                            }))
+                    .text_color(rgb(if self.name.is_empty() && !editing {
+                        IDLE
+                    } else {
+                        TEXT
+                    }))
+                    .child(match (self.name.as_str(), editing) {
+                        (n, true) => format!("{n}|"),
+                        ("", false) => "Clique pour écrire ton nom".to_string(),
+                        (n, false) => n.to_string(),
                     })
-            })
-            // The call first (join, mute, who is there), the audio settings below.
-            .child(
-                button("join", join_text, join_bg, join_fg)
-                    .mt_5()
-                    .py_3()
-                    .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if this.connecting {
-                            return;
-                        }
-                        if this.session.is_some() {
-                            this.hang_up();
-                        } else {
-                            this.connect(cx);
-                        }
+                    .on_click(cx.listener(|this, _, window, _| window.focus(&this.name_focus)))
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                        this.type_name(ev);
                         cx.notify();
                     })),
             )
-            .when_some(
-                connected.map(|s| (s.muted(), s.deafened())),
-                |d, (muted, deaf)| {
-                    // Red while off, labelled with what a click does.
-                    let toggle = |id, off: bool, text: [&'static str; 2]| {
-                        button(
-                            id,
-                            text[off as usize],
-                            if off { HANGUP } else { SURFACE },
-                            TEXT,
-                        )
-                        .flex_1()
-                        .border_1()
-                        .border_color(rgb(LINE))
-                    };
-                    d.child(
-                        div()
-                            .mt_2()
-                            .flex()
-                            .gap_2()
-                            .child(
-                                toggle("mute", muted, ["Couper le micro", "Rétablir le micro"])
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(s) = &this.session {
-                                            s.set_muted(!s.muted());
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                toggle("deafen", deaf, ["Couper le son", "Rétablir le son"])
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        if let Some(s) = &this.session {
-                                            s.set_deafened(!s.deafened());
-                                        }
-                                        cx.notify();
-                                    })),
-                            ),
-                    )
-                },
+            .child(
+                div()
+                    .id("join")
+                    .mt_5()
+                    .h(px(44.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded(px(RADIUS))
+                    .bg(rgb(if busy { LINE } else { VOICE }))
+                    .text_color(rgb(if busy { MUTED } else { BG }))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .when(!busy, |d| d.cursor_pointer().active(|s| s.opacity(0.85)))
+                    .child(if busy { "Connexion…" } else { "Rejoindre" })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if !this.connecting {
+                            this.connect(cx);
+                            cx.notify();
+                        }
+                    })),
             )
+            .child(self.note(None))
+    }
+
+    /// In the call: who is there, who talks, and the call's buttons.
+    fn call_view(&self, s: &Session, cx: &mut Context<Self>) -> impl IntoElement {
+        let people = s.people();
+        let others = s.players() - 1; // the server's count: someone unexpected shows up there
+        let mut summary = match others {
+            0 => "Personne d'autre pour l'instant".to_string(),
+            1 => "1 autre personne dans l'appel".to_string(),
+            n => format!("{n} autres personnes dans l'appel"),
+        };
+        if s.glitches() > 0 {
+            summary += &format!(", {} coupures audio", s.glitches());
+        }
+        let (muted, deaf) = (s.muted(), s.deafened());
+        div()
+            .flex()
+            .flex_col()
+            .child(div().text_sm().text_color(rgb(MUTED)).child(summary))
+            .child(
+                div()
+                    .mt_3()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(people.iter().map(|p| person_row(p, 32.))),
+            )
+            .child(self.note(s.audio_error()))
             .child(
                 div()
                     .mt_4()
-                    .min_h(px(20.))
-                    .text_sm()
-                    .text_color(rgb(MUTED))
-                    .children(call),
+                    .flex()
+                    .justify_center()
+                    .gap_8()
+                    .child(
+                        control(
+                            "mute",
+                            if muted { "mic-off" } else { "mic" },
+                            if muted { "Micro coupé" } else { "Micro" },
+                            muted,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(s) = &this.session {
+                                s.set_muted(!s.muted());
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        control(
+                            "deafen",
+                            if deaf { "headphones-off" } else { "headphones" },
+                            if deaf { "Son coupé" } else { "Son" },
+                            deaf,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(s) = &this.session {
+                                s.set_deafened(!s.deafened());
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(control("hang-up", "hang-up", "Raccrocher", true).on_click(
+                        cx.listener(|this, _, _, cx| {
+                            this.hang_up();
+                            cx.notify();
+                        }),
+                    )),
             )
-            .children(people.iter().map(person_row))
+    }
+
+    /// The latest problem or event, in red when it needs the player.
+    fn note(&self, audio_error: Option<String>) -> impl IntoElement {
+        let (text, color) = match audio_error {
+            Some(e) => (format!("{e} : choisis un autre périphérique."), HANGUP),
+            None => self.status.clone(),
+        };
+        div()
+            .mt_2()
+            .min_h(px(20.))
+            .text_sm()
+            .text_color(rgb(color))
+            .child(text)
+    }
+
+    /// Devices, voice threshold and the processing switches: before and during the call.
+    fn audio_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let talking = self.session.as_ref().is_some_and(|s| s.talking());
+        let tick: Hsla = gpui::white();
+        div()
+            .mt_6()
+            .flex()
+            .flex_col()
             .child(
                 div()
-                    .id("overlay")
-                    .mt_2()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .cursor_pointer()
-                    .hover(|s| s.text_color(rgb(TEXT)))
-                    .child(if self.overlay_on {
-                        "Overlay pendant l'appel : affiché (cliquer pour le masquer)"
-                    } else {
-                        "Overlay pendant l'appel : masqué (cliquer pour l'afficher)"
-                    })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.overlay_on = !this.overlay_on;
-                        this.save();
-                        cx.notify();
-                    })),
+                    .text_base()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Audio"),
             )
+            .child(field_label("Micro").mt_3())
+            .child(self.device_select(true, cx))
             .child(
                 div()
-                    .min_h(px(20.))
-                    .text_sm()
-                    .text_color(rgb(note_color))
-                    .child(note),
-            )
-            .child(label("Micro"))
-            .child(
-                div()
-                    .h(px(10.))
+                    .mt_3()
+                    .h(px(6.))
                     .w_full()
                     .rounded_full()
                     .bg(rgb(SURFACE))
@@ -628,10 +651,10 @@ impl Render for Voix {
                     .child(
                         div()
                             .absolute()
-                            .top_0()
-                            .h_full()
-                            .w(px(3.))
-                            .rounded_sm()
+                            .top(px(-3.))
+                            .h(px(12.))
+                            .w(px(2.))
+                            .rounded_full()
                             .bg(tick)
                             .left(relative(level_pos(self.threshold()).min(0.99))),
                     ),
@@ -642,169 +665,356 @@ impl Render for Voix {
                     .flex()
                     .items_center()
                     .gap_2()
+                    .text_sm()
+                    .text_color(rgb(MUTED))
                     .child(
                         div()
                             .flex_1()
-                            .text_sm()
-                            .text_color(rgb(match (muted, talking) {
-                                (true, _) => HANGUP,
-                                (_, true) => VOICE,
-                                _ => MUTED,
-                            }))
-                            .child(match (muted, talking) {
-                                (true, _) => "✕ micro coupé",
-                                (_, true) => "● voix envoyée",
-                                _ => "○ silence",
-                            }),
+                            .min_w(px(0.))
+                            .truncate()
+                            .child("Seuil de la voix (trait blanc)"),
                     )
                     .child(
-                        div()
-                            .text_sm()
-                            .text_color(rgb(MUTED))
-                            .child(format!("seuil {} dB", self.threshold_db)),
-                    )
-                    .child(button("lower", "−", SURFACE, TEXT).on_click(cx.listener(
-                        |this, _, _, cx| {
+                        small_button("lower", "−").on_click(cx.listener(|this, _, _, cx| {
                             this.set_threshold(this.threshold_db - 2);
                             cx.notify();
-                        },
-                    )))
-                    .child(button("raise", "+", SURFACE, TEXT).on_click(cx.listener(
-                        |this, _, _, cx| {
-                            this.set_threshold(this.threshold_db + 2);
-                            cx.notify();
-                        },
-                    ))),
-            )
-            .child(
-                switch(
-                    "denoise",
-                    "Réduction de bruit (+10 ms de latence)",
-                    self.denoise,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.denoise = !this.denoise;
-                    this.apply_processing();
-                    cx.notify();
-                })),
-            )
-            .child(
-                switch(
-                    "unecho",
-                    "Annulation d'écho, sans casque (+8 ms)",
-                    self.unecho,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.unecho = !this.unecho;
-                    this.apply_processing();
-                    cx.notify();
-                })),
-            )
-            .child(div().mt_3().child(self.device_list(true, cx)))
-            .child(
-                div()
-                    .flex()
-                    .items_end()
-                    .child(div().flex_1().child(label("Sortie audio")))
+                        })),
+                    )
                     .child(
                         div()
-                            .id("refresh")
-                            .mb_2()
-                            .text_sm()
-                            .text_color(rgb(MUTED))
-                            .cursor_pointer()
-                            .hover(|s| s.text_color(rgb(TEXT)))
-                            .child("Actualiser les périphériques")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.refresh_devices();
-                                cx.notify();
-                            })),
+                            .w(px(52.))
+                            .text_color(rgb(TEXT))
+                            .flex()
+                            .justify_center()
+                            .child(format!("{} dB", self.threshold_db)),
+                    )
+                    .child(
+                        small_button("raise", "+").on_click(cx.listener(|this, _, _, cx| {
+                            this.set_threshold(this.threshold_db + 2);
+                            cx.notify();
+                        })),
                     ),
             )
-            .child(self.device_list(false, cx))
+            .child(field_label("Sortie").mt_4())
+            .child(self.device_select(false, cx))
             .child(
                 div()
-                    .mt_3()
-                    .text_xs()
-                    .text_color(rgb(IDLE))
-                    .child("Casque conseillé. Sur haut-parleurs, active l'annulation d'écho."),
+                    .mt_4()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        switch_row(
+                            "denoise",
+                            "Réduction de bruit",
+                            "Ventilateur, souffle, rue. +10 ms de latence.",
+                            self.denoise,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.denoise = !this.denoise;
+                            this.apply_processing();
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        switch_row(
+                            "unecho",
+                            "Annulation d'écho",
+                            "Sans casque seulement. +8 ms de latence.",
+                            self.unecho,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.unecho = !this.unecho;
+                            this.apply_processing();
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        switch_row(
+                            "overlay",
+                            "Overlay en jeu",
+                            "Qui parle, en haut à gauche, par-dessus le jeu.",
+                            self.overlay_on,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.overlay_on = !this.overlay_on;
+                            this.save();
+                            cx.notify();
+                        })),
+                    ),
             )
     }
 }
 
-/// A setting switched by a click: "label : activée / désactivée".
-fn switch(id: &'static str, label: &str, on: bool) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .mt_2()
-        .flex()
-        .gap_1()
-        .text_sm()
-        .cursor_pointer()
-        .text_color(rgb(MUTED))
-        .hover(|s| s.text_color(rgb(TEXT)))
-        .child(format!("{label} :"))
-        .child(
-            div()
-                .text_color(rgb(if on { VOICE } else { IDLE }))
-                .child(if on { "activée" } else { "désactivée" }),
-        )
+/// `1.2.3.4:4000/••••` : the key is the secret, never shown.
+fn masked(invite: &str) -> String {
+    match invite.rsplit_once('/') {
+        Some((addr, _)) => format!("{addr}/••••••••"),
+        None => String::new(),
+    }
 }
 
-/// One player: their name lit up in green while they talk, red marks when muted or deaf.
-fn person_row(p: &Person) -> impl IntoElement {
-    let name = match (p.name.as_str(), p.me) {
-        ("", _) => "…".to_string(),
-        (n, true) => format!("{n} (toi)"),
-        (n, false) => n.to_string(),
-    };
+/// One of the icons in assets/icons, drawn in `color`.
+fn icon(name: &str, size: f32, color: u32) -> impl IntoElement {
+    svg()
+        .path(format!("icons/{name}.svg"))
+        .size(px(size))
+        .flex_none()
+        .text_color(rgb(color))
+}
+
+/// The icons, built into the executable.
+struct Assets;
+
+impl gpui::AssetSource for Assets {
+    fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        macro_rules! icons {
+            ($($name:literal),*) => {
+                match path {
+                    $(concat!("icons/", $name, ".svg") => include_bytes!(concat!("../../assets/icons/", $name, ".svg")).as_slice(),)*
+                    _ => return Ok(None),
+                }
+            };
+        }
+        let svg = icons!(
+            "mic",
+            "mic-off",
+            "headphones",
+            "headphones-off",
+            "hang-up",
+            "chevron-down",
+            "chevron-up",
+            "check"
+        );
+        Ok(Some(Cow::Borrowed(svg)))
+    }
+
+    fn list(&self, _: &str) -> gpui::Result<Vec<SharedString>> {
+        Ok(vec![])
+    }
+}
+
+fn field_label(text: &'static str) -> gpui::Div {
+    div().mb_2().text_xs().text_color(rgb(MUTED)).child(text)
+}
+
+fn small_button(id: &'static str, text: &'static str) -> gpui::Stateful<gpui::Div> {
     div()
-        .mt_1()
-        .px_3()
-        .py_1()
+        .id(id)
+        .h(px(28.))
+        .min_w(px(28.))
+        .px_2()
         .flex()
-        .gap_2()
         .items_center()
-        .rounded_md()
-        .bg(rgba(0x0F1316E6)) // BG, slightly see-through over a game
-        .border_2()
-        .border_color(rgb(if p.talking { VOICE } else { LINE }))
+        .justify_center()
+        .rounded(px(RADIUS - 2.))
+        .bg(rgb(LINE))
         .text_sm()
+        .text_color(rgb(TEXT))
+        .cursor_pointer()
+        .active(|s| s.opacity(0.8))
+        .child(text)
+}
+
+/// A round call button with its label below; red while its thing is off (and for hanging up).
+fn control(
+    id: &'static str,
+    icon_name: &'static str,
+    label: &'static str,
+    red: bool,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap_2()
+        .cursor_pointer()
+        .active(|s| s.opacity(0.8))
+        .child(
+            div()
+                .size(px(52.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(rgb(if red { HANGUP } else { SURFACE }))
+                .child(icon(icon_name, 22., TEXT)),
+        )
+        .child(div().text_xs().text_color(rgb(MUTED)).child(label))
+}
+
+/// A setting: its name, what it does and costs, and a switch.
+fn switch_row(
+    id: &'static str,
+    title: &'static str,
+    detail: &'static str,
+    on: bool,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .py_2()
+        .flex()
+        .items_center()
+        .gap_4()
+        .cursor_pointer()
         .child(
             div()
                 .flex_1()
-                .text_color(rgb(if p.talking { VOICE } else { TEXT }))
-                .child(name),
+                .min_w(px(0.)) // let the text wrap instead of pushing the switch out
+                .flex()
+                .flex_col()
+                .child(div().text_sm().child(title))
+                .child(div().text_xs().text_color(rgb(MUTED)).child(detail)),
         )
-        .when(p.muted, |d| {
-            d.child(div().text_color(rgb(HANGUP)).child("✕ micro"))
-        })
+        .child(
+            div()
+                .w(px(36.))
+                .h(px(20.))
+                .flex_none()
+                .p(px(2.))
+                .flex()
+                .when(on, |d| d.justify_end())
+                .rounded_full()
+                .bg(rgb(if on { VOICE } else { LINE }))
+                .child(
+                    div()
+                        .size(px(16.))
+                        .rounded_full()
+                        .bg(rgb(if on { BG } else { MUTED })),
+                ),
+        )
+}
+
+/// A player's initial in a disc, ringed in green while they talk.
+fn avatar(name: &str, talking: bool, size: f32) -> impl IntoElement {
+    let initial: String = name
+        .chars()
+        .next()
+        .into_iter()
+        .flat_map(char::to_uppercase)
+        .collect();
+    let ring: Hsla = if talking {
+        rgb(VOICE).into()
+    } else {
+        gpui::transparent_black()
+    };
+    div()
+        .size(px(size))
+        .flex_none()
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgb(LINE))
+        .border_2()
+        .border_color(ring)
+        .text_size(px(size * 0.42))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(initial)
+}
+
+/// One player: initial (ringed while talking), name, red icons when muted or deaf.
+fn person_row(p: &Person, size: f32) -> impl IntoElement {
+    let name = if p.name.is_empty() { "…" } else { &p.name };
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .py_1()
+        .child(avatar(name, p.talking, size))
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .gap_1()
+                .overflow_hidden()
+                .text_sm()
+                .child(div().truncate().child(name.to_string()))
+                .when(p.me, |d| {
+                    d.child(div().text_color(rgb(MUTED)).child("(toi)"))
+                }),
+        )
+        .when(p.muted, |d| d.child(icon("mic-off", size * 0.5, HANGUP)))
         .when(p.deafened, |d| {
-            d.child(div().text_color(rgb(HANGUP)).child("✕ son"))
+            d.child(icon("headphones-off", size * 0.5, HANGUP))
         })
 }
 
-/// The always-on-top window: the call's players, the ones talking lit up, like Discord's overlay.
-/// It stays above other windows and full-screen apps but cannot draw inside a game running in
-/// exclusive full screen (that needs injecting code into the game).
+impl Render for Voix {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let call = match &self.session {
+            Some(s) => self.call_view(s, cx).into_any_element(),
+            None => self.join_view(window, cx).into_any_element(),
+        };
+        div()
+            .id("root")
+            .size_full()
+            .overflow_y_scroll()
+            .bg(rgb(BG))
+            .text_color(rgb(TEXT))
+            .font_family(".SystemUIFont")
+            .px_5()
+            .pt_4()
+            .pb_6()
+            .flex()
+            .flex_col()
+            .child(self.header())
+            .child(div().mt_6().child(call))
+            .child(self.audio_view(cx))
+    }
+}
+
+/// The always-on-top window: the call's players, the ones talking ringed in green, like
+/// Discord's overlay. It stays above other windows and full-screen apps but cannot draw inside
+/// a game running in exclusive full screen (that needs injecting code into the game).
 struct Overlay {
     people: Vec<Person>,
     rows: usize,
 }
 
-const OVERLAY_W: f32 = 240.;
-const ROW_H: f32 = 36.;
+const OVERLAY_W: f32 = 200.;
+const OVERLAY_ROW: f32 = 28.;
+const OVERLAY_PAD: f32 = 6.;
+
+fn overlay_height(rows: usize) -> f32 {
+    OVERLAY_ROW * rows as f32 + 2. * OVERLAY_PAD
+}
 
 impl Render for Overlay {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         if self.people.len() != self.rows {
             self.rows = self.people.len();
-            window.resize(size(px(OVERLAY_W), px(ROW_H * self.rows as f32)));
+            window.resize(size(px(OVERLAY_W), px(overlay_height(self.rows))));
         }
         div()
             .size_full()
+            .p(px(OVERLAY_PAD))
+            .rounded(px(RADIUS + 2.))
+            .bg(rgba(0x0F1316D9)) // BG, see-through over the game
             .font_family(".SystemUIFont")
-            .children(self.people.iter().map(person_row))
+            .text_color(rgb(TEXT))
+            .flex()
+            .flex_col()
+            .children(self.people.iter().map(|p| {
+                let name = if p.name.is_empty() { "…" } else { &p.name };
+                div()
+                    .h(px(OVERLAY_ROW))
+                    .px_1()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(avatar(name, p.talking, 22.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .truncate()
+                            .text_sm()
+                            .text_color(rgb(if p.talking { TEXT } else { MUTED }))
+                            .child(name.to_string()),
+                    )
+                    .when(p.muted, |d| d.child(icon("mic-off", 14., HANGUP)))
+                    .when(p.deafened, |d| d.child(icon("headphones-off", 14., HANGUP)))
+            }))
     }
 }
 
@@ -816,7 +1026,7 @@ fn open_overlay(people: Vec<Person>, cx: &mut App) -> Option<WindowHandle<Overla
         .unwrap_or_default();
     let bounds = Bounds::new(
         origin + point(px(16.), px(48.)), // below the menu bar on macOS
-        size(px(OVERLAY_W), px(ROW_H * people.len() as f32)),
+        size(px(OVERLAY_W), px(overlay_height(people.len()))),
     );
     let handle = cx
         .open_window(
@@ -918,8 +1128,8 @@ fn save(lines: &[String]) {
 }
 
 fn main() {
-    Application::new().run(|cx: &mut App| {
-        let bounds = Bounds::centered(None, size(px(460.), px(940.)), cx);
+    Application::new().with_assets(Assets).run(|cx: &mut App| {
+        let bounds = Bounds::centered(None, size(px(420.), px(840.)), cx);
         let main = cx
             .open_window(
                 WindowOptions {

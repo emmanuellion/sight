@@ -5,162 +5,237 @@
     android:layout_height="match_parent"
     android:fitsSystemWindows="true">
 
-<!-- fillViewport: on a tall screen the footer still sits at the bottom (weighted spacer). -->
 <ScrollView
     android:layout_width="match_parent"
-    android:layout_height="match_parent"
-    android:fillViewport="true">
+    android:layout_height="match_parent">
 
 <LinearLayout
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
     android:orientation="vertical"
-    android:paddingHorizontal="24dp"
-    android:paddingTop="40dp"
+    android:paddingHorizontal="20dp"
+    android:paddingTop="16dp"
     android:paddingBottom="24dp">
 
-    <TextView
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:text="voix"
-        android:textColor="@color/text"
-        android:textSize="34sp"
-        android:textStyle="bold" />
-
-    <TextView
-        android:layout_width="wrap_content"
-        android:layout_height="wrap_content"
-        android:text="Chat vocal chiffré, sur invitation"
-        android:textColor="@color/muted"
-        android:textSize="15sp" />
-
-    <TextView
-        style="@style/Label"
-        android:layout_marginTop="24dp"
-        android:labelFor="@id/invite"
-        android:text="Invitation" />
-
+    <!-- "voix", and the call's state when there is one. -->
     <LinearLayout
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:background="@drawable/field"
+        android:layout_height="40dp"
         android:gravity="center_vertical"
         android:orientation="horizontal">
 
-        <EditText
-            android:id="@+id/invite"
+        <TextView
             android:layout_width="0dp"
-            android:layout_height="52dp"
+            android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:background="@null"
-            android:fontFamily="monospace"
-            android:hint="ip:port/clé"
+            android:text="voix"
+            android:textColor="@color/text"
+            android:textSize="22sp"
+            android:textStyle="bold" />
+
+        <LinearLayout
+            android:id="@+id/call_state"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:visibility="gone">
+
+            <View
+                android:id="@+id/state_dot"
+                android:layout_width="8dp"
+                android:layout_height="8dp"
+                android:layout_marginEnd="8dp"
+                android:background="@drawable/circle" />
+
+            <TextView
+                android:id="@+id/state_text"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:accessibilityLiveRegion="polite"
+                android:textColor="@color/muted"
+                android:textSize="14sp" />
+        </LinearLayout>
+    </LinearLayout>
+
+    <!-- Before the call: invite, name, join. -->
+    <LinearLayout
+        android:id="@+id/join_box"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="20dp"
+        android:orientation="vertical">
+
+        <TextView
+            style="@style/Label"
+            android:labelFor="@id/invite"
+            android:text="Invitation" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:layout_marginTop="8dp"
+            android:background="@drawable/field"
+            android:gravity="center_vertical"
+            android:orientation="horizontal"
+            android:paddingEnd="4dp">
+
+            <EditText
+                android:id="@+id/invite"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:background="@null"
+                android:hint="Colle l’invitation reçue"
+                android:importantForAutofill="no"
+                android:inputType="textUri|textNoSuggestions"
+                android:paddingHorizontal="14dp"
+                android:singleLine="true"
+                android:textColor="@color/text"
+                android:textColorHint="@color/idle"
+                android:textSize="14sp" />
+
+            <Button
+                android:id="@+id/paste"
+                style="@style/Small"
+                android:text="Coller" />
+        </LinearLayout>
+
+        <TextView
+            style="@style/Label"
+            android:layout_marginTop="16dp"
+            android:labelFor="@id/name"
+            android:text="Ton nom, vu par les autres" />
+
+        <EditText
+            android:id="@+id/name"
+            android:layout_width="match_parent"
+            android:layout_height="48dp"
+            android:layout_marginTop="8dp"
+            android:background="@drawable/field"
+            android:hint="Ton nom"
             android:importantForAutofill="no"
-            android:inputType="textUri|textNoSuggestions"
+            android:inputType="textPersonName|textCapWords"
+            android:maxLength="24"
             android:paddingHorizontal="14dp"
             android:singleLine="true"
             android:textColor="@color/text"
             android:textColorHint="@color/idle"
-            android:textSize="14sp" />
+            android:textSize="15sp" />
 
         <Button
-            android:id="@+id/paste"
-            style="@android:style/Widget.Material.Button.Borderless"
-            android:layout_width="wrap_content"
+            android:id="@+id/join"
+            android:layout_width="match_parent"
             android:layout_height="52dp"
-            android:text="Coller"
+            android:layout_marginTop="20dp"
+            android:background="@drawable/pill"
+            android:backgroundTint="@color/voice"
+            android:stateListAnimator="@null"
+            android:text="Rejoindre"
             android:textAllCaps="false"
-            android:textColor="@color/voice" />
+            android:textColor="@color/bg"
+            android:textSize="17sp"
+            android:textStyle="bold" />
     </LinearLayout>
 
-    <TextView
-        style="@style/Label"
-        android:layout_marginTop="16dp"
-        android:labelFor="@id/name"
-        android:text="Ton nom (vu par les autres)" />
-
-    <EditText
-        android:id="@+id/name"
-        android:layout_width="match_parent"
-        android:layout_height="52dp"
-        android:layout_marginTop="8dp"
-        android:background="@drawable/field"
-        android:importantForAutofill="no"
-        android:inputType="textPersonName|textCapWords"
-        android:maxLength="24"
-        android:paddingHorizontal="14dp"
-        android:singleLine="true"
-        android:textColor="@color/text"
-        android:textSize="15sp" />
-
-    <Button
-        android:id="@+id/join"
-        android:layout_width="match_parent"
-        android:layout_height="56dp"
-        android:layout_marginTop="16dp"
-        android:background="@drawable/pill"
-        android:backgroundTint="@color/voice"
-        android:stateListAnimator="@null"
-        android:text="Rejoindre"
-        android:textAllCaps="false"
-        android:textColor="@color/bg"
-        android:textSize="17sp"
-        android:textStyle="bold" />
-
-    <!-- Shown during a call only. -->
+    <!-- In the call: who is there, who talks, and the call's buttons. -->
     <LinearLayout
-        android:id="@+id/toggles"
+        android:id="@+id/call_box"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="10dp"
-        android:orientation="horizontal"
+        android:layout_marginTop="20dp"
+        android:orientation="vertical"
         android:visibility="gone">
 
-        <Button
-            android:id="@+id/mute"
-            style="@style/Toggle"
-            android:layout_marginEnd="5dp"
-            android:text="Couper le micro" />
+        <TextView
+            android:id="@+id/summary"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:textColor="@color/muted"
+            android:textSize="14sp" />
 
-        <Button
-            android:id="@+id/deafen"
-            style="@style/Toggle"
-            android:layout_marginStart="5dp"
-            android:text="Couper le son" />
+        <!-- One row per player, filled in code. -->
+        <LinearLayout
+            android:id="@+id/people"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:orientation="vertical" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="20dp"
+            android:gravity="center_horizontal"
+            android:orientation="horizontal">
+
+            <LinearLayout style="@style/Control">
+
+                <ImageButton
+                    android:id="@+id/mute"
+                    style="@style/ControlButton"
+                    android:contentDescription="Couper le micro"
+                    android:src="@drawable/ic_mic" />
+
+                <TextView
+                    android:id="@+id/mute_label"
+                    style="@style/ControlLabel"
+                    android:text="Micro" />
+            </LinearLayout>
+
+            <LinearLayout style="@style/Control">
+
+                <ImageButton
+                    android:id="@+id/deafen"
+                    style="@style/ControlButton"
+                    android:contentDescription="Couper le son"
+                    android:src="@drawable/ic_headphones" />
+
+                <TextView
+                    android:id="@+id/deafen_label"
+                    style="@style/ControlLabel"
+                    android:text="Son" />
+            </LinearLayout>
+
+            <LinearLayout style="@style/Control">
+
+                <ImageButton
+                    android:id="@+id/hang_up"
+                    style="@style/ControlButton"
+                    android:backgroundTint="@color/hangup"
+                    android:contentDescription="Raccrocher"
+                    android:src="@drawable/ic_hang_up" />
+
+                <TextView
+                    style="@style/ControlLabel"
+                    android:text="Raccrocher" />
+            </LinearLayout>
+        </LinearLayout>
     </LinearLayout>
 
+    <!-- The latest problem or event, in red when it needs the player. -->
     <TextView
         android:id="@+id/status"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="12dp"
+        android:layout_marginTop="10dp"
         android:accessibilityLiveRegion="polite"
-        android:gravity="center"
         android:minHeight="20dp"
         android:textColor="@color/muted"
         android:textSize="14sp" />
 
-    <!-- Who is in the call, the ones talking in green: filled in code. -->
-    <LinearLayout
-        android:id="@+id/people"
+    <TextView
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:orientation="vertical" />
-
-    <CheckBox
-        android:id="@+id/overlay"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:buttonTint="@color/voice"
-        android:text="Afficher qui parle par-dessus les autres applis"
-        android:textColor="@color/muted"
-        android:textSize="13sp" />
+        android:layout_marginTop="20dp"
+        android:text="Audio"
+        android:textColor="@color/text"
+        android:textSize="17sp"
+        android:textStyle="bold" />
 
     <TextView
         style="@style/Label"
-        android:layout_marginTop="24dp"
+        android:layout_marginTop="12dp"
         android:labelFor="@id/mic"
         android:text="Micro" />
 
@@ -177,47 +252,40 @@
             android:popupBackground="@color/surface" />
     </FrameLayout>
 
-    <!-- Mic processing, each a latency cost: the player chooses (saved). -->
-    <CheckBox
-        android:id="@+id/denoise"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="6dp"
-        android:buttonTint="@color/voice"
-        android:checked="true"
-        android:text="Réduction de bruit (+10 ms de latence)"
-        android:textColor="@color/muted"
-        android:textSize="13sp" />
-
-    <CheckBox
-        android:id="@+id/unecho"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:buttonTint="@color/voice"
-        android:text="Annulation d’écho, sur haut-parleur (+8 ms)"
-        android:textColor="@color/muted"
-        android:textSize="13sp" />
-
     <app.voix.LevelMeter
         android:id="@+id/meter"
         android:layout_width="match_parent"
         android:layout_height="20dp"
-        android:layout_marginTop="10dp" />
+        android:layout_marginTop="12dp" />
 
     <TextView
         android:id="@+id/state"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
+        android:layout_marginTop="4dp"
         android:text="○ silence"
         android:textColor="@color/muted"
         android:textSize="13sp" />
 
     <TextView
         style="@style/Label"
-        android:layout_marginTop="24dp"
+        android:layout_marginTop="12dp"
+        android:labelFor="@id/threshold"
+        android:text="Seuil de la voix (trait blanc) : à gauche, plus sensible" />
+
+    <SeekBar
+        android:id="@+id/threshold"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:max="60"
+        android:paddingHorizontal="0dp" />
+
+    <TextView
+        style="@style/Label"
+        android:layout_marginTop="16dp"
         android:labelFor="@id/out"
-        android:text="Écoute" />
+        android:text="Sortie" />
 
     <FrameLayout
         android:layout_width="match_parent"
@@ -232,32 +300,67 @@
             android:popupBackground="@color/surface" />
     </FrameLayout>
 
-    <TextView
-        style="@style/Label"
-        android:layout_marginTop="24dp"
-        android:labelFor="@id/threshold"
-        android:text="Seuil de la voix (le trait blanc) : à gauche, plus sensible" />
+    <!-- Settings, each with what it does and costs; saved. -->
+    <LinearLayout style="@style/SettingRow">
 
-    <SeekBar
-        android:id="@+id/threshold"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="6dp"
-        android:max="60"
-        android:paddingHorizontal="0dp" />
+        <LinearLayout style="@style/SettingText">
 
-    <View
-        android:layout_width="match_parent"
-        android:layout_height="0dp"
-        android:layout_weight="1" />
+            <TextView
+                style="@style/SettingTitle"
+                android:text="Réduction de bruit" />
 
-    <TextView
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:gravity="center"
-        android:text="Casque filaire conseillé (le Bluetooth ajoute du retard). Sur haut-parleur, coche l’annulation d’écho."
-        android:textColor="@color/idle"
-        android:textSize="12sp" />
+            <TextView
+                style="@style/SettingDetail"
+                android:text="Ventilateur, souffle, rue. +10 ms de latence." />
+        </LinearLayout>
+
+        <Switch
+            android:id="@+id/denoise"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:checked="true"
+            android:contentDescription="Réduction de bruit" />
+    </LinearLayout>
+
+    <LinearLayout style="@style/SettingRow">
+
+        <LinearLayout style="@style/SettingText">
+
+            <TextView
+                style="@style/SettingTitle"
+                android:text="Annulation d’écho" />
+
+            <TextView
+                style="@style/SettingDetail"
+                android:text="Sur haut-parleur seulement. +8 ms de latence." />
+        </LinearLayout>
+
+        <Switch
+            android:id="@+id/unecho"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:contentDescription="Annulation d’écho" />
+    </LinearLayout>
+
+    <LinearLayout style="@style/SettingRow">
+
+        <LinearLayout style="@style/SettingText">
+
+            <TextView
+                style="@style/SettingTitle"
+                android:text="Overlay en jeu" />
+
+            <TextView
+                style="@style/SettingDetail"
+                android:text="Qui parle, par-dessus les autres applis." />
+        </LinearLayout>
+
+        <Switch
+            android:id="@+id/overlay"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:contentDescription="Overlay en jeu" />
+    </LinearLayout>
 </LinearLayout>
 </ScrollView>
 </FrameLayout>

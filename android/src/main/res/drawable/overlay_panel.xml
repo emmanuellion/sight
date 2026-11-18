@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The floating overlay: one dark rounded panel. Opaque here: the whole window is drawn at 80%
+     (see syncOverlay), the most Android allows for touches to reach the game underneath. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android" android:shape="rectangle">
+    <solid android:color="@color/bg" />
+    <corners android:radius="12dp" />
+</shape>

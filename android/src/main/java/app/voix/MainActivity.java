@@ -9,6 +9,8 @@ import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
 import android.graphics.PixelFormat;
+import android.graphics.Rect;
+import android.graphics.Typeface;
 import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
@@ -19,7 +21,10 @@ import android.os.Handler;
 import android.os.Looper;
 import android.provider.Settings;
 import android.text.SpannableStringBuilder;
+import android.text.TextUtils;
+import android.text.method.TransformationMethod;
 import android.text.style.ForegroundColorSpan;
+import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -29,26 +34,32 @@ import android.view.inputmethod.InputMethodManager;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
-import android.widget.CheckBox;
+import android.widget.CompoundButton;
 import android.widget.EditText;
+import android.widget.ImageButton;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.SeekBar;
 import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 public class MainActivity extends Activity {
     private EditText invite, name;
     /** Who is in the call: in the app, and floating over other apps (overlay, while away). */
     private LinearLayout people, overlay;
-    private CheckBox overlayOn, denoise, unecho;
+    private CompoundButton overlayOn, denoise, unecho;
     /** Voix.people() as shown, to rebuild the rows only when it changes. */
     private String shownPeople = "";
     private boolean inFront;
-    private Button paste, join, mute, deafen;
-    private View toggles;
+    private Button paste, join;
+    private ImageButton mute, deafen;
+    private TextView muteLabel, deafenLabel, summary, stateText;
+    /** Before the call (invite, name, join) and during it (players, call buttons). */
+    private View joinBox, callBox, callState, stateDot;
     /** Mic and sound off as shown; the call holds the truth (the notification can mute too). */
     private boolean muted, deafened;
     private TextView status, state;
@@ -79,19 +90,22 @@ public class MainActivity extends Activity {
             String now = Voix.people();
             if (!now.equals(shownPeople)) {
                 shownPeople = now;
-                showPeople(people, now);
-                if (overlay != null) showPeople(overlay, now);
+                showPeople(people, now, false);
+                if (overlay != null) showPeople(overlay, now, true);
             }
             syncOverlay();
             recovered(true);
             recovered(false);
             boolean talking = Voix.talking();
             meter.show(Voix.level(), threshold(), talking);
-            state.setText(muted ? "✕ micro coupé" : talking ? "● voix envoyée" : "○ silence");
+            setIfChanged(state, muted ? "✕ micro coupé" : talking ? "● voix envoyée" : "○ silence");
             state.setTextColor(getColor(muted ? R.color.hangup : talking ? R.color.voice : R.color.muted));
-            int n = Voix.players();
-            if (Voix.reconnecting()) setStatus("Reconnexion…", R.color.muted);
-            else setStatus(n <= 1 ? "Connecté · seul pour l’instant" : "Connecté · " + n + " personnes", R.color.muted);
+            // The server's count: someone unexpected shows up there.
+            int others = Voix.players() - 1;
+            setIfChanged(summary, others <= 0 ? "Personne d’autre pour l’instant"
+                    : others == 1 ? "1 autre personne dans l’appel" : others + " autres personnes dans l’appel");
+            if (Voix.reconnecting()) showCallState("Reconnexion…", R.color.idle);
+            else showCallState("En appel", R.color.voice);
             ui.postDelayed(this, 50);
         }
     };
@@ -114,6 +128,9 @@ public class MainActivity extends Activity {
         super.onCreate(saved);
         setContentView(R.layout.main);
         Voix.init(getApplicationContext());
+        // First: the switches below read their saved state from it.
+        audio = getSystemService(AudioManager.class);
+        prefs = getPreferences(MODE_PRIVATE);
         invite = findViewById(R.id.invite);
         name = findViewById(R.id.name);
         people = findViewById(R.id.people);
@@ -128,16 +145,22 @@ public class MainActivity extends Activity {
         join = findViewById(R.id.join);
         mute = findViewById(R.id.mute);
         deafen = findViewById(R.id.deafen);
-        toggles = findViewById(R.id.toggles);
+        muteLabel = findViewById(R.id.mute_label);
+        deafenLabel = findViewById(R.id.deafen_label);
+        summary = findViewById(R.id.summary);
+        joinBox = findViewById(R.id.join_box);
+        callBox = findViewById(R.id.call_box);
+        callState = findViewById(R.id.call_state);
+        stateDot = findViewById(R.id.state_dot);
+        stateText = findViewById(R.id.state_text);
         status = findViewById(R.id.status);
         state = findViewById(R.id.state);
         meter = findViewById(R.id.meter);
         seek = findViewById(R.id.threshold);
         micList = findViewById(R.id.mic);
         outList = findViewById(R.id.out);
-        audio = getSystemService(AudioManager.class);
-        prefs = getPreferences(MODE_PRIVATE);
 
+        invite.setTransformationMethod(HIDE_KEY);
         invite.setText(prefs.getString("invite", ""));
         name.setText(prefs.getString("name", ""));
         overlayOn.setChecked(prefs.getBoolean("overlay", false));
@@ -173,9 +196,10 @@ public class MainActivity extends Activity {
         });
         invite.setImeOptions(EditorInfo.IME_ACTION_GO);
         invite.setOnEditorActionListener((v, action, e) -> join.performClick());
+        findViewById(R.id.hang_up).setOnClickListener(v -> hangUp());
         join.setOnClickListener(v -> {
-            if (connected) hangUp();
-            else if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) connect();
+            if (connected) return;
+            if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) connect();
             else if (Build.VERSION.SDK_INT >= 33) {
                 // The notification of a running call needs its own permission since Android 13.
                 requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO, Manifest.permission.POST_NOTIFICATIONS}, 1);
@@ -326,7 +350,9 @@ public class MainActivity extends Activity {
         setEditable(false);
         join.setEnabled(false);
         join.setAlpha(0.5f);
-        setStatus("Connexion…", R.color.muted);
+        join.setText("Connexion…");
+        showCallState("Connexion…", R.color.idle);
+        setStatus("", R.color.muted);
         float t = threshold();
         int m = mic, o = out;
         route(m);
@@ -338,11 +364,13 @@ public class MainActivity extends Activity {
             ui.post(() -> {
                 join.setEnabled(true);
                 join.setAlpha(1f);
+                join.setText("Rejoindre");
                 if (isDestroyed()) {
                     Voix.stop();
                     CallService.stop(this);
                 } else if (!err.isEmpty()) {
                     CallService.stop(this);
+                    callState.setVisibility(View.GONE);
                     route(-1);
                     setEditable(true);
                     setStatus(err, R.color.hangup);
@@ -354,8 +382,8 @@ public class MainActivity extends Activity {
                     if (mic != m) use(true, mic, true);
                     if (out != o) use(false, out, true);
                     CallService.refresh(this); // its buttons, now that the call is up
-                    setJoin("Raccrocher", R.color.hangup, R.color.text);
-                    toggles.setVisibility(View.VISIBLE);
+                    joinBox.setVisibility(View.GONE);
+                    callBox.setVisibility(View.VISIBLE);
                     ui.post(poll);
                 }
             });
@@ -371,9 +399,10 @@ public class MainActivity extends Activity {
         people.removeAllViews();
         syncOverlay();
         showOff(false, false);
-        toggles.setVisibility(View.GONE);
+        callBox.setVisibility(View.GONE);
+        callState.setVisibility(View.GONE);
+        joinBox.setVisibility(View.VISIBLE);
         ui.removeCallbacks(poll);
-        setJoin("Rejoindre", R.color.voice, R.color.bg);
         setEditable(true);
         setStatus("", R.color.muted);
         state.setText("○ silence");
@@ -395,10 +424,35 @@ public class MainActivity extends Activity {
         super.onDestroy();
     }
 
-    private void setJoin(String text, int color, int textColor) {
-        join.setText(text);
-        join.setBackgroundTintList(ColorStateList.valueOf(getColor(color)));
-        join.setTextColor(getColor(textColor));
+    /**
+     * Shows the invite's address, never its key: it is the call's secret, and screens get shared
+     * and streamed. Same length as the text, as Android requires (one dot per hidden character).
+     */
+    private static final TransformationMethod HIDE_KEY = new TransformationMethod() {
+        @Override
+        public CharSequence getTransformation(CharSequence source, View view) {
+            String s = source.toString();
+            int slash = s.lastIndexOf('/');
+            if (slash < 0) return source;
+            char[] dots = new char[s.length() - slash - 1];
+            Arrays.fill(dots, '•');
+            return s.substring(0, slash + 1) + new String(dots);
+        }
+
+        @Override
+        public void onFocusChanged(View view, CharSequence source, boolean focused, int direction, Rect previous) {}
+    };
+
+    /** The header's dot and words: Connexion…, En appel, Reconnexion…. */
+    private void showCallState(String text, int color) {
+        callState.setVisibility(View.VISIBLE);
+        stateDot.setBackgroundTintList(ColorStateList.valueOf(getColor(color)));
+        setIfChanged(stateText, text);
+    }
+
+    /** Polled every 50 ms: setting the same text again would relayout the screen each time. */
+    private static void setIfChanged(TextView v, String text) {
+        if (!text.contentEquals(v.getText())) v.setText(text);
     }
 
     /** Saves the mic processing switches and applies them to the call (no call: nothing to do). */
@@ -413,38 +467,77 @@ public class MainActivity extends Activity {
         if (mic == muted && sound == deafened) return;
         muted = mic;
         deafened = sound;
-        mute.setText(mic ? "Rétablir le micro" : "Couper le micro");
-        deafen.setText(sound ? "Rétablir le son" : "Couper le son");
+        mute.setImageResource(mic ? R.drawable.ic_mic_off : R.drawable.ic_mic);
+        deafen.setImageResource(sound ? R.drawable.ic_headphones_off : R.drawable.ic_headphones);
         mute.setBackgroundTintList(ColorStateList.valueOf(getColor(mic ? R.color.hangup : R.color.surface)));
         deafen.setBackgroundTintList(ColorStateList.valueOf(getColor(sound ? R.color.hangup : R.color.surface)));
+        mute.setContentDescription(mic ? "Rétablir le micro" : "Couper le micro");
+        deafen.setContentDescription(sound ? "Rétablir le son" : "Couper le son");
+        muteLabel.setText(mic ? "Micro coupé" : "Micro");
+        deafenLabel.setText(sound ? "Son coupé" : "Son");
     }
 
-    /** One row per player (see Voix.people): green while talking, red marks when muted or deaf. */
-    private void showPeople(LinearLayout box, String list) {
+    /**
+     * One row per player (see Voix.people): their initial in a disc, ringed in green while they
+     * talk, their name, red icons when muted or deaf. `small`: the overlay's rows.
+     */
+    private void showPeople(LinearLayout box, String list, boolean small) {
         box.removeAllViews();
         if (list.isEmpty()) return;
+        int disc = dp(small ? 24 : 36);
         for (String line : list.split("\n")) {
             boolean talking = line.charAt(0) == '1';
-            String who = line.substring(4);
-            SpannableStringBuilder text = new SpannableStringBuilder(who.isEmpty() ? "…" : who);
-            if (line.charAt(3) == '1') text.append(" (toi)");
-            int marks = text.length();
-            if (line.charAt(1) == '1') text.append("  ✕ micro");
-            if (line.charAt(2) == '1') text.append("  ✕ son");
-            if (text.length() > marks) {
-                text.setSpan(new ForegroundColorSpan(getColor(R.color.hangup)), marks, text.length(), SpannableStringBuilder.SPAN_EXCLUSIVE_EXCLUSIVE);
+            String who = line.length() > 4 ? line.substring(4) : "…";
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+
+            TextView avatar = new TextView(this);
+            avatar.setText(who.substring(0, who.offsetByCodePoints(0, 1)).toUpperCase());
+            avatar.setGravity(Gravity.CENTER);
+            avatar.setTextColor(getColor(R.color.text));
+            avatar.setTextSize(TypedValue.COMPLEX_UNIT_PX, disc * 0.42f);
+            avatar.setTypeface(Typeface.DEFAULT_BOLD);
+            avatar.setBackgroundResource(talking ? R.drawable.avatar_talking : R.drawable.avatar);
+            avatar.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+            row.addView(avatar, new LinearLayout.LayoutParams(disc, disc));
+
+            SpannableStringBuilder text = new SpannableStringBuilder(who);
+            if (line.charAt(3) == '1') {
+                int at = text.length();
+                text.append(" (toi)");
+                text.setSpan(new ForegroundColorSpan(getColor(R.color.muted)), at, text.length(), SpannableStringBuilder.SPAN_EXCLUSIVE_EXCLUSIVE);
             }
-            TextView row = new TextView(this);
-            row.setText(text);
-            row.setTextSize(15);
-            row.setSingleLine(true);
-            row.setTextColor(getColor(talking ? R.color.voice : R.color.text));
-            row.setBackgroundResource(talking ? R.drawable.row_talking : R.drawable.row);
-            row.setPadding(dp(12), dp(6), dp(12), dp(6));
-            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            lp.topMargin = dp(4);
-            box.addView(row, lp);
+            TextView label = new TextView(this);
+            label.setText(text);
+            // The ring is only visual: screen readers hear it.
+            label.setContentDescription(talking ? text + ", parle" : text);
+            label.setSingleLine(true);
+            label.setEllipsize(TextUtils.TruncateAt.END);
+            label.setTextSize(small ? 13 : 15);
+            // In the overlay the talker's name also brightens: easier to spot over a game.
+            label.setTextColor(getColor(small && !talking ? R.color.muted : R.color.text));
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+            lp.setMarginStart(dp(small ? 8 : 12));
+            row.addView(label, lp);
+
+            if (line.charAt(1) == '1') row.addView(mark(R.drawable.ic_mic_off, "micro coupé", small));
+            if (line.charAt(2) == '1') row.addView(mark(R.drawable.ic_headphones_off, "son coupé", small));
+            box.addView(row, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(small ? 30 : 48)));
         }
+    }
+
+    /** A red icon at the end of a player's row. */
+    private ImageView mark(int icon, String meaning, boolean small) {
+        ImageView v = new ImageView(this);
+        v.setImageResource(icon);
+        v.setImageTintList(ColorStateList.valueOf(getColor(R.color.hangup)));
+        v.setContentDescription(meaning);
+        int size = dp(small ? 14 : 18);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(size, size);
+        lp.setMarginStart(dp(6));
+        v.setLayoutParams(lp);
+        return v;
     }
 
     /**
@@ -457,6 +550,8 @@ public class MainActivity extends Activity {
         if (want && overlay == null) {
             overlay = new LinearLayout(this);
             overlay.setOrientation(LinearLayout.VERTICAL);
+            overlay.setBackgroundResource(R.drawable.overlay_panel);
+            overlay.setPadding(dp(6), dp(6), dp(6), dp(6));
             WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
                     dp(200), ViewGroup.LayoutParams.WRAP_CONTENT,
                     WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
@@ -468,7 +563,7 @@ public class MainActivity extends Activity {
             // Android 12+ blocks touches under another app's window unless it is at most 80% opaque.
             lp.alpha = 0.8f;
             wm.addView(overlay, lp);
-            showPeople(overlay, shownPeople);
+            showPeople(overlay, shownPeople, true);
         } else if (!want && overlay != null) {
             wm.removeView(overlay);
             overlay = null;

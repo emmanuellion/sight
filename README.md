@@ -93,12 +93,13 @@ cargo run --release --bin client -- <invitation>
    (casque débranché, pilote planté), voix passe tout seul sur celui du système, sinon sur le
    suivant qui marche, et l'affiche. Partout, y compris dans la version terminal.
 
-Pendant l'appel, la liste des joueurs s'affiche : le nom de celui qui parle s'allume en vert, et
-« ✕ micro » ou « ✕ son » signalent qui a coupé quoi. **Couper le micro** et **Couper le son** (en
-rouge quand ils sont actifs) se trouvent sous **Raccrocher**. Micro coupé, rien ne part, mais la barre continue de bouger
-pour montrer que le micro marche. Les deux se réinitialisent au raccrochage.
+Pendant l'appel, la liste des joueurs s'affiche : l'initiale de celui qui parle est entourée de
+vert, et un micro ou un casque barré en rouge signale qui a coupé quoi. Trois boutons ronds en bas :
+**Micro**, **Son** et **Raccrocher** (rouges quand ils coupent).
+Micro coupé, rien ne part, mais la barre continue de bouger pour montrer que le micro marche. Les
+deux se réinitialisent au raccrochage.
 
-Près du réglage du micro, deux réglages retenus : **Réduction de bruit** (+10 ms, activée) et
+Dans la partie Audio, deux réglages retenus : **Réduction de bruit** (+10 ms, activée) et
 **Annulation d'écho** (+8 ms, à cocher seulement sans casque). Pour la latence la plus basse,
 décochez les deux.
 
@@ -118,9 +119,9 @@ l'appli raccroche.
 Comme celui de Discord : une petite liste des joueurs en haut à gauche de l'écran, au premier plan,
 où le nom de celui qui parle s'allume en vert.
 
-- **PC et Mac** : affiché pendant les appels, sauf si vous le masquez (lien sous la liste des
-  joueurs, choix retenu). Il ne prend jamais le clavier ni la souris au jeu.
-- **Android** : cocher « Afficher qui parle par-dessus les autres applis », puis autoriser voix
+- **PC et Mac** : affiché pendant les appels, sauf si vous coupez **Overlay en jeu** dans la
+  partie Audio (choix retenu). Il ne prend jamais le clavier ni la souris au jeu.
+- **Android** : activer **Overlay en jeu** dans la partie Audio, puis autoriser voix
   dans le réglage qu'Android ouvre. La liste flotte au-dessus du jeu dès que vous quittez l'appli, et
   laisse passer les touches.
 
