@@ -12,6 +12,13 @@ use gpui::{
 use std::{borrow::Cow, path::PathBuf, time::Duration};
 use voix::{NAME_MAX, Person, Session, clean_name, default_device, level_pos, parse_invite};
 
+/// Intel Macs: the Swift bridges of ScreenCaptureKit ask for libswiftCompatibility56, which
+/// macOS 27's developer tools only ship for ARM. It only patches Swift runtimes older than macOS
+/// 12.3, the oldest the app runs on: the symbol that pulls it in is enough.
+#[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+#[unsafe(export_name = "_swift_FORCE_LOAD_$_swiftCompatibility56")]
+pub static SWIFT_COMPATIBILITY_56: u8 = 0;
+
 mod video;
 use video::{FPS, SIZES, Sending, SharePanel, Stage, choice, share_quality};
 use voix::video::{Kind, Quality};

@@ -253,6 +253,11 @@ cargo run --release --example latence                     # mesure de latence (L
 **Publier une version** : pousser un tag `v*` (par exemple `git tag v0.5.0 && git push origin v0.5.0`).
 La CI compile et publie les 5 fichiers de la release.
 
+**Ou sans GitHub Actions**, depuis un Mac avec `rustup` (`brew install rustup`) et Docker : pousser
+le tag, puis `release/build.sh v0.8.0`. Les dmg sont compilés sur le Mac, l'exe Windows et l'APK
+dans Docker (`release/Dockerfile`), puis les 5 fichiers sont publiés avec `gh`. Ajouter
+`--no-publish` pour seulement les compiler dans `dist/<tag>/`.
+
 <details>
 <summary><b>Compiler l'appli Android à la main</b></summary>
 
