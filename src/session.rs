@@ -245,7 +245,7 @@ impl Session {
         })?;
         voice_priority(&sock);
 
-        let first_peers = join(&sock, server, &auth, Duration::from_secs(5))
+        let first_peers = join(&sock, server, &auth, &name, Duration::from_secs(5))
             .ok_or("invitation invalide ou serveur injoignable")?;
         sock.set_read_timeout(Some(RECV_TIMEOUT))?;
         let rx = sock.try_clone()?;
@@ -680,7 +680,7 @@ fn receive(rx: UdpSocket, sh: &Shared, auth: &Key, mix: &Speakers) {
         if last_peers.elapsed() > MEMBER_TIMEOUT {
             sh.peers.lock().unwrap().clear();
             sh.reconnecting.store(true, Relaxed);
-            let rejoined = join(&rx, sh.server, auth, REJOIN_FOR);
+            let rejoined = join(&rx, sh.server, auth, &sh.name, REJOIN_FOR);
             sh.reconnecting.store(false, Relaxed);
             let Some(p) = rejoined else {
                 sh.lost.store(true, Relaxed);
@@ -1538,7 +1538,7 @@ fn call_survives_a_network_drop_but_not_a_revoked_invite() {
     assert!(sh.peers.lock().unwrap().is_empty());
     assert!(sh.reconnecting.load(Relaxed));
     server.send_to(&[CHALLENGE; 33], client).unwrap();
-    wait_for(65); // JOIN
+    wait_for(65 + "Moi".len()); // JOIN
     let members = HashMap::from([(peer, Instant::now()), (client, Instant::now())]);
     send_peers(&server, &auth, &members, client);
     while sh.peers.lock().unwrap().is_empty() {

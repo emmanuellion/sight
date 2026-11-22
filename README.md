@@ -230,6 +230,11 @@ sudo ufw allow 4000/udp
 # 5. Créer une invitation
 sudo install -m 755 voix-invite /usr/local/bin/
 sudo voix-invite
+
+# 6. (Facultatif) Annoncer sur Discord chaque joueur qui rejoint : ajouter dans [Service]
+#    Environment=VOIX_WEBHOOK=https://discord.com/api/webhooks/…
+sudo apt install -y curl
+sudo systemctl edit voix && sudo systemctl restart voix
 ```
 
 | Commande | Effet |

@@ -187,11 +187,13 @@ pub fn parse_peers(auth: &Key, pkt: &[u8]) -> Option<Vec<SocketAddr>> {
         .collect()
 }
 
-/// Handshake: HELLO → CHALLENGE(cookie) → JOIN(cookie, mac) → PEERS. None = wrong invite or unreachable server.
+/// Handshake: HELLO → CHALLENGE(cookie) → JOIN(cookie, mac, name) → PEERS. None = wrong invite or
+/// unreachable server. `name` goes to the server in clear (for its join announcement).
 pub fn join(
     sock: &UdpSocket,
     server: SocketAddr,
     auth: &Key,
+    name: &str,
     timeout: Duration,
 ) -> Option<Vec<SocketAddr>> {
     sock.set_read_timeout(Some(Duration::from_millis(300)))
@@ -204,7 +206,8 @@ pub fn join(
             Ok((n, from)) if from == server && n == 33 && buf[0] == CHALLENGE => {
                 let mut pkt = vec![JOIN];
                 pkt.extend_from_slice(&buf[1..33]);
-                pkt.extend_from_slice(mac(auth, &buf[1..33]).as_bytes());
+                pkt.extend_from_slice(mac(auth, &[&buf[1..33], name.as_bytes()].concat()).as_bytes());
+                pkt.extend_from_slice(name.as_bytes());
                 sock.send_to(&pkt, server).ok()?;
             }
             Ok((n, from)) if from == server => {
@@ -223,7 +226,8 @@ pub fn join(
 
 /// Serveur : admet les invités, leur donne les adresses des autres pour le pair-à-pair,
 /// et relaie la voix (chiffrée, illisible pour lui) en secours quand le direct ne passe pas.
-pub fn serve(sock: UdpSocket, auth: Key) {
+/// `on_join(name, connected)` runs for each newcomer.
+pub fn serve(sock: UdpSocket, auth: Key, mut on_join: impl FnMut(&str, usize)) {
     // Stateless cookies: proves the joiner owns its source address before we do any work for it.
     let cookie_key: Key = random();
     let cookie = |a: SocketAddr| mac(&cookie_key, a.to_string().as_bytes());
@@ -252,12 +256,19 @@ pub fn serve(sock: UdpSocket, auth: Key) {
                 reply.extend_from_slice(cookie(from).as_bytes());
                 let _ = sock.send_to(&reply, from);
             }
-            JOIN if n == 65
+            // Clients older than the name send exactly 65 bytes: same MAC with an empty name.
+            JOIN if n >= 65
                 && tag_ok(cookie(from), &pkt[1..33])
-                && tag_ok(mac(&auth, &pkt[1..33]), &pkt[33..]) =>
+                && tag_ok(mac(&auth, &[&pkt[1..33], &pkt[65..]].concat()), &pkt[33..65]) =>
             {
                 if !member {
-                    println!("+ {from} ({} connectés)", members.len() + 1);
+                    let name = std::str::from_utf8(&pkt[65..])
+                        .ok()
+                        .and_then(clean_name)
+                        .unwrap_or_else(|| "Quelqu'un".into());
+                    // Name before the address: voix-invite greps the line ending in an invite.
+                    println!("+ {name} {from} ({} connectés)", members.len() + 1);
+                    on_join(&name, members.len() + 1);
                 }
                 members.insert(from, Instant::now());
                 send_peers(&sock, &auth, &members, from);
@@ -369,21 +380,26 @@ mod tests {
         let (auth, _) = derive(&secret);
         let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = srv.local_addr().unwrap();
-        std::thread::spawn(move || serve(srv, auth));
+        let (tx, joined) = std::sync::mpsc::channel();
+        std::thread::spawn(move || serve(srv, auth, move |n, c| tx.send((n.to_string(), c)).unwrap()));
         let sock = || UdpSocket::bind("127.0.0.1:0").unwrap();
         let t = Duration::from_secs(2);
 
         let (a, b, intruder) = (sock(), sock(), sock());
         intruder.send_to(&[], addr).unwrap(); // must not crash the server
-        assert_eq!(join(&a, addr, &auth, t), Some(vec![]));
+        assert_eq!(join(&a, addr, &auth, "Léa", t), Some(vec![]));
+        assert_eq!(joined.recv().unwrap(), ("Léa".into(), 1));
+        // No name: what an older client sends.
         assert_eq!(
-            join(&b, addr, &auth, t),
+            join(&b, addr, &auth, "", t),
             Some(vec![a.local_addr().unwrap()])
         );
+        assert_eq!(joined.recv().unwrap(), ("Quelqu'un".into(), 2));
         assert_eq!(
-            join(&intruder, addr, &random(), Duration::from_millis(700)),
+            join(&intruder, addr, &random(), "Intrus", Duration::from_millis(700)),
             None
         );
+        assert!(joined.try_recv().is_err());
 
         intruder.send_to(&[VOICE, 1], addr).unwrap();
         a.send_to(&[VOICE, 2], addr).unwrap();
