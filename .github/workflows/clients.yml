@@ -89,16 +89,7 @@ jobs:
       - run: cargo install cargo-ndk --locked
       # ANDROID_NDK_LATEST_HOME comes from the runner's shell env: `${{ env.* }}` does not see it.
       - run: ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME cargo ndk -P 26 -t arm64-v8a -t x86_64 --link-libcxx-shared -o android/src/main/jniLibs build --release -p voix-android
-      # Signed with the same key as release/build.sh, so an APK installs over the previous one:
-      # the secret ANDROID_DEBUG_KEYSTORE is `base64 < ~/.android/debug.keystore` from the Mac.
-      # Without it, a new key each run (players uninstall before updating).
-      - env:
-          KEYSTORE: ${{ secrets.ANDROID_DEBUG_KEYSTORE }}
-        run: |
-          if [ -n "$KEYSTORE" ]; then
-            mkdir -p ~/.android
-            echo "$KEYSTORE" | base64 -d > ~/.android/debug.keystore
-          fi
+      # Signed with android/voix.keystore, like every build: installs over the previous APK.
       - run: |
           cd android
           bash gradlew assembleRelease  # no exec bit needed on a Windows-made checkout

@@ -22,14 +22,10 @@ sh release/mac.sh
 mv voix.dmg voix-terminal.dmg "$out/"
 
 # Windows and Android, in Docker. Downloads and build caches kept in volumes between releases.
-# ~/.android holds the key the APK is signed with (Gradle makes it the first time): the same
-# key at every release, so a new APK installs over the old one. Lose it and every player has
-# to uninstall once: keep a copy of ~/.android/debug.keystore.
-mkdir -p "$HOME/.android"
+# The APK is signed with android/voix.keystore (see android/build.gradle).
 docker build --platform linux/amd64 -t voix-release release
 docker run --rm --platform linux/amd64 \
   -v "$PWD":/src -w /src -e VOIX_VERSION \
-  -v "$HOME/.android":/root/.android \
   -v voix-release-cargo:/usr/local/cargo/registry \
   -v voix-release-target:/target -e CARGO_TARGET_DIR=/target \
   -v voix-release-cache:/cache \

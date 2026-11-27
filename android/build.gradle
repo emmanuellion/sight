@@ -13,12 +13,25 @@ android {
         versionCode = 1
         versionName = '1.0'
     }
+    // The key every APK is signed with, in the repo (private): the same on every machine and in
+    // the CI, so a new APK always installs over the previous one. Anyone with the repo can sign
+    // an update with it.
+    signingConfigs {
+        voix {
+            storeFile = file('voix.keystore')
+            storePassword = 'android'
+            keyAlias = 'androiddebugkey'
+            keyPassword = 'android'
+        }
+    }
     buildTypes {
+        debug {
+            signingConfig = signingConfigs.voix
+        }
         // Releases are not "debuggable": over USB, a debuggable app's files (the invite, the
-        // call's key) can be read with `adb run-as`. Signed with the debug key all the same, the
-        // one release/build.sh keeps in ~/.android: an APK still installs over the previous one.
+        // call's key) can be read with `adb run-as`.
         release {
-            signingConfig = signingConfigs.debug
+            signingConfig = signingConfigs.voix
         }
     }
 }
