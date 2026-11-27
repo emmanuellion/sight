@@ -156,6 +156,14 @@ PC, Mac et Android.
   clic en agrandit une. Arrêter le partage depuis le système (barre des menus du Mac) éteint aussi
   le bouton. **Android** : une grille dans l'appli, un toucher affiche
   une vidéo en plein écran.
+- Deux modes, choisis tout seuls. Sans vidéo dans l'appel : **performance**, la voix passe le
+  plus vite possible. Dès qu'une caméra ou un écran est partagé : **qualité**, les images
+  s'affichent à un rythme régulier même si le réseau hoquette (environ 60 ms de mise en
+  mémoire), et la voix de celui qui partage attend d'autant pour rester synchro avec son image.
+  Quand la vidéo s'arrête, la voix rattrape son retard sans coupure.
+- Réseau qui faiblit (images perdues, connexion qui sature) : la vidéo envoyée baisse d'un cran
+  (taille et débit), jusqu'à trois fois, en gardant le même nombre d'images par seconde. Elle
+  remonte d'un cran après 10 s sans problème.
 - La vidéo et le son de l'écran passent par le serveur, chiffrés comme la voix : chacun n'envoie
   son image qu'une fois. Le son d'un écran partagé s'entend aussi dans la version terminal.
 - Autorisations demandées la première fois : caméra et enregistrement de l'écran (Mac) ; caméra,

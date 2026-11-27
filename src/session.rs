@@ -777,10 +777,6 @@ impl Shared {
         }
     }
 
-    /// Nothing from them for MEMBER_TIMEOUT: they left, their row goes. Their decoders stay
-    /// (idle, about 40 KB each, until hang-up): they hold the numbers already played, so a
-    /// recording of their packets sent again later is still refused, and someone back from a
-    /// network drop (same id) goes on where they were.
     /// `[CHAT, epoch, index, message]` from the server: taken if it is the next one we miss.
     /// Answers ours too, so we stop sending it again.
     fn chat_heard(&self, pkt: &mut [u8]) {
@@ -835,6 +831,10 @@ impl Shared {
         });
     }
 
+    /// Nothing from them for MEMBER_TIMEOUT: they left, their row goes. Their decoders stay
+    /// (idle, about 40 KB each, until hang-up): they hold the numbers already played, so a
+    /// recording of their packets sent again later is still refused, and someone back from a
+    /// network drop (same id) goes on where they were.
     fn forget_departed(&self) {
         let mut members = self.members.lock().unwrap();
         let before = members.len();
@@ -1018,6 +1018,9 @@ fn receive(rx: UdpSocket, sh: &Shared, auth: &Key, mix: &Speakers) {
                 e.insert(sp)
             }
         };
+        // With their video on, their sound waits for it (quality mode); without, none (performance).
+        #[cfg(feature = "video")]
+        sp.set_floor(sh.video.voice_delay(id));
         match track {
             Track::Voice => push_voice(sp, seq, sound),
             Track::Screen => sp.push(seq, sound),

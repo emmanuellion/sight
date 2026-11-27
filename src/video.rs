@@ -67,6 +67,126 @@ impl Quality {
     }
 }
 
+/// Share of the chosen bitrate a sender steps down to as its network worsens. The frame rate
+/// stays (a smooth image first); the size shrinks with the bitrate, so each image stays as sharp.
+pub const LEVELS: [f32; 4] = [1.0, 0.6, 0.35, 0.2];
+/// Requests for a complete image this close together are one loss (each viewer asks).
+const LOSS_MERGE: Duration = Duration::from_secs(1);
+/// Two losses this close: step down.
+const LOSS_WINDOW: Duration = Duration::from_secs(5);
+/// Round trip to the server this far above its best (ms): our upload is filling up, step down.
+const RTT_RISE: u32 = 150;
+/// Within this of its best (ms), the round trip counts as clean.
+const RTT_CALM: u32 = 50;
+/// Between two steps down: one bad moment costs one step, a lasting one all of them in turn.
+const STEP_DOWN_GAP: Duration = Duration::from_secs(3);
+/// Clean this long: one step back up.
+const STEP_UP_AFTER: Duration = Duration::from_secs(10);
+/// The best round trip is the best of the last 30 to 60 s: a new network (Wi-Fi to 4G) with a
+/// longer one becomes the reference instead of keeping the video low for good.
+const RTT_MEMORY: Duration = Duration::from_secs(30);
+
+/// Picks the sending level (LEVELS) from what the network tells the sender: viewers losing
+/// images (they ask for a complete one), and our round trip to the server growing (a queue on
+/// the way). Down at once, up slowly, so the quality does not swing back and forth.
+pub struct Adapt {
+    pub level: usize,
+    /// Best round trip of the current and the previous RTT_MEMORY, and when the current began.
+    best: [Option<u32>; 2],
+    best_since: Instant,
+    last_loss: Option<Instant>,
+    changed: Instant,
+    clean_since: Instant,
+}
+
+impl Adapt {
+    pub fn new(now: Instant) -> Adapt {
+        Adapt {
+            level: 0,
+            best: [None; 2],
+            best_since: now,
+            last_loss: None,
+            changed: now,
+            clean_since: now,
+        }
+    }
+
+    /// `losses`: requests for a complete image since the last call; `rtt`: our round trip to
+    /// the server in ms, if measured. The new level when it changes.
+    pub fn update(&mut self, now: Instant, losses: u32, rtt: Option<u32>) -> Option<usize> {
+        if now - self.best_since >= RTT_MEMORY {
+            self.best = [None, self.best[0]];
+            self.best_since = now;
+        }
+        if let Some(r) = rtt {
+            self.best[0] = Some(self.best[0].map_or(r, |b| b.min(r)));
+        }
+        let best = self.best.into_iter().flatten().min();
+        let above = |margin: u32| rtt.zip(best).is_some_and(|(r, b)| r > b + margin);
+        let mut bad = above(RTT_RISE);
+        if losses > 0 {
+            if self.last_loss.is_none_or(|t| now - t >= LOSS_MERGE) {
+                bad |= self.last_loss.is_some_and(|t| now - t < LOSS_WINDOW);
+                self.last_loss = Some(now);
+            }
+            self.clean_since = now;
+        }
+        if above(RTT_CALM) {
+            self.clean_since = now;
+        }
+        let step = if bad && self.level + 1 < LEVELS.len() && now - self.changed >= STEP_DOWN_GAP {
+            self.level + 1
+        } else if self.level > 0 && now - self.clean_since >= STEP_UP_AFTER && now - self.changed >= STEP_UP_AFTER {
+            self.level - 1
+        } else {
+            return None;
+        };
+        self.level = step;
+        self.changed = now;
+        Some(step)
+    }
+}
+
+/// How long a received image waits before it shows: images that arrive unevenly (the network,
+/// a big image cut into many packets) still show at an even pace. Only with video in the call:
+/// without, nothing waits (the voice alone, as fast as it goes).
+pub const VIDEO_HOLD: Duration = Duration::from_millis(60);
+/// Per image, how much the hold moves back towards VIDEO_HOLD: unnoticeable, a few ms.
+const HOLD_DRIFT: Duration = Duration::from_millis(2);
+
+/// Spaces one video's images evenly: each shows one usual interval after the previous one,
+/// about VIDEO_HOLD after it was ready, never before. One late by more than the hold shows
+/// when it comes, and the hold builds up again over the next images.
+#[derive(Default)]
+pub struct Pacer {
+    gap: Option<Duration>,
+    ready: Option<Instant>,
+    shown: Option<Instant>,
+}
+
+impl Pacer {
+    /// When to show an image decoded at `ready`.
+    pub fn show_at(&mut self, ready: Instant) -> Instant {
+        if let Some(prev) = self.ready {
+            let d = (ready - prev).min(Duration::from_millis(500)); // a pause is not an interval
+            self.gap = Some(self.gap.map_or(d, |g| (g * 15 + d) / 16));
+        }
+        self.ready = Some(ready);
+        let mut show = match (self.shown, self.gap) {
+            (Some(s), Some(g)) => (s + g).max(ready),
+            _ => ready + VIDEO_HOLD,
+        };
+        let held = show - ready;
+        if held < VIDEO_HOLD {
+            show += (VIDEO_HOLD - held).min(HOLD_DRIFT);
+        } else if held > VIDEO_HOLD * 2 {
+            show -= HOLD_DRIFT;
+        }
+        self.shown = Some(show);
+        show
+    }
+}
+
 /// What a sender sees of its own video, as sent: the latest picture, refreshed by the capture.
 pub type Preview = std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<Picture>>>>;
 
@@ -89,6 +209,8 @@ fn next_seq() -> u64 {
 pub struct Encoder {
     h264: H264,
     kind: Kind,
+    /// As chosen, and as sent now (smaller on a bad network, see `set_level`).
+    chosen: Quality,
     quality: Quality,
     frame: u32,
     next_at: Instant,
@@ -104,19 +226,10 @@ pub struct Encoder {
 
 impl Encoder {
     pub fn new(kind: Kind, quality: Quality) -> Result<Encoder, openh264::Error> {
-        let config = EncoderConfig::new()
-            .bitrate(BitRate::from_bps(quality.bitrate()))
-            .max_frame_rate(FrameRate::from_hz(quality.fps as f32))
-            .usage_type(match kind {
-                Kind::Camera => UsageType::CameraVideoRealTime,
-                Kind::Screen => UsageType::ScreenContentRealTime,
-            })
-            // Camera-only tools: OpenH264 turns them off for screens, with a warning.
-            .adaptive_quantization(kind == Kind::Camera)
-            .background_detection(kind == Kind::Camera);
         Ok(Encoder {
-            h264: H264::with_api_config(OpenH264API::from_source(), config)?,
+            h264: h264(kind, quality, quality.bitrate())?,
             kind,
+            chosen: quality,
             quality,
             frame: 0,
             next_at: Instant::now(),
@@ -127,6 +240,29 @@ impl Encoder {
             key_wanted: true,
             last_key: Instant::now(),
         })
+    }
+
+    /// Sends at LEVELS[level] of the chosen bitrate, the size shrunk alike, the frame rate kept.
+    /// The next image is a complete one: the new size starts from it.
+    pub fn set_level(&mut self, level: usize) -> Result<(), openh264::Error> {
+        let share = LEVELS[level.min(LEVELS.len() - 1)];
+        let side = |x: u32| ((x as f32 * share.sqrt()) as u32 & !1).max(2);
+        let q = Quality {
+            width: side(self.chosen.width),
+            height: side(self.chosen.height),
+            ..self.chosen
+        };
+        // Not Quality::bitrate's own floor: a camera must be able to go below it.
+        let bps = ((self.chosen.bitrate() as f32 * share) as u32).max(100_000);
+        self.h264 = h264(self.kind, q, bps)?;
+        self.quality = q;
+        self.key_wanted = true;
+        Ok(())
+    }
+
+    /// The size and frame rate sent now.
+    pub fn quality(&self) -> Quality {
+        self.quality
     }
 
     /// A viewer lost a piece, or just arrived: the next image is complete on its own. At most
@@ -180,6 +316,20 @@ impl Encoder {
         self.frame = self.frame.wrapping_add(1);
         true
     }
+}
+
+fn h264(kind: Kind, q: Quality, bps: u32) -> Result<H264, openh264::Error> {
+    let config = EncoderConfig::new()
+        .bitrate(BitRate::from_bps(bps))
+        .max_frame_rate(FrameRate::from_hz(q.fps as f32))
+        .usage_type(match kind {
+            Kind::Camera => UsageType::CameraVideoRealTime,
+            Kind::Screen => UsageType::ScreenContentRealTime,
+        })
+        // Camera-only tools: OpenH264 turns them off for screens, with a warning.
+        .adaptive_quantization(kind == Kind::Camera)
+        .background_detection(kind == Kind::Camera);
+    H264::with_api_config(OpenH264API::from_source(), config)
 }
 
 impl Encoder {
@@ -497,6 +647,61 @@ mod tests {
         enc.want_keyframe();
         let next = send(&mut enc, 1);
         assert_eq!(feed(&mut asm, &next[0]), (1, 0));
+    }
+
+    /// Down a step on two losses close together or a growing round trip (at most every 3 s),
+    /// back up a step after 10 s clean. One loss alone (a viewer joining) changes nothing.
+    #[test]
+    fn quality_follows_the_network() {
+        let t0 = Instant::now();
+        let at = |s: u64| t0 + Duration::from_secs(s);
+        let mut a = Adapt::new(t0);
+        assert_eq!(a.update(t0, 0, Some(40)), None);
+        assert_eq!(a.update(at(1), 1, Some(40)), None);
+        assert_eq!(a.update(at(3), 2, Some(40)), Some(1));
+        assert_eq!(a.update(at(4), 0, Some(300)), None); // too soon after the last step
+        assert_eq!(a.update(at(6), 0, Some(300)), Some(2)); // the upload is filling up
+        assert_eq!(a.update(at(10), 0, Some(45)), None);
+        assert_eq!(a.update(at(16), 0, Some(45)), Some(1)); // 10 s clean
+        assert_eq!(a.update(at(26), 0, Some(45)), Some(0));
+        assert_eq!(a.update(at(40), 0, Some(45)), None);
+    }
+
+    /// A lower level sends smaller images at the same frame rate, and they decode at once.
+    #[test]
+    fn lower_level_keeps_the_frame_rate() {
+        let q = Quality { width: 1280, height: 720, fps: 30 };
+        let mut enc = Encoder::new(Kind::Screen, q).unwrap();
+        let mut asm = Assembler::new().unwrap();
+        let sizes = |enc: &mut Encoder, asm: &mut Assembler| {
+            let pictures = send(enc, 3).into_iter().flatten().filter_map(|p| match asm.push(&p) {
+                Assembled::Picture(pic) => Some((pic.width, pic.height)),
+                _ => None,
+            });
+            pictures.collect::<Vec<_>>()
+        };
+        assert_eq!(sizes(&mut enc, &mut asm), [(1280, 720); 3]);
+        enc.set_level(3).unwrap();
+        assert_eq!(sizes(&mut enc, &mut asm), [(568, 320); 3]);
+        assert_eq!(enc.quality().fps, 30);
+        enc.set_level(0).unwrap();
+        assert_eq!(sizes(&mut enc, &mut asm), [(1280, 720); 3]);
+    }
+
+    /// Images ready unevenly show evenly, never before they are ready, about VIDEO_HOLD late.
+    #[test]
+    fn pacer_evens_out_images() {
+        let t0 = Instant::now();
+        let mut p = Pacer::default();
+        let ready = [0, 33, 80, 100, 133, 166, 230, 233, 266].map(|ms| t0 + Duration::from_millis(ms));
+        let shown: Vec<Instant> = ready.iter().map(|&r| p.show_at(r)).collect();
+        for (s, r) in shown.iter().zip(&ready) {
+            assert!(*s >= *r && *s - *r <= VIDEO_HOLD * 2);
+        }
+        for w in shown.windows(2) {
+            let gap = (w[1] - w[0]).as_millis();
+            assert!((25..=45).contains(&gap), "shown {gap} ms apart");
+        }
     }
 
     #[test]

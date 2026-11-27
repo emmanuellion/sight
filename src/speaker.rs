@@ -4,6 +4,8 @@ use crate::{FRAME, MAX_OPUS, RATE};
 
 const SLOTS: usize = 32;
 const MAX_TARGET: usize = 8;
+/// Longest wait for a player's video (`set_floor`), in packets: with MAX_TARGET, within SLOTS.
+const MAX_FLOOR: usize = 20;
 
 #[derive(Clone, Copy)]
 struct Slot {
@@ -24,6 +26,8 @@ pub struct Speaker {
     newest: Option<u32>,
     playing: bool,
     pub target: usize,
+    /// The least `target` goes down to: 1, or the wait for this player's video (set_floor).
+    floor: usize,
     concealed: u32,
     pcm: [f32; FRAME],
     pos: usize,
@@ -46,6 +50,7 @@ impl Speaker {
             newest: None,
             playing: false,
             target: 1,
+            floor: 1,
             concealed: 0,
             pcm: [0.0; FRAME],
             pos: 0,
@@ -72,7 +77,7 @@ impl Speaker {
         match self.next {
             Some(n) if (seq.wrapping_sub(n) as i32) < 0 => {
                 // Arrived after we concealed it: the network jitters more than our buffer.
-                self.target = (self.target + 1).min(MAX_TARGET);
+                self.target = (self.target + 1).min(self.floor + MAX_TARGET);
                 self.calm = 0;
                 // Marked as seen (nothing to play) so a replayed copy is a duplicate, not another
                 // late packet. The slot holds nothing newer: that would have made this one too old.
@@ -92,6 +97,22 @@ impl Speaker {
             data: [0; MAX_OPUS],
         };
         self.slots[slot].data[..opus.len()].copy_from_slice(opus);
+    }
+
+    /// Plays at least `packets` late (10 ms each), so this voice waits for the same player's
+    /// video and both stay in sync; 0 or 1: as soon as it can (voice only). Their video starting,
+    /// playback pauses once until that much is there; later changes wait for the next pause in
+    /// their talk (small ones are ignored); lowered, the extra goes 10 ms a second (unheard).
+    pub fn set_floor(&mut self, packets: usize) {
+        let floor = packets.clamp(1, MAX_FLOOR);
+        if floor == self.floor || (floor > 1 && self.floor > 1 && floor.abs_diff(self.floor) < 3) {
+            return;
+        }
+        if self.floor == 1 && floor > self.target {
+            self.playing = false;
+        }
+        self.target = if floor < self.floor { floor } else { self.target.max(floor) };
+        self.floor = floor;
     }
 
     /// Adds this speaker's audio to `out` (mono, 48 kHz), times `gain` (their volume).
@@ -130,7 +151,7 @@ impl Speaker {
                 n = n.wrapping_add(1);
             }
             self.calm += 1;
-            if self.calm >= 5 && self.target > 1 {
+            if self.calm >= 5 && self.target > self.floor {
                 self.target -= 1;
                 self.calm = 0;
             }
@@ -222,6 +243,22 @@ mod tests {
         sp.push(3, &p[3]);
         sp.push(4, &p[4]);
         assert!(pull(&mut sp) > 0.0);
+    }
+
+    /// With a video to wait for, the voice starts that much later; without, at once again.
+    #[test]
+    fn floor_delays_the_voice() {
+        let packets = tone(40);
+        let mut sp = Speaker::new().unwrap();
+        sp.set_floor(6);
+        for (seq, p) in packets.iter().enumerate().take(5) {
+            sp.push(seq as u32, p);
+        }
+        assert_eq!(pull(&mut sp), 0.0); // 5 packets: still waiting for the 6th
+        sp.push(5, &packets[5]);
+        assert!(pull(&mut sp) > 0.0);
+        sp.set_floor(0);
+        assert_eq!(sp.target, 1);
     }
 
     fn depth(sp: &Speaker) -> usize {
