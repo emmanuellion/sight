@@ -35,7 +35,8 @@ L'appli et la version terminal sont **aussi rapides l'une que l'autre** : la voi
 code. L'appli est simplement plus confortable.
 
 Tout le monde doit avoir **la même version** (v0.6 ou plus) : entre une v0.6 et une plus ancienne,
-on ne s'entend pas.
+on ne s'entend pas. Depuis la v0.9 (avec un serveur à jour), l'appli prévient en rouge quand
+quelqu'un dans l'appel n'a pas la même version que vous, et dit laquelle.
 
 ### Premier lancement
 
@@ -65,8 +66,9 @@ on ne s'entend pas.
 
 1. Télécharger `voix.apk` sur le téléphone et l'ouvrir. Autoriser l'installation depuis le
    navigateur si Android le demande.
-2. Pour une nouvelle version, **désinstaller d'abord l'ancienne** : chaque version est signée avec
-   une clé différente.
+2. Une nouvelle version s'installe par-dessus l'ancienne. Seule exception : pour passer d'une
+   version d'avant la v0.9 à la v0.9, **désinstaller d'abord l'ancienne** (elles étaient signées
+   avec une clé différente à chaque fois).
 
 </details>
 
@@ -75,7 +77,7 @@ on ne s'entend pas.
 
 ```sh
 sudo apt install cmake libasound2-dev
-cargo run --release --bin client -- <invitation>
+cargo run --release --bin client   # demande l'invitation
 ```
 
 </details>
@@ -99,6 +101,12 @@ vert, et un micro ou un casque barré en rouge signale qui a coupé quoi. Trois 
 Micro coupé, rien ne part, mais la barre continue de bouger pour montrer que le micro marche. Les
 deux se réinitialisent au raccrochage.
 
+À côté de chaque joueur, sa connexion : son ping vers le serveur (le vôtre sur votre ligne),
+**direct** si sa voix vous arrive sans passer par le serveur, sinon **relais**, et la part de sa
+voix perdue en route quand il parle (« 3 % perdus »). En rouge au-delà de 150 ms ou de 5 % perdus.
+Deux joueurs du même nom apparaissent comme « Léa » et « Léa (2) », chacun avec son volume et sa
+caméra.
+
 Dans la partie Audio, deux réglages retenus : **Réduction de bruit** (+10 ms, activée) et
 **Annulation d'écho** (+8 ms, à cocher seulement sans casque). Pour la latence la plus basse,
 décochez les deux.
@@ -107,16 +115,25 @@ La barre du micro montre votre niveau. Le **trait blanc** est le seuil au-delà 
 envoyée : `−` et `+` le règlent (un curseur sur Android). L'appli retient l'invitation et le seuil,
 ainsi que les périphériques sur PC et Mac.
 
-Sur Android (12 et plus), le micro d'un casque Bluetooth apparaît dans la liste. Le choisir met le
-casque en mode « appel » : le son devient mono et de moindre qualité, comme au téléphone.
-Débrancher ou éteindre un casque en cours d'appel repasse le micro et la sortie sur **Automatique**.
-Pendant un appel téléphonique, voix coupe le micro et le son, puis les remet comme avant à la fin.
+Sur Android, l'appel passe comme un appel téléphonique : son volume est celui des appels, réglé à
+part du son du jeu ou des vidéos (les touches de volume le changent pendant l'appel). La sortie
+propose aussi l'**Écouteur du téléphone**, à porter à l'oreille. Sur Android 12 et plus, un casque
+Bluetooth passe en mode « appel » (micro et son ensemble, mono et de moindre qualité, comme au
+téléphone), pris dès qu'il se connecte, même en cours d'appel ; son micro apparaît aussi dans la
+liste. Débrancher ou éteindre un casque en cours d'appel repasse le micro et la sortie sur
+**Automatique**. Pendant un appel téléphonique, voix coupe le micro et le son, puis les remet comme
+avant à la fin. L'écran ne se met pas en veille tant que l'appli est affichée pendant un appel.
+
+**Chat** : pendant l'appel, on peut aussi s'écrire (à droite sur PC et Mac, sous l'appel sur
+Android ; dans la version terminal, tout texte qui n'est pas une commande). Chiffré comme la voix,
+le serveur le garde sans pouvoir le lire, et le montre à ceux qui arrivent, tant que quelqu'un est
+dans l'appel : quand le dernier part, il est effacé. Il faut un serveur à jour.
 
 Un son de deux notes quand quelqu'un rejoint l'appel (montantes) ou le quitte (descendantes),
 vous compris.
 
 **Volume de chacun** : sur PC et Mac, `−` et `+` à côté de chaque joueur (de 0 à 200 %) ; sur
-Android, toucher le joueur ouvre un curseur. Retenu jusqu'au raccrochage.
+Android, toucher le joueur ouvre un curseur. Retenu d'un appel à l'autre, par nom.
 
 Sur Android, **Automatique** suit le casque branché. L'appel continue écran éteint ou dans une autre
 appli : la notification « Appel voix en cours » permet de couper le micro ou de raccrocher. Fermer
@@ -173,7 +190,9 @@ où le nom de celui qui parle s'allume en vert.
   (« ● voix envoyée »), le nombre de connectés et le nom de ceux qui parlent (« ◆ Léa »).
 - Pendant l'appel, puis Entrée : `m` change de micro, `s` de sortie, `c` coupe ou rétablit le micro,
   `a` coupe ou rétablit le son, `b` la réduction de bruit, `e` l'annulation d'écho.
-- Seuil personnalisé : `voix-terminal <invitation> 0.02` (défaut `0.01`).
+- Seuil personnalisé : `voix-terminal 0.02` (défaut `0.01`).
+- L'invitation se colle au lancement, ou passe par la variable `VOIX_INVITE`. Jamais en argument :
+  la ligne de commande est visible de tous les utilisateurs de la machine et reste dans l'historique.
 
 > [!TIP]
 > Le micro coupe vos mots ? Baissez le seuil. Il laisse passer le bruit ? Montez-le.
@@ -231,7 +250,9 @@ sudo ufw allow 4000/udp
 sudo install -m 755 voix-invite /usr/local/bin/
 sudo voix-invite
 
-# 6. (Facultatif) Annoncer sur Discord chaque joueur qui rejoint : ajouter dans [Service]
+# 6. (Facultatif) Annoncer sur Discord chaque joueur qui rejoint ou quitte. Un joueur revenu
+#    dans les 5 min (connexion coupée, appli relancée), reconnu à son nom, n'est pas annoncé :
+#    son départ ne l'est qu'après 5 min d'absence. Ajouter dans [Service]
 #    Environment=VOIX_WEBHOOK=https://discord.com/api/webhooks/…
 sudo apt install -y curl
 sudo systemctl edit voix && sudo systemctl restart voix
@@ -249,7 +270,7 @@ sudo systemctl edit voix && sudo systemctl restart voix
 
 ```sh
 cargo test --release                                      # tests
-cargo run --release --bin client -- <invitation>          # version terminal
+cargo run --release --bin client                       # version terminal
 cargo run --release --bin app --features app              # appli de bureau (GPUI)
 cargo run --release --bin serveur -- 127.0.0.1:4000       # serveur local
 cargo run --release --example latence                     # mesure de latence (LATENCE.md)
@@ -262,6 +283,10 @@ La CI compile et publie les 5 fichiers de la release.
 le tag, puis `release/build.sh v0.8.0`. Les dmg sont compilés sur le Mac, l'exe Windows et l'APK
 dans Docker (`release/Dockerfile`), puis les 5 fichiers sont publiés avec `gh`. Ajouter
 `--no-publish` pour seulement les compiler dans `dist/<tag>/`.
+
+L'APK est signé avec `~/.android/debug.keystore` du Mac (créé au premier build) : **en garder une
+copie**, sans elle chaque joueur Android devra désinstaller une fois. Pour que la CI signe avec la
+même clé : `base64 < ~/.android/debug.keystore | gh secret set ANDROID_DEBUG_KEYSTORE`.
 
 <details>
 <summary><b>Compiler l'appli Android à la main</b></summary>

@@ -56,6 +56,16 @@ enum Track {
 /// First byte of a relayed payload (VIDEO sequence numbers) carrying a shared screen's sound.
 /// Video payloads use 0 to 2 (see video.rs): every client tells them apart, video or not.
 const SCREEN_AUDIO: u8 = 3;
+/// And `[STATS, ping (2 bytes, ms)]`: our round trip to the server, sent with each keepalive.
+/// Older clients drop it (too short for video).
+const STATS: u8 = 4;
+/// Someone counts as reached directly while their packets came straight this recently
+/// (their presence comes every 2 s on each path).
+const DIRECT_SHOWN: Duration = Duration::from_secs(5);
+/// Voice packets per loss measure: 1 s of talking.
+const LOSS_WINDOW: u32 = 100;
+/// A loss measure shows this long after it was made: they may have stopped talking.
+const LOSS_SHOWN: Duration = Duration::from_secs(10);
 
 #[cfg(feature = "video")]
 mod video;
@@ -64,17 +74,114 @@ pub use video::{Video, VideoFeed, VideoOut};
 
 /// Another player, as last heard: their presence every 2 s, their voice as it comes.
 struct Member {
+    /// Their name as they send it.
+    raw: String,
+    /// As shown, unique in the call: `raw`, or "Léa (2)" when someone else goes by it already.
+    /// Volumes and camera tiles go by it.
     name: String,
     muted: bool,
     deafened: bool,
     seen: Instant,
     spoke: Option<Instant>,
+    /// Their last packet that came straight from them, not through the server.
+    direct: Option<Instant>,
+    /// Their round trip to the server (ms), as they last told.
+    ping: Option<u16>,
+    loss: Loss,
+}
+
+impl Member {
+    fn new(now: Instant) -> Member {
+        Member {
+            raw: String::new(),
+            name: String::new(),
+            muted: false,
+            deafened: false,
+            seen: now,
+            spoke: None,
+            direct: None,
+            ping: None,
+            loss: Loss::default(),
+        }
+    }
+}
+
+/// Share of someone's voice lost on the way, by both paths: their voice numbers run on with no
+/// gap while they talk, so a number never received was lost.
+#[derive(Default)]
+struct Loss {
+    last: Option<u32>,
+    got: u32,
+    lost: u32,
+    /// The last measure, in %, and when it was made.
+    shown: Option<(u8, Instant)>,
+}
+
+impl Loss {
+    fn count(&mut self, seq: u32, now: Instant) {
+        let Some(last) = self.last.filter(|&l| seq > l) else {
+            // The first one, or a copy from the other path (or a late one): nothing to count.
+            self.last = self.last.or(Some(seq));
+            return;
+        };
+        self.last = Some(seq);
+        let skipped = seq - last - 1;
+        if skipped >= LOSS_WINDOW {
+            return; // a second or more missing at once: we were away (rejoining), not the network
+        }
+        self.got += 1;
+        self.lost += skipped;
+        if self.got + self.lost >= LOSS_WINDOW {
+            let percent = self.lost * 100 / (self.got + self.lost);
+            self.shown = Some((percent as u8, now));
+            (self.got, self.lost) = (0, 0);
+        }
+    }
+
+    fn percent(&self) -> Option<u8> {
+        (self.shown)
+            .filter(|(_, at)| at.elapsed() < LOSS_SHOWN)
+            .map(|(p, _)| p)
+    }
+}
+
+/// `base`, else "base (2)", "base (3)"…: the first that is not `taken`.
+fn unique(base: &str, taken: impl Fn(&str) -> bool) -> String {
+    if base.is_empty() || !taken(base) {
+        return base.into();
+    }
+    (2..).map(|n| format!("{base} ({n})")).find(|n| !taken(n)).unwrap()
+}
+
+/// Longest chat message, in bytes: with the name it stays within CHAT_MAX once sealed.
+pub const CHAT_TEXT: usize = 1000;
+/// A message the server has not answered by then is given up (an older server has no chat).
+const CHAT_GIVE_UP: Duration = Duration::from_secs(10);
+
+/// One chat message. An empty `name`: a note from voix itself (a message that could not go).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ChatLine {
+    pub name: String,
+    pub text: String,
+    pub me: bool,
+}
+
+/// The call's chat as the server keeps it (see CHAT): only while someone is in the call.
+#[derive(Default)]
+struct Chat {
+    lines: Vec<ChatLine>,
+    /// The server's chat (a new epoch each time the call empties), and how many of its
+    /// messages we have: the next one we take.
+    epoch: [u8; 4],
+    have: u32,
+    /// Ours the server has not answered yet: `[CHAT, message]`, the text, when it was written.
+    pending: Vec<(Vec<u8>, String, Instant)>,
 }
 
 /// One row of the participant list (and of the overlay).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Person {
-    /// Empty until their name arrives (within 2 s).
+    /// Empty until their name arrives (within 2 s). Unique in the call (see `Member::name`).
     pub name: String,
     pub talking: bool,
     pub muted: bool,
@@ -82,6 +189,35 @@ pub struct Person {
     pub me: bool,
     /// How loud we play them, 0 to MAX_VOLUME (1 = as sent). 1 for us.
     pub volume: f32,
+    /// Their round trip to the server in ms (ours on our row); None until known, or from an
+    /// older client.
+    pub ping: Option<u32>,
+    /// Their packets reach us straight, not only through the server. False on our row.
+    pub direct: bool,
+    /// Share of their voice lost on the way (%), measured while they talk.
+    pub loss: Option<u8>,
+}
+
+impl Person {
+    /// Their connection in a few words, e.g. "42 ms · relais · 3 % perdus". Empty until known.
+    pub fn quality(&self) -> String {
+        let mut parts = vec![];
+        if let Some(p) = self.ping {
+            parts.push(format!("{p} ms"));
+        }
+        if !self.me && !self.name.is_empty() {
+            parts.push(if self.direct { "direct" } else { "relais" }.to_string());
+        }
+        if let Some(l) = self.loss.filter(|&l| l > 0) {
+            parts.push(format!("{l} % perdus"));
+        }
+        parts.join(" · ")
+    }
+
+    /// A connection worth a red: slow, or losing voice.
+    pub fn poor(&self) -> bool {
+        self.ping.is_some_and(|p| p > 150) || self.loss.is_some_and(|l| l >= 5)
+    }
 }
 
 /// Up to 200 %: a quiet friend can be raised, the mix is clipped once at the end anyway.
@@ -103,6 +239,8 @@ struct Shared {
     started: Instant,
     /// Join and leave sounds waiting to be played, 48 kHz.
     chimes: Mutex<VecDeque<f32>>,
+    /// The leave [0] and join [1] sounds.
+    chime_sounds: [Vec<f32>; 2],
     /// Volumes set by name (default 1): kept if they leave and come back during the call.
     /// Two players with the same name share theirs.
     volumes: Mutex<HashMap<String, f32>>,
@@ -138,6 +276,11 @@ struct Shared {
     screen_seq: AtomicU32,
     #[cfg(feature = "video")]
     video: video::VideoState,
+    /// Players whose version differs from ours, (name, version), as the server last said.
+    versions: Mutex<Vec<(String, String)>>,
+    chat: Mutex<Chat>,
+    /// Our round trip to the server in ms (keepalive to its answer); u32::MAX until measured.
+    rtt: AtomicU32,
     /// Last failure of the mic [0] and output [1] streams (e.g. headset unplugged): that stream
     /// is dead until it is rebuilt.
     failed: [Mutex<Option<String>>; 2],
@@ -162,6 +305,7 @@ impl Shared {
             gone: Mutex::default(),
             started: Instant::now(),
             chimes: Mutex::new(VecDeque::with_capacity(RATE as usize)),
+            chime_sounds: [false, true].map(chime_sound),
             volumes: Mutex::default(),
             seq: AtomicU32::new(0),
             level: AtomicU32::new(0),
@@ -182,7 +326,14 @@ impl Shared {
             screen_seq: AtomicU32::new(0),
             #[cfg(feature = "video")]
             video: Default::default(),
+            versions: Mutex::default(),
+            chat: Mutex::default(),
+            rtt: AtomicU32::new(u32::MAX),
         }
+    }
+
+    fn ping(&self) -> Option<u32> {
+        Some(self.rtt.load(Relaxed)).filter(|&ms| ms != u32::MAX)
     }
 }
 
@@ -396,6 +547,25 @@ impl Session {
             .insert(name.into(), volume);
     }
 
+    /// Who in the call has another version than ours, as a sentence to show; None when all agree
+    /// (or the server is too old to tell).
+    pub fn version_warning(&self) -> Option<String> {
+        let versions = self.shared.versions.lock().unwrap();
+        if versions.is_empty() {
+            return None;
+        }
+        let who: Vec<String> = (versions.iter())
+            .map(|(name, v)| match v.as_str() {
+                "" => format!("{name} (ancienne)"),
+                v => format!("{name} ({v})"),
+            })
+            .collect();
+        Some(format!(
+            "Pas la même version que toi ({VERSION}) : {}. Mettez-vous à jour, sinon vous risquez de ne pas vous entendre.",
+            who.join(", ")
+        ))
+    }
+
     /// True once the server stopped answering; the call is over, start a new one.
     pub fn lost(&self) -> bool {
         self.shared.lost.load(Relaxed)
@@ -416,6 +586,38 @@ impl Session {
         self.shared.peers.lock().unwrap().len() + 1
     }
 
+    /// Sends a chat message to everyone in the call (control characters removed, cut at
+    /// CHAT_TEXT bytes). It shows in `chat` once the server has it, sealed like the voice:
+    /// the server keeps it for whoever joins until the call empties, without reading it.
+    pub fn send_chat(&self, text: &str) {
+        let mut kept = String::new();
+        for c in text.trim().chars().filter(|c| !c.is_control()) {
+            if kept.len() + c.len_utf8() > CHAT_TEXT {
+                break;
+            }
+            kept.push(c);
+        }
+        let sh = &self.shared;
+        let seq = sh.relay_seq.fetch_add(1, Relaxed); // a nonce of its own, like video's
+        if kept.is_empty() || seq >= PRESENCE {
+            return;
+        }
+        let body = [sh.name.as_bytes(), b"\n", kept.as_bytes()].concat();
+        let mut pkt = vec![0; 1 + HEADER + body.len() + TAG];
+        pkt[0] = CHAT;
+        pkt[1 + HEADER..][..body.len()].copy_from_slice(&body);
+        seal_voice(&sh.cipher, sh.id, seq, &mut pkt[1..], body.len());
+        let _ = sh.sock.send_to(&pkt, sh.server);
+        let mut chat = sh.chat.lock().unwrap();
+        chat.pending.push((pkt, kept, Instant::now()));
+    }
+
+    /// The chat from message `from` on (0: all of it). Grows only: keep the count shown.
+    pub fn chat(&self, from: usize) -> Vec<ChatLine> {
+        let chat = self.shared.chat.lock().unwrap();
+        chat.lines.get(from..).unwrap_or_default().to_vec()
+    }
+
     /// Everyone in the call: us first, then the others by name. A newcomer shows up with their
     /// first presence (within 2 s), and goes 6 s after they stop sending anything.
     pub fn people(&self) -> Vec<Person> {
@@ -426,6 +628,9 @@ impl Session {
             deafened: self.deafened(),
             me: true,
             volume: 1.0,
+            ping: self.shared.ping(),
+            direct: false,
+            loss: None,
         };
         std::iter::once(me).chain(self.shared.others()).collect()
     }
@@ -444,6 +649,9 @@ impl Shared {
                 deafened: m.deafened,
                 me: false,
                 volume: volumes.get(&m.name).copied().unwrap_or(1.0),
+                ping: m.ping.map(u32::from),
+                direct: m.direct.is_some_and(|t| t.elapsed() < DIRECT_SHOWN),
+                loss: m.loss.percent(),
             })
             .collect();
         others.sort_by(|a, b| a.name.cmp(&b.name));
@@ -483,13 +691,15 @@ impl Shared {
         let _ = self.sock.send_to(&pkt[..len], self.server);
     }
 
-    /// A packet from another player: presence updates their row, voice lights it up, video
-    /// goes to the video thread. Returns what to play: voice, or a shared screen's sound.
+    /// A packet from another player, `direct` from them rather than through the server:
+    /// presence updates their row, voice lights it up, video goes to the video thread. Returns
+    /// what to play: voice, or a shared screen's sound.
     fn heard<'a>(
         &self,
         id: [u8; 8],
         seq: u32,
         payload: &'a [u8],
+        direct: bool,
     ) -> Option<(Track, u32, &'a [u8])> {
         if self.gone.lock().unwrap().contains(&id) {
             return None; // hung up: packets still on the way must not bring them back
@@ -499,19 +709,21 @@ impl Shared {
         if !members.contains_key(&id) && self.started.elapsed() > SETTLING {
             self.chime(true);
         }
-        let m = members.entry(id).or_insert_with(|| Member {
-            name: String::new(),
-            muted: false,
-            deafened: false,
-            seen: now,
-            spoke: None,
-        });
+        let m = members.entry(id).or_insert_with(|| Member::new(now));
         m.seen = now;
+        if direct {
+            m.direct = Some(now);
+        }
         if seq & (PRESENCE | VIDEO) == 0 {
             m.spoke = Some(now);
+            m.loss.count(seq, now);
             return Some((Track::Voice, seq, payload));
         }
         if seq & PRESENCE == 0 {
+            if let [STATS, a, b] = *payload {
+                m.ping = Some(u16::from_be_bytes([a, b]));
+                return None;
+            }
             drop(members);
             // The screen's sound carries its own numbering: relay numbers mix it with video.
             if let [SCREEN_AUDIO, a, b, c, d, opus @ ..] = payload {
@@ -530,33 +742,33 @@ impl Shared {
             }
             m.muted = flags & 1 != 0;
             m.deafened = flags & 2 != 0;
-            m.name = std::str::from_utf8(name)
+            let raw = std::str::from_utf8(name)
                 .ok()
                 .and_then(clean_name)
                 .unwrap_or_default();
+            // Named once, then kept: of two Léa, the first heard stays "Léa".
+            if m.raw != raw {
+                let taken = |n: &str| {
+                    n == self.name || members.iter().any(|(&o, other)| o != id && other.name == n)
+                };
+                let name = unique(&raw, taken);
+                let m = members.get_mut(&id).unwrap();
+                (m.raw, m.name) = (raw, name);
+            }
         }
         None
     }
 
-    /// Queues the join (`true`) or leave sound: two notes, up when someone arrives, down when
-    /// someone goes.
+    /// Queues the join (`true`) or leave sound. Made once (see `chime_sound`): it is queued while
+    /// the player list is locked, which the audio thread waits on.
     fn chime(&self, join: bool) {
-        let notes = if join { [587.3, 880.0] } else { [880.0, 587.3] }; // D5, A5
-        let note_len = (CHIME.as_secs_f32() / 2.0 * RATE as f32) as usize;
-        let sound = notes.iter().flat_map(|&f| {
-            (0..note_len).map(move |i| {
-                let t = i as f32 / RATE as f32;
-                let envelope = (t / 0.005).min(1.0) * (-t * 18.0).exp(); // 5 ms attack, a bell's fall
-                let phase = std::f32::consts::TAU * f * t;
-                0.22 * envelope * (phase.sin() + 0.3 * (2.0 * phase).sin())
-            })
-        });
+        let sound = &self.chime_sounds[join as usize];
         self.chimes.lock().unwrap().extend(sound);
     }
 
     /// Every player's voice and screen sound into `mono`, each at its volume.
     fn mix(&self, mix: &Speakers, mono: &mut [f32]) {
-        // Members, then the rest: the order forget_departed takes them in.
+        // Members, then the rest, always in that order: two threads taking them the other way round would deadlock.
         let members = self.members.lock().unwrap();
         let volumes = self.volumes.lock().unwrap();
         for ((id, _), sp) in mix.lock().unwrap().iter_mut() {
@@ -565,18 +777,88 @@ impl Shared {
         }
     }
 
-    /// Nothing from them for MEMBER_TIMEOUT: they left. Their row and their decoder go.
-    fn forget_departed(&self, mix: &Speakers) {
+    /// Nothing from them for MEMBER_TIMEOUT: they left, their row goes. Their decoders stay
+    /// (idle, about 40 KB each, until hang-up): they hold the numbers already played, so a
+    /// recording of their packets sent again later is still refused, and someone back from a
+    /// network drop (same id) goes on where they were.
+    /// `[CHAT, epoch, index, message]` from the server: taken if it is the next one we miss.
+    /// Answers ours too, so we stop sending it again.
+    fn chat_heard(&self, pkt: &mut [u8]) {
+        let Some((head, sealed)) = pkt.split_at_mut_checked(9) else {
+            return;
+        };
+        let epoch: [u8; 4] = head[1..5].try_into().unwrap();
+        let index = u32::from_be_bytes(head[5..9].try_into().unwrap());
+        let nonce = sealed.get(1..HEADER).map(<[u8]>::to_vec);
+        let line = open_voice(&self.cipher, sealed).and_then(|(id, _, body)| {
+            let (name, text) = std::str::from_utf8(body).ok()?.split_once('\n')?;
+            let me = id == self.id;
+            // As shown in the call ("Léa (2)"), else as sent: they may have left since.
+            let shown = (self.members.lock().unwrap().get(&id))
+                .map(|m| m.name.clone())
+                .filter(|n| !n.is_empty());
+            let name = match me {
+                true => self.name.clone(),
+                false => (shown.or_else(|| clean_name(name))).unwrap_or_else(|| "Quelqu'un".into()),
+            };
+            let text = text.chars().filter(|c| !c.is_control()).collect();
+            Some(ChatLine { name, text, me })
+        });
+        let mut chat = self.chat.lock().unwrap();
+        if let Some(n) = nonce {
+            chat.pending.retain(|(p, ..)| p[2..1 + HEADER] != n);
+        }
+        if epoch != chat.epoch {
+            (chat.epoch, chat.have) = (epoch, 0); // the call emptied while we were away
+        }
+        if index != chat.have {
+            return; // a copy, or one we missed something before: the next sync brings them in order
+        }
+        chat.have += 1;
+        chat.lines.extend(line); // one we cannot read still counts, or we would wait for it forever
+    }
+
+    /// With each keepalive: asks for what we miss, sends ours again until answered, then gives up.
+    fn chat_tick(&self, sock: &UdpSocket) {
+        let mut chat = self.chat.lock().unwrap();
+        let sync = [&[CHAT_SYNC][..], &chat.have.to_be_bytes()].concat();
+        let _ = sock.send_to(&sync, self.server);
+        let Chat { lines, pending, .. } = &mut *chat;
+        pending.retain(|(pkt, text, at)| {
+            if at.elapsed() < CHAT_GIVE_UP {
+                let _ = sock.send_to(pkt, self.server);
+                return true;
+            }
+            let text = format!("Message non envoyé (serveur pas à jour ?) : {text}");
+            lines.push(ChatLine { name: String::new(), text, me: true });
+            false
+        });
+    }
+
+    fn forget_departed(&self) {
         let mut members = self.members.lock().unwrap();
         let before = members.len();
         members.retain(|_, m| m.seen.elapsed() < MEMBER_TIMEOUT);
         if members.len() < before {
             self.chime(false); // gone without a word: crashed, or lost their connection
         }
-        mix.lock()
-            .unwrap()
-            .retain(|(id, _), _| members.contains_key(id));
     }
+}
+
+/// The join (`true`) or leave sound: two notes, up when someone arrives, down when someone goes.
+fn chime_sound(join: bool) -> Vec<f32> {
+    let notes = if join { [587.3, 880.0] } else { [880.0, 587.3] }; // D5, A5
+    let note_len = (CHIME.as_secs_f32() / 2.0 * RATE as f32) as usize;
+    (notes.iter())
+        .flat_map(|&f| {
+            (0..note_len).map(move |i| {
+                let t = i as f32 / RATE as f32;
+                let envelope = (t / 0.005).min(1.0) * (-t * 18.0).exp(); // 5 ms attack, a bell's fall
+                let phase = std::f32::consts::TAU * f * t;
+                0.22 * envelope * (phase.sin() + 0.3 * (2.0 * phase).sin())
+            })
+        })
+        .collect()
 }
 
 /// A shared screen's sound, while sharing it: compressed and sent through the server, like video.
@@ -603,11 +885,7 @@ impl AudioOut {
         Ok(AudioOut {
             sh,
             encoder,
-            rs: Resampler {
-                step: 1.0,
-                t: 0.0,
-                prev: 0.0,
-            },
+            rs: Resampler::new(RATE, RATE),
             rate: RATE,
             frame: Vec::with_capacity(FRAME),
         })
@@ -618,11 +896,7 @@ impl AudioOut {
     pub fn push(&mut self, samples: &[f32], channels: usize, rate: u32) {
         if rate != self.rate {
             self.rate = rate;
-            self.rs = Resampler {
-                step: rate as f32 / RATE as f32,
-                t: 0.0,
-                prev: 0.0,
-            };
+            self.rs = Resampler::new(rate, RATE);
         }
         let AudioOut {
             sh,
@@ -673,6 +947,8 @@ fn receive(rx: UdpSocket, sh: &Shared, auth: &Key, mix: &Speakers) {
         .checked_sub(KEEPALIVE_EVERY)
         .unwrap_or_else(Instant::now);
     let (mut last_peers, mut presence_seq) = (Instant::now(), PRESENCE);
+    // The last keepalive, until the server's answer: our ping.
+    let mut asked: Option<Instant> = None;
     while !sh.stop.load(Relaxed) {
         // The server answers every keepalive. Silence means it forgot us: a network drop (Wi-Fi,
         // phone switching to 4G…), or a revoked invite. Stop the direct traffic first, or a kicked
@@ -691,10 +967,17 @@ fn receive(rx: UdpSocket, sh: &Shared, auth: &Key, mix: &Speakers) {
             let _ = rx.set_read_timeout(Some(RECV_TIMEOUT)); // join() set its own
         }
         if last_keepalive.elapsed() >= KEEPALIVE_EVERY {
-            let _ = rx.send_to(&[KEEPALIVE], sh.server);
+            // Our version after the type byte: the server tells everyone who differs.
+            let _ = rx.send_to(&[&[KEEPALIVE], VERSION.as_bytes()].concat(), sh.server);
+            asked = Some(Instant::now());
+            if let Some(ms) = sh.ping() {
+                let [.., a, b] = ms.min(u16::MAX as u32).to_be_bytes();
+                sh.send_relayed(&[STATS, a, b]);
+            }
             sh.send_presence(&rx, presence_seq);
             presence_seq = presence_seq.wrapping_add(1) | PRESENCE;
-            sh.forget_departed(mix);
+            sh.forget_departed();
+            sh.chat_tick(&rx);
             last_keepalive = Instant::now();
         }
         let Ok((n, from)) = rx.recv_from(&mut buf) else {
@@ -705,13 +988,26 @@ fn receive(rx: UdpSocket, sh: &Shared, auth: &Key, mix: &Speakers) {
             if let Some(p) = parse_peers(auth, pkt) {
                 *sh.peers.lock().unwrap() = p;
                 last_peers = Instant::now();
+                if let Some(t) = asked.take() {
+                    sh.rtt.store(t.elapsed().as_millis() as u32, Relaxed);
+                }
+            }
+            continue;
+        }
+        if from == sh.server && pkt.first() == Some(&CHAT) {
+            sh.chat_heard(pkt);
+            continue;
+        }
+        if from == sh.server && pkt.first() == Some(&VERSIONS) {
+            if let Some(v) = parse_versions(auth, pkt) {
+                *sh.versions.lock().unwrap() = v;
             }
             continue;
         }
         let Some((id, seq, payload)) = open_voice(&sh.cipher, pkt) else {
             continue;
         };
-        let Some((track, seq, sound)) = sh.heard(id, seq, payload) else {
+        let Some((track, seq, sound)) = sh.heard(id, seq, payload, from != sh.server) else {
             continue;
         };
         let mut speakers = mix.lock().unwrap();
@@ -774,11 +1070,7 @@ fn build_input(mic: &cpal::Device, shared: &Arc<Shared>) -> Result<cpal::Stream,
     let cfg = pick_config(mic.supported_input_configs()?)?;
     let mut tx = Sender::new(shared.clone())?;
     let (mut frame, ch) = (Vec::with_capacity(FRAME), cfg.channels as usize);
-    let mut rs = Resampler {
-        step: cfg.sample_rate as f32 / RATE as f32,
-        t: 0.0,
-        prev: 0.0,
-    };
+    let mut rs = Resampler::new(cfg.sample_rate, RATE);
     // Raised from 16 kHz (Bluetooth), linear steps leave echoes of the voice up high: removed.
     let mut lp = Lowpass::below(cfg.sample_rate);
     let stream = mic.build_input_stream(
@@ -966,11 +1258,7 @@ impl Playback {
         Playback {
             mono: Vec::with_capacity(48),
             lp: Lowpass::below(rate),
-            rs: Resampler {
-                step: RATE as f32 / rate as f32,
-                t: 0.0,
-                prev: 0.0,
-            },
+            rs: Resampler::new(RATE, rate),
             played: VecDeque::with_capacity(8192),
         }
     }
@@ -1098,6 +1386,15 @@ struct Resampler {
 }
 
 impl Resampler {
+    /// From `from` Hz to `to` Hz.
+    fn new(from: u32, to: u32) -> Resampler {
+        Resampler {
+            step: from as f32 / to as f32,
+            t: 0.0,
+            prev: 0.0,
+        }
+    }
+
     fn push(&mut self, x: f32, mut out: impl FnMut(f32)) {
         while self.t < 1.0 {
             out(self.prev + (x - self.prev) * self.t);
@@ -1321,7 +1618,7 @@ fn players_show_with_their_name_and_who_talks() {
     let mut buf = [0; 1500];
     let ours = loop {
         let n = server.recv(&mut buf).unwrap();
-        if n > 1 {
+        if buf[0] == VOICE {
             break buf[..n].to_vec(); // skip the keepalive
         }
     };
@@ -1351,6 +1648,9 @@ fn players_show_with_their_name_and_who_talks() {
         deafened: true,
         me: false,
         volume: 1.0,
+        ping: None,
+        direct: true, // straight from her socket, not the server's
+        loss: None,
     };
     assert_eq!(sh.others(), vec![alice(false)]);
     send(0, &[0, 1, 0xF8]); // 1 byte of Opus, no copy
@@ -1359,12 +1659,14 @@ fn players_show_with_their_name_and_who_talks() {
     std::thread::sleep(TALK_SHOWN);
     assert_eq!(sh.others(), vec![alice(false)]);
 
-    // Alice gone quiet for good: her row and her decoder go.
+    // Alice gone quiet for good: her row goes. Her decoder stays: it refuses her old packets
+    // sent again (see speaker.rs, replayed_packets_are_ignored).
     for m in sh.members.lock().unwrap().values_mut() {
         m.seen = Instant::now() - MEMBER_TIMEOUT;
     }
-    sh.forget_departed(&mix);
-    assert!(sh.others().is_empty() && mix.lock().unwrap().is_empty());
+    sh.forget_departed();
+    assert!(sh.others().is_empty());
+    assert!(mix.lock().unwrap().contains_key(&([9; 8], Track::Voice)));
     sh.stop.store(true, Relaxed);
 }
 
@@ -1528,7 +1830,7 @@ fn call_survives_a_network_drop_but_not_a_revoked_invite() {
     let mut wait_for = |len: usize| loop {
         let (n, from) = server.recv_from(&mut buf).unwrap();
         if n == len {
-            break from; // keepalives (1 byte) are skipped
+            break from; // keepalives and presence are skipped
         }
     };
 
@@ -1539,7 +1841,12 @@ fn call_survives_a_network_drop_but_not_a_revoked_invite() {
     assert!(sh.reconnecting.load(Relaxed));
     server.send_to(&[CHALLENGE; 33], client).unwrap();
     wait_for(65 + "Moi".len()); // JOIN
-    let members = HashMap::from([(peer, Instant::now()), (client, Instant::now())]);
+    let member = || crate::Member {
+        seen: Instant::now(),
+        name: String::new(),
+        version: None,
+    };
+    let members = HashMap::from([(peer, member()), (client, member())]);
     send_peers(&server, &auth, &members, client);
     while sh.peers.lock().unwrap().is_empty() {
         assert!(t0.elapsed() < MEMBER_TIMEOUT * 2, "rejoin ignored");
@@ -1554,6 +1861,50 @@ fn call_survives_a_network_drop_but_not_a_revoked_invite() {
     }
     assert!(t0.elapsed() >= MEMBER_TIMEOUT * 2 + REJOIN_FOR);
     assert!(sh.peers.lock().unwrap().is_empty());
+}
+
+/// Chat messages are taken in the server's order, once each; ours stop being sent again once
+/// the server has them; a new epoch (the call emptied while we were away) counts from 0 again.
+#[test]
+fn chat_follows_the_server() {
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = sock.local_addr().unwrap();
+    let voice = random();
+    let sh = Shared::new(sock, addr, &voice, "Moi".into(), vec![], 0.01);
+    // `[CHAT, epoch, index, message]` from the server, `body` sealed by `id`.
+    let from = |key: &Key, epoch: u8, index: u32, id: [u8; 8], seq: u32, body: &[u8]| {
+        let mut pkt = vec![0; 9 + HEADER + body.len() + TAG];
+        pkt[0] = CHAT;
+        pkt[1..5].fill(epoch);
+        pkt[5..9].copy_from_slice(&index.to_be_bytes());
+        pkt[9 + HEADER..][..body.len()].copy_from_slice(body);
+        seal_voice(&cipher(key), id, seq, &mut pkt[9..], body.len());
+        pkt
+    };
+    let shown = || {
+        let chat = sh.chat.lock().unwrap();
+        (chat.lines.iter())
+            .map(|l| format!("{}{}:{}", if l.me { "*" } else { "" }, l.name, l.text))
+            .collect::<Vec<_>>()
+    };
+    sh.chat_heard(&mut from(&voice, 1, 1, [7; 8], 1, b"Lea\nsecond")); // ahead: waits for 0
+    sh.chat_heard(&mut from(&voice, 1, 0, [7; 8], 0, b"Lea\nsalut"));
+    sh.chat_heard(&mut from(&voice, 1, 0, [7; 8], 0, b"Lea\nsalut")); // a copy
+    sh.chat_heard(&mut from(&voice, 1, 1, [7; 8], 1, b"Lea\nsecond"));
+    assert_eq!(shown(), ["Lea:salut", "Lea:second"]);
+
+    let ours = from(&voice, 1, 2, sh.id, 5, b"Moi\nhey");
+    let sent = [&[CHAT][..], &ours[9..]].concat(); // as send_chat keeps it
+    (sh.chat.lock().unwrap().pending).push((sent, "hey".into(), Instant::now()));
+    sh.chat_heard(&mut ours.clone());
+    assert!(sh.chat.lock().unwrap().pending.is_empty());
+    assert_eq!(shown()[2], "*Moi:hey");
+
+    // Another call now: counted from 0; one we cannot read still counts.
+    sh.chat_heard(&mut from(&random(), 2, 0, [8; 8], 0, b"X\nillisible"));
+    sh.chat_heard(&mut from(&voice, 2, 1, [7; 8], 9, b"Lea\nre"));
+    assert_eq!(shown().len(), 4);
+    assert_eq!(shown()[3], "Lea:re");
 }
 
 /// A volume set by name scales that player alone; a player whose name has not arrived yet, or
@@ -1586,10 +1937,7 @@ fn volume_scales_one_player() {
             id,
             Member {
                 name: name.into(),
-                muted: false,
-                deafened: false,
-                seen: Instant::now(),
-                spoke: None,
+                ..Member::new(Instant::now())
             },
         );
         let mix = Speakers::default();
@@ -1683,11 +2031,7 @@ fn rate_changes_add_no_hiss() {
 
     // A 16 kHz mic: 3 kHz in, raised to 48 kHz; its echo at 13 kHz must stay faint.
     let (mut rs, mut lp) = (
-        Resampler {
-            step: 16_000.0 / 48_000.0,
-            t: 0.0,
-            prev: 0.0,
-        },
+        Resampler::new(16_000, 48_000),
         Lowpass::below(16_000),
     );
     let mut up = vec![];
@@ -1723,26 +2067,26 @@ fn join_and_leave_sounds() {
     let queued = |sh: &Shared| sh.chimes.lock().unwrap().drain(..).collect::<Vec<f32>>();
     let presence = |flags: u8| [&[flags][..], b"Alice"].concat();
 
-    sh.heard([1; 8], PRESENCE, &presence(0));
+    sh.heard([1; 8], PRESENCE, &presence(0), false);
     assert!(
         queued(&sh).is_empty(),
         "sound for someone already in the call"
     );
 
     sh.started = Instant::now() - SETTLING * 2;
-    sh.heard([2; 8], 0, &[0, 1, 0xF8]); // voice first, name later: same
+    sh.heard([2; 8], 0, &[0, 1, 0xF8], false); // voice first, name later: same
     let join = queued(&sh);
     assert!(!join.is_empty(), "no sound when Bob joins");
-    sh.heard([2; 8], PRESENCE + 1, &presence(0));
+    sh.heard([2; 8], PRESENCE + 1, &presence(0), false);
     assert!(queued(&sh).is_empty(), "a second sound for the same player");
 
-    sh.heard([2; 8], BYE_SEQ, &presence(LEAVING));
+    sh.heard([2; 8], BYE_SEQ, &presence(LEAVING), false);
     let leave = queued(&sh);
     assert!(!leave.is_empty(), "no sound when Bob hangs up");
     assert_ne!(join, leave, "join and leave sound alike");
     assert_eq!(sh.others().len(), 1, "Bob still listed");
     assert!(
-        sh.heard([2; 8], 1, &[0, 1, 0xF8]).is_none(),
+        sh.heard([2; 8], 1, &[0, 1, 0xF8], false).is_none(),
         "a late packet brought Bob back"
     );
     assert!(queued(&sh).is_empty());
@@ -1751,8 +2095,41 @@ fn join_and_leave_sounds() {
     for m in sh.members.lock().unwrap().values_mut() {
         m.seen = Instant::now() - MEMBER_TIMEOUT;
     }
-    sh.forget_departed(&Speakers::default());
+    sh.forget_departed();
     assert_eq!(queued(&sh), leave);
+}
+
+/// Two players named like us, or like each other, each get their own name (so their own volume
+/// and camera tile), kept from one presence to the next. Each row tells the path, the other's
+/// ping and the voice lost on the way.
+#[test]
+fn same_names_and_connection_quality() {
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = sock.local_addr().unwrap();
+    let sh = Shared::new(sock, addr, &random(), "Léa".into(), vec![], 0.01);
+    let presence = |name: &str| [&[0][..], name.as_bytes()].concat();
+    let rows = || sh.others().into_iter().map(|p| (p.name.clone(), p.quality())).collect::<Vec<_>>();
+
+    sh.heard([1; 8], PRESENCE, &presence("Léa"), true);
+    sh.heard([2; 8], PRESENCE, &presence("Léa"), false);
+    sh.heard([3; 8], PRESENCE, &presence("Tom"), false);
+    sh.heard([1; 8], PRESENCE + 1, &presence("Léa"), true);
+    sh.heard([3; 8], VIDEO, &[STATS, 0, 42], false);
+    // Tom talks: one packet in ten never comes.
+    for seq in (0..=100).filter(|s| s % 10 != 5) {
+        sh.heard([3; 8], seq, &[0, 1, 0xF8], false);
+        sh.heard([3; 8], seq, &[0, 1, 0xF8], true); // the other path's copy: not counted twice
+    }
+    assert_eq!(
+        rows(),
+        [
+            ("Léa (2)".into(), "direct".into()),
+            ("Léa (3)".into(), "relais".into()),
+            ("Tom".into(), "42 ms · direct · 10 % perdus".into()),
+        ]
+    );
+    assert!(sh.others()[2].poor());
+    assert!(!sh.others()[0].poor());
 }
 
 /// The sounds reach the speakers, mixed with the voices.
@@ -1800,11 +2177,7 @@ fn only_dead_streams_count_as_failures() {
 #[test]
 fn resampler_outputs_48k() {
     for rate in [16_000, 44_100, 48_000] {
-        let mut rs = Resampler {
-            step: rate as f32 / RATE as f32,
-            t: 0.0,
-            prev: 0.0,
-        };
+        let mut rs = Resampler::new(rate, RATE);
         let mut n = 0;
         (0..rate).for_each(|_| rs.push(1.0, |_| n += 1));
         assert!((n - RATE as i32).abs() <= 2, "{rate} Hz -> {n}");

@@ -91,8 +91,8 @@ même série tombent à moins de 1 ms les uns des autres.
 
 ```sh
 # 1. Son activé (~50 %), les deux clients connectés au même appel
-voix-terminal <invitation>          # client A : parle
-voix-terminal <invitation> 1.0      # client B : écoute (un seuil de 1.0 n'envoie jamais rien)
+voix-terminal                       # client A : parle (colle l'invitation)
+voix-terminal 1.0                   # client B : écoute (un seuil de 1.0 n'envoie jamais rien)
 
 # 2. Mesure
 cargo run --release --example latence

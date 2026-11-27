@@ -19,7 +19,7 @@ mod session;
 #[cfg(feature = "video")]
 pub mod video;
 #[cfg(feature = "client")]
-pub use session::{AudioOut, MAX_VOLUME, Person, Session, default_device};
+pub use session::{AudioOut, CHAT_TEXT, ChatLine, MAX_VOLUME, Person, Session, default_device};
 #[cfg(feature = "video")]
 pub use session::{Video, VideoFeed, VideoOut};
 
@@ -35,6 +35,18 @@ pub const JOIN: u8 = 2;
 pub const PEERS: u8 = 3;
 pub const KEEPALIVE: u8 = 4;
 pub const VOICE: u8 = 5;
+/// Server → client: the players whose version differs from the client's (see `serve`).
+pub const VERSIONS: u8 = 6;
+/// Text chat. Client → server: `[CHAT, message]`, the message sealed like voice (`seal_voice`):
+/// the server keeps it without reading it. Server → client: `[CHAT, epoch(4), index(4), message]`.
+pub const CHAT: u8 = 7;
+/// Client → server: `[CHAT_SYNC, count(4)]`, how many messages it has; the server sends the next.
+pub const CHAT_SYNC: u8 = 8;
+/// Longest sealed chat message, so a packet stays within 1500 bytes.
+pub const CHAT_MAX: usize = 1400;
+/// This build's version, sent to the server with each keepalive: the release tag, else
+/// `git describe` (set by build.rs).
+pub const VERSION: &str = env!("VOIX_VERSION");
 /// HELLO is padded so the server never answers with more bytes than it got (no UDP amplification).
 pub const HELLO_LEN: usize = 64;
 pub const RATE: u32 = 48_000;
@@ -172,18 +184,35 @@ pub fn voice_priority(sock: &UdpSocket) {
     let _ = s.set_tos_v4(0xB8);
 }
 
-pub fn parse_peers(auth: &Key, pkt: &[u8]) -> Option<Vec<SocketAddr>> {
-    if pkt.len() < 33 || pkt[0] != PEERS {
+/// The text of a packet the server signed: `[kind, body, mac(auth, prefix + body)]`. None if it
+/// is another kind, forged, or not text.
+fn signed_body<'a>(auth: &Key, kind: u8, prefix: &[u8], pkt: &'a [u8]) -> Option<&'a str> {
+    if pkt.len() < 33 || pkt[0] != kind {
         return None;
     }
     let (body, tag) = pkt[1..].split_at(pkt.len() - 33);
-    if !tag_ok(mac(auth, body), tag) {
+    if !tag_ok(mac(auth, &[prefix, body].concat()), tag) {
         return None;
     }
-    std::str::from_utf8(body)
-        .ok()?
-        .lines()
+    std::str::from_utf8(body).ok()
+}
+
+pub fn parse_peers(auth: &Key, pkt: &[u8]) -> Option<Vec<SocketAddr>> {
+    (signed_body(auth, PEERS, &[], pkt)?.lines())
         .map(|l| l.parse().ok())
+        .collect()
+}
+
+/// A VERSIONS packet: (name, version) of each player whose version is not ours; version "" for
+/// a client too old to send one.
+pub fn parse_versions(auth: &Key, pkt: &[u8]) -> Option<Vec<(String, String)>> {
+    // The type byte in the MAC too: a PEERS body cannot pass for this one.
+    signed_body(auth, VERSIONS, &[VERSIONS], pkt)?
+        .lines()
+        .map(|l| {
+            let (version, name) = l.split_once('\t')?;
+            Some((name.to_string(), version.to_string()))
+        })
         .collect()
 }
 
@@ -224,19 +253,74 @@ pub fn join(
     None
 }
 
+/// A player the server admitted.
+struct Member {
+    seen: Instant,
+    name: String,
+    /// Sent with their keepalives; None for a client older than the version check.
+    version: Option<String>,
+}
+
+/// Chat messages a sync answers with at most: a joiner gets a long chat over a few keepalives.
+const CHAT_BATCH: usize = 32;
+/// Chat messages kept per call: about 3 MB.
+const CHAT_KEPT: usize = 2000;
+
 /// Serveur : admet les invités, leur donne les adresses des autres pour le pair-à-pair,
 /// et relaie la voix (chiffrée, illisible pour lui) en secours quand le direct ne passe pas.
-/// `on_join(name, connected)` runs for each newcomer.
-pub fn serve(sock: UdpSocket, auth: Key, mut on_join: impl FnMut(&str, usize)) {
+/// Garde aussi le chat (chiffré lui aussi) tant que quelqu'un est dans l'appel.
+/// `on_change(name, connected, joined)` runs for each arrival (`joined`) and each departure
+/// worth telling: a player is gone MEMBER_TIMEOUT after their last packet (the server cannot
+/// read the voice channel's goodbye). Players go by name: someone back within `quiet` (network
+/// drop, restart) neither left nor joined, and a departure is told once they stayed away that long.
+pub fn serve(
+    sock: UdpSocket,
+    auth: Key,
+    quiet: Duration,
+    mut on_change: impl FnMut(&str, usize, bool),
+) {
     // Stateless cookies: proves the joiner owns its source address before we do any work for it.
     let cookie_key: Key = random();
     let cookie = |a: SocketAddr| mac(&cookie_key, a.to_string().as_bytes());
-    let mut members: HashMap<SocketAddr, Instant> = HashMap::new();
+    let mut members: HashMap<SocketAddr, Member> = HashMap::new();
+    // Names no longer in the call, since when: their departure is told after `quiet`.
+    let mut away: HashMap<String, Instant> = HashMap::new();
+    // The chat, sealed messages in order. A new epoch each time the call empties: a client
+    // holding an older chat starts over.
+    let (mut chat, mut epoch): (Vec<Vec<u8>>, [u8; 4]) = (Vec::new(), random());
     let mut pruned = Instant::now();
     let mut buf = [0; 1500];
     voice_priority(&sock);
+    // recv_from returns at least once a second: the last player's departure is announced
+    // even when no packet comes any more.
+    let _ = sock.set_read_timeout(Some(Duration::from_secs(1)));
     loop {
-        // Errors include Windows' ICMP "connection reset" from a departed client: ignore them.
+        if pruned.elapsed() >= Duration::from_secs(1) {
+            let gone: Vec<_> = (members.extract_if(|_, m| m.seen.elapsed() >= MEMBER_TIMEOUT)).collect();
+            for (addr, m) in gone {
+                println!("- {} {addr} ({} connectés)", m.name, members.len());
+                // Still there from another address (rejoined after a network change): not gone.
+                if !members.values().any(|o| o.name == m.name) {
+                    away.entry(m.name).or_insert_with(Instant::now);
+                }
+            }
+            let told: Vec<String> = (away.extract_if(|_, t| t.elapsed() >= quiet))
+                .map(|(name, _)| name)
+                .collect();
+            // Two told at once: the first announced leaves the second still counted.
+            let mut left = members.len() + told.len();
+            for name in told {
+                left -= 1;
+                on_change(&name, left, false);
+            }
+            if members.is_empty() && !chat.is_empty() {
+                chat.clear();
+                epoch = random();
+            }
+            pruned = Instant::now();
+        }
+        // Errors include Windows' ICMP "connection reset" from a departed client, and the
+        // timeout: ignore them.
         let Ok((n, from)) = sock.recv_from(&mut buf) else {
             continue;
         };
@@ -245,10 +329,6 @@ pub fn serve(sock: UdpSocket, auth: Key, mut on_join: impl FnMut(&str, usize)) {
         let Some(&kind) = pkt.first() else {
             continue;
         };
-        if pruned.elapsed() > Duration::from_secs(1) {
-            members.retain(|_, seen| seen.elapsed() < MEMBER_TIMEOUT);
-            pruned = Instant::now();
-        }
         let member = members.contains_key(&from);
         match kind {
             HELLO if n >= HELLO_LEN => {
@@ -261,25 +341,60 @@ pub fn serve(sock: UdpSocket, auth: Key, mut on_join: impl FnMut(&str, usize)) {
                 && tag_ok(cookie(from), &pkt[1..33])
                 && tag_ok(mac(&auth, &[&pkt[1..33], &pkt[65..]].concat()), &pkt[33..65]) =>
             {
-                if !member {
+                if let Some(m) = members.get_mut(&from) {
+                    m.seen = Instant::now();
+                } else {
                     let name = std::str::from_utf8(&pkt[65..])
                         .ok()
                         .and_then(clean_name)
                         .unwrap_or_else(|| "Quelqu'un".into());
                     // Name before the address: voix-invite greps the line ending in an invite.
                     println!("+ {name} {from} ({} connectés)", members.len() + 1);
-                    on_join(&name, members.len() + 1);
+                    let back = away.remove(&name).is_some() || members.values().any(|o| o.name == name);
+                    if !back {
+                        on_change(&name, members.len() + 1, true);
+                    }
+                    let version = None; // comes with the first keepalive, right after
+                    let seen = Instant::now();
+                    members.insert(from, Member { seen, name, version });
                 }
-                members.insert(from, Instant::now());
                 send_peers(&sock, &auth, &members, from);
             }
             KEEPALIVE if member => {
-                members.insert(from, Instant::now());
+                let m = members.get_mut(&from).unwrap();
+                m.seen = Instant::now();
+                // `[KEEPALIVE, version]` since the version check; older clients send the byte alone.
+                if n > 1 {
+                    m.version = std::str::from_utf8(&pkt[1..]).ok().and_then(clean_name);
+                }
                 send_peers(&sock, &auth, &members, from);
+                send_versions(&sock, &auth, &members, from);
             }
             VOICE if member => {
                 for &m in members.keys().filter(|&&m| m != from) {
                     let _ = sock.send_to(pkt, m);
+                }
+            }
+            CHAT if member && n > 1 + HEADER + TAG && n <= 1 + CHAT_MAX && pkt[1] == VOICE => {
+                let sealed = &pkt[1..];
+                // Its nonce (sender id, number) tells a message sent again (our answer was lost).
+                match chat.iter().position(|m| m[1..HEADER] == sealed[1..HEADER]) {
+                    Some(i) => send_chat(&sock, epoch, i, &chat[i], from),
+                    // shortcut: a full chat refuses new messages (the sender is told), drop the
+                    // oldest with a moving first index if calls ever get that chatty.
+                    None if chat.len() < CHAT_KEPT => {
+                        chat.push(sealed.to_vec());
+                        for &m in members.keys() {
+                            send_chat(&sock, epoch, chat.len() - 1, sealed, m);
+                        }
+                    }
+                    None => {}
+                }
+            }
+            CHAT_SYNC if member && n == 5 => {
+                let have = u32::from_be_bytes(pkt[1..5].try_into().unwrap()) as usize;
+                for (i, m) in chat.iter().enumerate().skip(have).take(CHAT_BATCH) {
+                    send_chat(&sock, epoch, i, m, from);
                 }
             }
             _ => {}
@@ -287,10 +402,32 @@ pub fn serve(sock: UdpSocket, auth: Key, mut on_join: impl FnMut(&str, usize)) {
     }
 }
 
+fn send_chat(sock: &UdpSocket, epoch: [u8; 4], index: usize, sealed: &[u8], to: SocketAddr) {
+    let pkt = [&[CHAT][..], &epoch, &(index as u32).to_be_bytes(), sealed].concat();
+    let _ = sock.send_to(&pkt, to);
+}
+
+/// To a client that sent its version: the players with another one (or none), "version\tname"
+/// per line. Empty when all agree, so a warning goes away once everyone updated. Names and
+/// versions have no tab or line break (`clean_name`).
+fn send_versions(sock: &UdpSocket, auth: &Key, members: &HashMap<SocketAddr, Member>, to: SocketAddr) {
+    let Some(mine) = members.get(&to).and_then(|m| m.version.as_ref()) else {
+        return; // too old to read this packet
+    };
+    let body: String = (members.iter())
+        .filter(|&(&a, m)| a != to && m.version.as_ref() != Some(mine))
+        .map(|(_, m)| format!("{}\t{}\n", m.version.as_deref().unwrap_or(""), m.name))
+        .collect();
+    let mut pkt = vec![VERSIONS];
+    pkt.extend_from_slice(body.as_bytes());
+    pkt.extend_from_slice(mac(auth, &[&[VERSIONS], body.as_bytes()].concat()).as_bytes());
+    let _ = sock.send_to(&pkt, to);
+}
+
 fn send_peers(
     sock: &UdpSocket,
     auth: &Key,
-    members: &HashMap<SocketAddr, Instant>,
+    members: &HashMap<SocketAddr, Member>,
     to: SocketAddr,
 ) {
     let body: String = members
@@ -381,20 +518,22 @@ mod tests {
         let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
         let addr = srv.local_addr().unwrap();
         let (tx, joined) = std::sync::mpsc::channel();
-        std::thread::spawn(move || serve(srv, auth, move |n, c| tx.send((n.to_string(), c)).unwrap()));
+        std::thread::spawn(move || {
+            serve(srv, auth, Duration::ZERO, move |n, c, j| tx.send((n.to_string(), c, j)).unwrap())
+        });
         let sock = || UdpSocket::bind("127.0.0.1:0").unwrap();
         let t = Duration::from_secs(2);
 
         let (a, b, intruder) = (sock(), sock(), sock());
         intruder.send_to(&[], addr).unwrap(); // must not crash the server
         assert_eq!(join(&a, addr, &auth, "Léa", t), Some(vec![]));
-        assert_eq!(joined.recv().unwrap(), ("Léa".into(), 1));
+        assert_eq!(joined.recv().unwrap(), ("Léa".into(), 1, true));
         // No name: what an older client sends.
         assert_eq!(
             join(&b, addr, &auth, "", t),
             Some(vec![a.local_addr().unwrap()])
         );
-        assert_eq!(joined.recv().unwrap(), ("Quelqu'un".into(), 2));
+        assert_eq!(joined.recv().unwrap(), ("Quelqu'un".into(), 2, true));
         assert_eq!(
             join(&intruder, addr, &random(), "Intrus", Duration::from_millis(700)),
             None
@@ -406,5 +545,82 @@ mod tests {
         let mut buf = [0; 16];
         let (n, _) = b.recv_from(&mut buf).unwrap();
         assert_eq!(&buf[..n], &[VOICE, 2]);
+
+        // Versions: Léa sends hers, b (an older client) none, so Léa is told b is behind.
+        let versions = |s: &UdpSocket, v: &str| {
+            s.set_read_timeout(Some(t)).unwrap();
+            s.send_to(&[&[KEEPALIVE], v.as_bytes()].concat(), addr).unwrap();
+            let mut buf = [0; 1500];
+            loop {
+                let (n, _) = s.recv_from(&mut buf).unwrap();
+                if let Some(v) = parse_versions(&auth, &buf[..n]) {
+                    return v;
+                }
+            }
+        };
+        assert_eq!(versions(&a, "v1"), [("Quelqu'un".into(), String::new())]);
+        assert_eq!(versions(&b, "v2"), [("Léa".into(), "v1".into())]);
+        assert_eq!(versions(&b, "v1"), []);
+        assert_eq!(versions(&a, "v1"), []);
+
+        // Both go quiet: each departure is announced, counting who is still there.
+        // (Who goes first depends on the prune's timing.)
+        let gone = [0, 1].map(|_| joined.recv_timeout(MEMBER_TIMEOUT * 2).unwrap());
+        let mut names = gone.clone().map(|g| g.0);
+        names.sort();
+        assert_eq!(names, ["Léa", "Quelqu'un"]);
+        assert_eq!(gone.map(|g| (g.1, g.2)), [(1, false), (0, false)]);
+    }
+
+    /// The same player again from another address (Wi-Fi to 4G) is not announced. The chat is
+    /// sent to everyone, sent again without a copy, and synced to whoever joins later.
+    #[test]
+    fn rejoins_are_quiet_and_chat_is_kept() {
+        let (auth, voice) = derive(&random());
+        let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = srv.local_addr().unwrap();
+        let (tx, told) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let quiet = Duration::from_secs(3600);
+            serve(srv, auth, quiet, move |n, c, j| tx.send((n.to_string(), c, j)).unwrap())
+        });
+        let t = Duration::from_secs(2);
+        let sock = || {
+            let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+            s.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+            s
+        };
+        // The next chat packet `s` gets, None if none comes.
+        let chat = |s: &UdpSocket| {
+            let mut buf = [0; 1500];
+            while let Ok((n, _)) = s.recv_from(&mut buf) {
+                if buf[0] == CHAT {
+                    return Some(buf[..n].to_vec());
+                }
+            }
+            None
+        };
+        let (a, a2, b, late) = (sock(), sock(), sock(), sock());
+        join(&a, addr, &auth, "Léa", t).unwrap();
+        assert_eq!(told.recv().unwrap(), ("Léa".into(), 1, true));
+        join(&a2, addr, &auth, "Léa", t).unwrap();
+        join(&b, addr, &auth, "Tom", t).unwrap();
+        assert_eq!(told.recv().unwrap(), ("Tom".into(), 3, true)); // Léa's second join: not told
+
+        let msg = sealed(&cipher(&voice), 1, b"Lea\nsalut");
+        let send = [&[CHAT][..], &msg].concat();
+        a.send_to(&send, addr).unwrap();
+        let got = chat(&b).unwrap();
+        assert_eq!((&got[5..9], &got[9..]), (&[0, 0, 0, 0][..], &msg[..]));
+        assert_eq!(chat(&a).unwrap(), got); // the sender's answer
+        a.send_to(&send, addr).unwrap(); // its answer lost: sent again
+        assert_eq!(chat(&a).unwrap(), got);
+        assert_eq!(chat(&b), None); // not a second message
+
+        join(&late, addr, &auth, "Zoé", t).unwrap();
+        late.send_to(&[CHAT_SYNC, 0, 0, 0, 0], addr).unwrap();
+        assert_eq!(chat(&late).unwrap(), got);
+        late.send_to(&[CHAT_SYNC, 0, 0, 0, 1], addr).unwrap();
+        assert_eq!(chat(&late), None);
     }
 }

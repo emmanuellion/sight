@@ -1,4 +1,25 @@
 fn main() {
+    // voix::VERSION: the release tag (release/build.sh and the CI set VOIX_VERSION), else what
+    // git says (v0.8.0-3-gabc1234 between tags), else Cargo's.
+    println!("cargo:rerun-if-env-changed=VOIX_VERSION");
+    for git in [".git/HEAD", ".git/refs"] {
+        if std::path::Path::new(git).exists() {
+            println!("cargo:rerun-if-changed={git}");
+        }
+    }
+    let version = std::env::var("VOIX_VERSION")
+        .ok()
+        .filter(|v| !v.is_empty())
+        .or_else(|| {
+            let out = std::process::Command::new("git")
+                .args(["describe", "--tags", "--always"])
+                .output()
+                .ok()?;
+            let v = String::from_utf8(out.stdout).ok()?.trim().to_string();
+            (out.status.success() && !v.is_empty()).then_some(v)
+        })
+        .unwrap_or_else(|| std::env::var("CARGO_PKG_VERSION").unwrap());
+    println!("cargo:rustc-env=VOIX_VERSION={version}");
     // Windows icon of client.exe and app.exe (+ DPI manifest for the app); does nothing elsewhere.
     #[cfg(feature = "client")]
     {

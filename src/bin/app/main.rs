@@ -5,12 +5,21 @@
 use cpal::traits::{DeviceTrait, HostTrait};
 use cpal::{Device, DeviceId};
 use gpui::{
-    App, Application, Bounds, Context, Entity, FocusHandle, FontWeight, Hsla, KeyDownEvent, SharedString,
-    Task, TitlebarOptions, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
-    WindowKind, WindowOptions, div, point, prelude::*, px, relative, rgb, rgba, size, svg,
+    Animation, AnimationExt, App, Application, Bounds, Context, Entity, FocusHandle, FontWeight, Hsla,
+    KeyDownEvent, ScrollHandle, SharedString, Task, TitlebarOptions, Window, WindowBackgroundAppearance,
+    WindowBounds, WindowHandle, WindowKind, WindowOptions, div, ease_out_quint, point, prelude::*,
+    pulsating_between, px, relative, rgb, rgba, size, svg,
 };
-use std::{borrow::Cow, path::PathBuf, time::Duration};
-use voix::{NAME_MAX, Person, Session, clean_name, default_device, level_pos, parse_invite};
+use std::{
+    borrow::Cow,
+    collections::HashMap,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+use voix::{
+    CHAT_TEXT, ChatLine, NAME_MAX, Person, Session, clean_name, default_device, level_pos,
+    parse_invite,
+};
 
 /// Intel Macs: the Swift bridges of ScreenCaptureKit ask for libswiftCompatibility56, which
 /// macOS 27's developer tools only ship for ARM. It only patches Swift runtimes older than macOS
@@ -28,6 +37,8 @@ const BG: u32 = 0x0F1316;
 const SIDEBAR: u32 = 0x141A1E;
 const SURFACE: u32 = 0x1A2025;
 const LINE: u32 = 0x2A3239;
+/// Under the pointer: a button whose resting colour is LINE.
+const HOVER: u32 = 0x36404A;
 const TEXT: u32 = 0xE9EDF0;
 const MUTED: u32 = 0x8B959E;
 const VOICE: u32 = 0x4CD6A8;
@@ -38,8 +49,15 @@ const RADIUS: f32 = 8.;
 const TILE_RADIUS: f32 = 12.;
 /// The main window's layout: the sidebar's width, the stage's margin, the call buttons' height.
 const SIDEBAR_W: f32 = 320.;
+const CHAT_W: f32 = 280.;
 const STAGE_PAD: f32 = 20.;
 const CONTROLS_H: f32 = 116.;
+
+/// Motion, a few things only: a switch's thumb, a panel or an enlarged tile coming in, the
+/// pulse of a connection on its way. Leaving is instant (GPUI does not keep a removed element).
+const DUR_FAST: Duration = Duration::from_millis(150);
+const DUR_BASE: Duration = Duration::from_millis(220);
+const PULSE: Duration = Duration::from_millis(1200);
 
 /// Threshold in dB (-60..0), -40 dB = RMS 0.01, the terminal client's default.
 const DEFAULT_DB: i32 = -40;
@@ -77,10 +95,19 @@ struct Voix {
     share_fps: u32,
     /// The screen's sound shared with it (saved).
     share_sound: bool,
+    /// Each player's volume by name, 0 to MAX_VOLUME (saved): set again at every call.
+    volumes: HashMap<String, f32>,
     /// The call's grid (players, cameras, screens), during a call.
     stage: Option<Entity<Stage>>,
+    /// The call's chat as received, the message being typed, its field, and the list's scroll.
+    chat: Vec<ChatLine>,
+    draft: String,
+    draft_focus: FocusHandle,
+    chat_scroll: ScrollHandle,
     /// The settings unfolded in the sidebar.
     settings_open: bool,
+    /// The switch clicked last, and when: its thumb slides then, not when the settings unfold.
+    switched: Option<(&'static str, Instant)>,
     connecting: bool,
     status: (String, u32),
     /// Mic level on the -60..0 dB bar (0..1), smoothed like the Android meter.
@@ -126,8 +153,19 @@ impl Voix {
             share_size: saved.get(8).and_then(|s| s.parse().ok()).unwrap_or(0),
             share_fps: saved.get(9).and_then(|s| s.parse().ok()).unwrap_or(30),
             share_sound: saved.get(10).is_none_or(|s| s != "0"),
+            volumes: (saved.get(12).map(String::as_str).unwrap_or(""))
+                .split('\t')
+                .collect::<Vec<_>>()
+                .chunks_exact(2)
+                .filter_map(|nv| Some((nv[0].to_string(), nv[1].parse().ok()?)))
+                .collect(),
             stage: None,
+            chat: Vec::new(),
+            draft: String::new(),
+            draft_focus: cx.focus_handle(),
+            chat_scroll: ScrollHandle::new(),
             settings_open: true,
+            switched: None,
             connecting: false,
             status: (String::new(), MUTED),
             level: 0.0,
@@ -149,6 +187,11 @@ impl Voix {
             );
         } else {
             self.level = level_pos(s.take_level()).max(self.level * 0.85); // jumps up, falls back smoothly
+            let new = s.chat(self.chat.len());
+            if !new.is_empty() {
+                self.chat.extend(new);
+                self.chat_scroll.scroll_to_bottom();
+            }
             let switched = [true, false].map(|input| s.recover(input).map(|d| (input, d)));
             for (input, dev) in switched.into_iter().flatten() {
                 self.recovered(input, dev);
@@ -222,6 +265,11 @@ impl Voix {
             self.share_fps.to_string(),
             (self.share_sound as u8).to_string(),
             self.overlay_opacity.to_string(),
+            // Names have no tab (`clean_name`): name, volume, name, volume…
+            (self.volumes.iter())
+                .map(|(name, v)| format!("{name}\t{v}"))
+                .collect::<Vec<_>>()
+                .join("\t"),
         ]);
     }
 
@@ -248,6 +296,119 @@ impl Voix {
                 .extend(text.chars().filter(|c| !c.is_control()).take(room));
         }
         self.save();
+    }
+
+    /// The chat field, typed like the name field. Enter sends, Ctrl/Cmd+V pastes.
+    fn type_chat(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
+        let k = &ev.keystroke;
+        let text = match k.key.as_str() {
+            "backspace" => {
+                self.draft.pop();
+                return;
+            }
+            "enter" => {
+                if let Some(s) = &self.session {
+                    s.send_chat(&self.draft);
+                }
+                self.draft.clear();
+                return;
+            }
+            "v" if k.modifiers.control || k.modifiers.platform => {
+                (cx.read_from_clipboard()).and_then(|c| c.text()).unwrap_or_default()
+            }
+            _ if k.modifiers.control || k.modifiers.platform => return,
+            _ => k.key_char.clone().unwrap_or_default(),
+        };
+        for c in text.chars().filter(|c| !c.is_control()) {
+            if self.draft.len() + c.len_utf8() > CHAT_TEXT {
+                break;
+            }
+            self.draft.push(c);
+        }
+    }
+
+    /// Beside the call: the messages, oldest first, and the field to write one.
+    fn chat_view(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let editing = self.draft_focus.is_focused(window);
+        let lines = self.chat.iter().map(|l| {
+            let who = match (l.name.as_str(), l.me) {
+                ("", _) => None,
+                (_, true) => Some(div().text_color(rgb(VOICE)).child("Toi")),
+                (name, false) => Some(div().text_color(rgb(MUTED)).child(name.to_string())),
+            };
+            div()
+                .flex()
+                .flex_col()
+                .text_sm()
+                .when_some(who, |d, who| d.child(who.text_xs().font_weight(FontWeight::SEMIBOLD)))
+                .child(
+                    div()
+                        .text_color(rgb(if l.name.is_empty() { HANGUP } else { TEXT }))
+                        .child(l.text.clone()),
+                )
+        });
+        div()
+            .w(px(CHAT_W))
+            .flex_none()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(SIDEBAR))
+            .border_l_1()
+            .border_color(rgb(LINE))
+            .child(
+                div()
+                    .px_4()
+                    .pt_4()
+                    .pb_2()
+                    .text_sm()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Chat de l'appel"),
+            )
+            .child(
+                div()
+                    .id("chat")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.chat_scroll)
+                    .px_4()
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .when(self.chat.is_empty(), |d| {
+                        d.child(div().text_sm().text_color(rgb(IDLE)).child(
+                            "Les messages restent tant que quelqu'un est dans l'appel.",
+                        ))
+                    })
+                    .children(lines),
+            )
+            .child(
+                div()
+                    .id("draft")
+                    .track_focus(&self.draft_focus)
+                    .m_3()
+                    .min_h(px(40.))
+                    .px_3()
+                    .py_2()
+                    .rounded(px(RADIUS))
+                    .bg(rgb(SURFACE))
+                    .border_1()
+                    .border_color(rgb(if editing { VOICE } else { SURFACE }))
+                    .cursor_text()
+                    .text_sm()
+                    .text_color(rgb(if self.draft.is_empty() && !editing { IDLE } else { TEXT }))
+                    .child(match (self.draft.as_str(), editing) {
+                        (d, true) => format!("{d}|"),
+                        ("", false) => "Écrire un message…".to_string(),
+                        (d, false) => d.to_string(),
+                    })
+                    .on_click(cx.listener(|this, _, window, _| window.focus(&this.draft_focus)))
+                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+                        this.type_chat(ev, cx);
+                        cx.notify();
+                    })),
+            )
     }
 
     /// Starts or stops our camera.
@@ -392,17 +553,14 @@ impl Voix {
                 ))),
             )
             .child(
-                switch_row(
+                self.switch_row(
                     "share-sound",
-                    "Partager aussi le son",
-                    "Le jeu, une vidéo… sans les voix de l'appel.",
+                    ("Partager aussi le son", "Le jeu, une vidéo… sans les voix de l'appel."),
                     self.share_sound,
+                    cx,
+                    |this| this.share_sound = !this.share_sound,
                 )
-                .mt_2()
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.share_sound = !this.share_sound;
-                    cx.notify();
-                })),
+                .mt_2(),
             )
             .child(div().mt_1().text_xs().text_color(rgb(MUTED)).child(format!(
                     "Jusqu'à {} Mbit/s envoyés pendant le partage.",
@@ -427,6 +585,8 @@ impl Voix {
                             .text_color(rgb(BG))
                             .font_weight(FontWeight::SEMIBOLD)
                             .cursor_pointer()
+                            .hover(|s| s.opacity(0.9))
+                            .active(|s| s.opacity(0.8))
                             .child("Partager")
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.start_share();
@@ -439,6 +599,13 @@ impl Voix {
                             cx.notify();
                         }),
                     )),
+            )
+            // Comes in: fades up from 8 px lower, its holder being pinned by the bottom (each
+            // opening is a new element, so it plays again).
+            .with_animation(
+                "share-panel-in",
+                Animation::new(DUR_BASE).with_easing(ease_out_quint()),
+                |d, t| d.opacity(t).mb(px(-8. * (1. - t))),
             )
     }
 
@@ -513,6 +680,9 @@ impl Voix {
                     Ok(s) => {
                         // The threshold may have changed while connecting.
                         s.set_threshold(this.threshold());
+                        for (name, v) in &this.volumes {
+                            s.set_volume(name, *v);
+                        }
                         this.session = Some(s);
                         this.apply_processing();
                         this.status = (String::new(), MUTED);
@@ -539,6 +709,8 @@ impl Voix {
         self.screen = None;
         self.share_panel = None;
         self.session = None;
+        self.chat.clear(); // kept only during the call
+        self.draft.clear();
         self.level = 0.0;
         self.status = (String::new(), MUTED);
     }
@@ -672,6 +844,18 @@ impl Voix {
             .justify_between()
             .child(div().text_xl().font_weight(FontWeight::BOLD).child("voix"))
             .when_some(state, |d, (text, color)| {
+                let dot = div().size(px(8.)).rounded_full().bg(rgb(color));
+                // Up to 5 s of handshake: the dot breathes meanwhile, so the wait shows it goes on.
+                let dot = if color == IDLE {
+                    dot.with_animation(
+                        "pending",
+                        Animation::new(PULSE).repeat().with_easing(pulsating_between(0.3, 1.)),
+                        |d, t| d.opacity(t),
+                    )
+                    .into_any_element()
+                } else {
+                    dot.into_any_element()
+                };
                 d.child(
                     div()
                         .flex()
@@ -679,7 +863,7 @@ impl Voix {
                         .gap_2()
                         .text_sm()
                         .text_color(rgb(MUTED))
-                        .child(div().size(px(8.)).rounded_full().bg(rgb(color)))
+                        .child(dot)
                         .child(text),
                 )
             })
@@ -787,7 +971,11 @@ impl Voix {
                     .bg(rgb(if busy { LINE } else { VOICE }))
                     .text_color(rgb(if busy { MUTED } else { BG }))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .when(!busy, |d| d.cursor_pointer().active(|s| s.opacity(0.85)))
+                    .when(!busy, |d| {
+                        (d.cursor_pointer())
+                            .hover(|s| s.opacity(0.92))
+                            .active(|s| s.opacity(0.85))
+                    })
                     .child(if busy { "Connexion…" } else { "Rejoindre" })
                     .on_click(cx.listener(|this, _, _, cx| {
                         if !this.connecting {
@@ -821,6 +1009,14 @@ impl Voix {
                     .rounded(px(RADIUS))
                     .hover(|d| d.bg(rgb(SURFACE)))
                     .child(div().flex_1().min_w(px(0.)).child(person_row(p, 32.)))
+                    .child(
+                        // Ping, direct or through the server, voice lost: red when it hurts.
+                        div()
+                            .flex_none()
+                            .text_xs()
+                            .text_color(rgb(if p.poor() { HANGUP } else { MUTED }))
+                            .child(p.quality()),
+                    )
                     .when(!p.me && !p.name.is_empty(), |d| {
                         d.child(volume_control(i, p, cx))
                     })
@@ -839,7 +1035,13 @@ impl Voix {
             .items_center()
             .justify_end()
             .pb_4()
-            .child(self.note(s.audio_error()).mb_2())
+            .child(
+                self.note(
+                    (s.audio_error().map(|e| format!("{e} : choisis un autre périphérique.")))
+                        .or_else(|| s.version_warning()),
+                )
+                .mb_2(),
+            )
             .child(
                 div()
                     .px_3()
@@ -904,20 +1106,22 @@ impl Voix {
                             })),
                     )
                     .child(
-                        control("hang-up", "hang-up", "Raccrocher", HANGUP).on_click(cx.listener(
-                            |this, _, _, cx| {
+                        // Set apart from the others: a missed click on Écran must not hang up.
+                        control("hang-up", "hang-up", "Raccrocher", HANGUP).ml_4().on_click(
+                            cx.listener(|this, _, _, cx| {
                                 this.hang_up();
                                 cx.notify();
-                            },
-                        )),
+                            }),
+                        ),
                     ),
             )
     }
 
-    /// The latest problem or event, in red when it needs the player.
-    fn note(&self, audio_error: Option<String>) -> gpui::Div {
-        let (text, color) = match audio_error {
-            Some(e) => (format!("{e} : choisis un autre périphérique."), HANGUP),
+    /// The latest problem or event, in red when it needs the player: `problem` (a dead device,
+    /// another version in the call) before the status.
+    fn note(&self, problem: Option<String>) -> gpui::Div {
+        let (text, color) = match problem {
+            Some(e) => (e, HANGUP),
             None => self.status.clone(),
         };
         div()
@@ -1021,45 +1225,36 @@ impl Voix {
                     .mt_4()
                     .flex()
                     .flex_col()
-                    .child(
-                        switch_row(
-                            "denoise",
-                            "Réduction de bruit",
-                            "Ventilateur, souffle, rue. +10 ms de latence.",
-                            self.denoise,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
+                    .child(self.switch_row(
+                        "denoise",
+                        ("Réduction de bruit", "Ventilateur, souffle, rue. +10 ms de latence."),
+                        self.denoise,
+                        cx,
+                        |this| {
                             this.denoise = !this.denoise;
                             this.apply_processing();
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        switch_row(
-                            "unecho",
-                            "Annulation d'écho",
-                            "Sans casque seulement. +8 ms de latence.",
-                            self.unecho,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        },
+                    ))
+                    .child(self.switch_row(
+                        "unecho",
+                        ("Annulation d'écho", "Sans casque seulement. +8 ms de latence."),
+                        self.unecho,
+                        cx,
+                        |this| {
                             this.unecho = !this.unecho;
                             this.apply_processing();
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        switch_row(
-                            "overlay",
-                            "Overlay en jeu",
-                            "Qui parle, en haut à gauche, par-dessus le jeu.",
-                            self.overlay_on,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        },
+                    ))
+                    .child(self.switch_row(
+                        "overlay",
+                        ("Overlay en jeu", "Qui parle, en haut à gauche, par-dessus le jeu."),
+                        self.overlay_on,
+                        cx,
+                        |this| {
                             this.overlay_on = !this.overlay_on;
                             this.save();
-                            cx.notify();
-                        })),
-                    )
+                        },
+                    ))
                     .when(self.overlay_on, |d| d.child(self.opacity_row(cx))),
             )
     }
@@ -1169,6 +1364,7 @@ fn small_button(id: impl Into<gpui::ElementId>, text: &'static str) -> gpui::Sta
         .text_sm()
         .text_color(rgb(TEXT))
         .cursor_pointer()
+        .hover(|s| s.bg(rgb(HOVER)))
         .active(|s| s.opacity(0.8))
         .child(text)
 }
@@ -1189,6 +1385,7 @@ fn control(
         .items_center()
         .gap_2()
         .cursor_pointer()
+        .group(id)
         .active(|s| s.opacity(0.8))
         .child(
             div()
@@ -1198,6 +1395,10 @@ fn control(
                 .items_center()
                 .justify_center()
                 .bg(rgb(bg))
+                // Anywhere over the button, label included: grey lightens, a colour softens.
+                .group_hover(id, move |s| {
+                    if bg == SURFACE { s.bg(rgb(LINE)) } else { s.opacity(0.88) }
+                })
                 .child(icon(icon_name, 22., if bg == VOICE { BG } else { TEXT })),
         )
         .child(
@@ -1209,46 +1410,74 @@ fn control(
         )
 }
 
-/// A setting: its name, what it does and costs, and a switch.
-fn switch_row(
-    id: &'static str,
-    title: &'static str,
-    detail: &'static str,
-    on: bool,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .py_2()
-        .flex()
-        .items_center()
-        .gap_4()
-        .cursor_pointer()
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(0.)) // let the text wrap instead of pushing the switch out
-                .flex()
-                .flex_col()
-                .child(div().text_sm().child(title))
-                .child(div().text_xs().text_color(rgb(MUTED)).child(detail)),
-        )
-        .child(
-            div()
-                .w(px(36.))
-                .h(px(20.))
-                .flex_none()
-                .p(px(2.))
-                .flex()
-                .when(on, |d| d.justify_end())
-                .rounded_full()
-                .bg(rgb(if on { VOICE } else { LINE }))
-                .child(
-                    div()
-                        .size(px(16.))
-                        .rounded_full()
-                        .bg(rgb(if on { BG } else { MUTED })),
-                ),
-        )
+impl Voix {
+    /// A setting: its name, what it does and costs, and a switch. A click runs `toggle`.
+    fn switch_row(
+        &self,
+        id: &'static str,
+        (title, detail): (&'static str, &'static str),
+        on: bool,
+        cx: &mut Context<Self>,
+        toggle: impl Fn(&mut Voix) + 'static,
+    ) -> gpui::Stateful<gpui::Div> {
+        // The thumb's left edge, off and on.
+        let (off_x, on_x) = (2., 18.);
+        let thumb = div()
+            .absolute()
+            .top(px(2.))
+            .left(px(if on { on_x } else { off_x }))
+            .size(px(16.))
+            .rounded_full()
+            .bg(rgb(if on { BG } else { MUTED }));
+        // Slides from the other side right after a click, so its id names that click.
+        let clicked = (self.switched)
+            .filter(|&(s, at)| s == id && at.elapsed() < DUR_FAST * 2)
+            .map(|(_, at)| at);
+        let thumb = match clicked {
+            Some(at) => thumb
+                .with_animation(
+                    SharedString::from(format!("{id}-{at:?}")),
+                    Animation::new(DUR_FAST).with_easing(ease_out_quint()),
+                    move |d, t| {
+                        let (from, to) = if on { (off_x, on_x) } else { (on_x, off_x) };
+                        d.left(px(from + (to - from) * t))
+                    },
+                )
+                .into_any_element(),
+            None => thumb.into_any_element(),
+        };
+        div()
+            .id(id)
+            .py_2()
+            .flex()
+            .items_center()
+            .gap_4()
+            .cursor_pointer()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.)) // let the text wrap instead of pushing the switch out
+                    .flex()
+                    .flex_col()
+                    .child(div().text_sm().child(title))
+                    .child(div().text_xs().text_color(rgb(MUTED)).child(detail)),
+            )
+            .child(
+                div()
+                    .w(px(36.))
+                    .h(px(20.))
+                    .flex_none()
+                    .relative()
+                    .rounded_full()
+                    .bg(rgb(if on { VOICE } else { LINE }))
+                    .child(thumb),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| {
+                toggle(this);
+                this.switched = Some((id, Instant::now()));
+                cx.notify();
+            }))
+    }
 }
 
 /// A player's initial in a disc, ringed in green while they talk.
@@ -1288,9 +1517,17 @@ fn volume_control(row: usize, p: &Person, cx: &mut Context<Voix>) -> impl IntoEl
         [-1., 1.].map(|delta| {
             let (name, now) = (p.name.clone(), p.volume);
             cx.listener(move |this: &mut Voix, _, _, cx| {
+                let v = (((now * 10.).round() + delta) / 10.).clamp(0., voix::MAX_VOLUME);
                 if let Some(s) = &this.session {
-                    s.set_volume(&name, ((now * 10.).round() + delta) / 10.);
+                    s.set_volume(&name, v);
                 }
+                // Kept for the next calls; back at 100 %, forgotten.
+                if v == 1. {
+                    this.volumes.remove(&name);
+                } else {
+                    this.volumes.insert(name.clone(), v);
+                }
+                this.save();
                 cx.notify();
             })
         }),
@@ -1408,6 +1645,7 @@ impl Render for Voix {
             .font_family(".SystemUIFont")
             .child(sidebar)
             .child(main)
+            .when(self.session.is_some(), |d| d.child(self.chat_view(window, cx)))
     }
 }
 
@@ -1588,7 +1826,7 @@ fn keep_on_top(window: &Window) {
 
 /// Settings file, one per line: invite, threshold (dB), mic id, output id, name, overlay on,
 /// noise reduction on, echo cancellation on, screen sharing size (index of SIZES), frame rate,
-/// sound on, and the overlay's background opacity (%).
+/// sound on, the overlay's background opacity (%), and the players' volumes.
 fn config_path() -> Option<PathBuf> {
     let env = |k| std::env::var_os(k).map(PathBuf::from);
     let base = if cfg!(windows) {

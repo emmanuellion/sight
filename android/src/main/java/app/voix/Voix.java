@@ -42,7 +42,7 @@ final class Voix {
 
     static native void setThreshold(float threshold);
 
-    /** How loud the player named `name` plays: 0 to 2, 1 as sent. Until hang-up. */
+    /** How loud the player named `name` plays: 0 to 2, 1 as sent. Until hang-up (the app saves it). */
     static native void setVolume(String name, float volume);
 
     /** Noise reduction: +10 ms of latency. On by default. */
@@ -52,10 +52,23 @@ final class Voix {
     static native void setEchoCancellation(boolean on);
 
     /**
-     * One line per player, us first: 4 flags '1'/'0' (talking, muted, deafened, me), then the
+     * One line per player, us first: 5 flags '1'/'0' (talking, muted, deafened, me, poor
+     * connection), the connection in words ("42 ms · relais", "" until known), a tab, then the
      * name ("" until it arrives).
      */
     static native String people();
+
+    /** Who in the call has another version than ours, as a sentence; "" when all agree. */
+    static native String versionWarning();
+
+    /** Sends a message to the call's chat: it shows in chat() once the server has it. */
+    static native void sendChat(String text);
+
+    /**
+     * The chat from message `from` on, one line each: '1' if ours else '0', the name ("" for a
+     * note from voix, e.g. a message that could not go), a tab, the text. "" if nothing new.
+     */
+    static native String chat(int from);
 
     /** False once hung up, including from the notification. */
     static native boolean inCall();

@@ -13,4 +13,12 @@ android {
         versionCode = 1
         versionName = '1.0'
     }
+    buildTypes {
+        // Releases are not "debuggable": over USB, a debuggable app's files (the invite, the
+        // call's key) can be read with `adb run-as`. Signed with the debug key all the same, the
+        // one release/build.sh keeps in ~/.android: an APK still installs over the previous one.
+        release {
+            signingConfig = signingConfigs.debug
+        }
+    }
 }

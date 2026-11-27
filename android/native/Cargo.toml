@@ -10,7 +10,11 @@ name = "voix_jni"
 crate-type = ["cdylib"]
 
 [dependencies]
-cpal = "0.18.2"
+# custom: the call's output opened by us, as a call rather than media (src/call_out.rs).
+cpal = { version = "0.18.2", features = ["custom"] }
 jni = "0.22.4"
 ndk-context = "0.1.1"
 voix = { path = "../..", features = ["video"] }
+
+[target.'cfg(target_os = "android")'.dependencies]
+libc = "0.2"

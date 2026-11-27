@@ -28,8 +28,10 @@ fn main() {
 
 fn run(lines: &Receiver<String>) -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().collect();
-    let invite = match args.get(1) {
-        Some(s) => s.clone(),
+    // Never an argument: the command line is visible to every user of the machine (ps, Task
+    // Manager) and stays in the shell's history. The invite is the call's key.
+    let invite = match std::env::var("VOIX_INVITE").ok().filter(|s| !s.is_empty()) {
+        Some(s) => s,
         None => {
             print!("Colle l'invitation puis appuie sur Entrée : ");
             std::io::Write::flush(&mut std::io::stdout())?;
@@ -37,7 +39,7 @@ fn run(lines: &Receiver<String>) -> Result<(), Box<dyn Error>> {
         }
     };
     parse_invite(&invite).ok_or("invitation mal formée (attendu : ip:port/clé)")?;
-    let threshold: f32 = args.get(2).map(|s| s.parse()).transpose()?.unwrap_or(0.01);
+    let threshold: f32 = args.get(1).map(|s| s.parse()).transpose()?.unwrap_or(0.01);
     let name = loop {
         print!("Ton nom (vu par les autres) : ");
         std::io::Write::flush(&mut std::io::stdout())?;
@@ -64,8 +66,11 @@ fn run(lines: &Receiver<String>) -> Result<(), Box<dyn Error>> {
     let mut s = Session::start(&invite, &name, &mic, &out, threshold)?;
     let (mut mic_id, mut out_id) = (mic.id().ok(), out.id().ok());
     let help = "Puis Entrée : m change de micro, s de sortie, c coupe/rétablit le micro, a le son,\n\
-                b la réduction de bruit (+10 ms, activée), e l'annulation d'écho sans casque (+8 ms). Ctrl+C pour quitter.";
+                b la réduction de bruit (+10 ms, activée), e l'annulation d'écho sans casque (+8 ms).\n\
+                Tout autre texte part dans le chat de l'appel. Ctrl+C pour quitter.";
     println!("Connecté. {help}");
+    let mut warned = None;
+    let mut chat_shown = 0;
     loop {
         std::thread::sleep(Duration::from_millis(50));
         if s.lost() {
@@ -124,11 +129,29 @@ fn run(lines: &Receiver<String>) -> Result<(), Box<dyn Error>> {
                     out_id = d.id().ok();
                     Ok(())
                 }),
-                _ => Ok(()),
+                "" => Ok(()),
+                text => {
+                    s.send_chat(text);
+                    continue; // shows once the server has it, with the others' messages
+                }
             };
             match switched {
                 Ok(()) => println!("{help}"),
                 Err(e) => println!("Erreur : {e} (rien n'a changé)"),
+            }
+        }
+        let warning = s.version_warning();
+        if warning != warned {
+            if let Some(w) = &warning {
+                println!("\n{w}");
+            }
+            warned = warning;
+        }
+        for line in s.chat(chat_shown) {
+            chat_shown += 1;
+            match line.name.as_str() {
+                "" => println!("\n{}", line.text),
+                name => println!("\n💬 {name} : {}", line.text),
             }
         }
         let talking: Vec<String> = (s.people().into_iter())

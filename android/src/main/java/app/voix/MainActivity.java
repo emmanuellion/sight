@@ -1,6 +1,8 @@
 package app.voix;
 
 import android.Manifest;
+import android.animation.ObjectAnimator;
+import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.ClipData;
@@ -13,6 +15,7 @@ import android.content.res.Configuration;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.graphics.Typeface;
+import android.graphics.drawable.InsetDrawable;
 import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
 import android.media.AudioManager;
@@ -31,6 +34,7 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
+import android.view.animation.AccelerateDecelerateInterpolator;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.AdapterView;
@@ -110,10 +114,16 @@ public class MainActivity extends Activity {
     private boolean connected;
     /** A phone call (or another app's call) is on: mic and sound off until it ends, then back as they were. */
     private boolean phoneCall, mutedBefore, deafenedBefore;
-    /** We put the phone in call mode ourselves (Bluetooth mic, see route()): not someone else's call. */
+    /** We put the phone in call mode ourselves (see route()): not someone else's call. */
     private boolean ourCallMode;
-    /** Volumes set during this call, in %, by player name (the call keeps them by name too). */
+    /** Volumes set, in %, by player name (saved as "volumes"): set again at every call. */
     private final Map<String, Integer> volumes = new HashMap<>();
+    /** Voix.versionWarning() as last shown. */
+    private String shownWarning = "";
+    /** The call's chat: its messages as shown (how many), the field to write one. */
+    private LinearLayout chat;
+    private int chatShown;
+    private EditText chatText;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     private final Runnable poll = new Runnable() {
@@ -141,6 +151,15 @@ public class MainActivity extends Activity {
             showVideos(Voix.videos());
             String problem = CallService.takeProblem();
             if (problem != null) setStatus(problem, R.color.hangup);
+            String said = Voix.chat(chatShown);
+            if (!said.isEmpty()) {
+                for (String line : said.split("\n")) showChat(line);
+            }
+            String warning = Voix.versionWarning();
+            if (!warning.equals(shownWarning)) {
+                shownWarning = warning;
+                setStatus(warning, R.color.hangup); // "" once everyone has the same version
+            }
             recovered(true);
             recovered(false);
             boolean talking = Voix.talking();
@@ -161,14 +180,27 @@ public class MainActivity extends Activity {
     private final AudioDeviceCallback devicesChanged = new AudioDeviceCallback() {
         @Override
         public void onAudioDevicesAdded(AudioDeviceInfo[] added) {
-            refreshDevices();
+            devicesChanged();
         }
 
         @Override
         public void onAudioDevicesRemoved(AudioDeviceInfo[] removed) {
-            refreshDevices();
+            devicesChanged();
         }
     };
+
+    /**
+     * Now, and once more when things settled: a Bluetooth headset shows up as a music device
+     * first, its call mode a moment later. Without the second pass the call stayed on the
+     * loudspeaker until the player picked another output and back.
+     */
+    private final Runnable settled = this::refreshDevices;
+
+    private void devicesChanged() {
+        refreshDevices();
+        ui.removeCallbacks(settled);
+        ui.postDelayed(settled, 1500);
+    }
 
     @Override
     protected void onCreate(Bundle saved) {
@@ -184,6 +216,16 @@ public class MainActivity extends Activity {
         overlayOn = findViewById(R.id.overlay);
         denoise = findViewById(R.id.denoise);
         unecho = findViewById(R.id.unecho);
+        // "name\tpercent" per line: names have no tab or line break.
+        for (String line : prefs.getString("volumes", "").split("\n")) {
+            String[] nv = line.split("\t");
+            if (nv.length == 2) {
+                try {
+                    volumes.put(nv[0], Integer.parseInt(nv[1]));
+                } catch (NumberFormatException ignored) {
+                }
+            }
+        }
         denoise.setChecked(prefs.getBoolean("denoise", true));
         unecho.setChecked(prefs.getBoolean("unecho", false));
         denoise.setOnCheckedChangeListener((box, on) -> applyProcessing());
@@ -295,6 +337,13 @@ public class MainActivity extends Activity {
             Voix.setDeafened(!Voix.deafened());
             showOff(Voix.muted(), Voix.deafened());
         });
+        chat = findViewById(R.id.chat);
+        chatText = findViewById(R.id.chat_text);
+        findViewById(R.id.chat_send).setOnClickListener(v -> sendChat());
+        chatText.setOnEditorActionListener((v, action, e) -> {
+            sendChat();
+            return true;
+        });
         micList.setOnItemSelectedListener(onPick(true));
         outList.setOnItemSelectedListener(onPick(false));
         audio.registerAudioDeviceCallback(devicesChanged, ui);
@@ -352,6 +401,7 @@ public class MainActivity extends Activity {
             case AudioDeviceInfo.TYPE_BLE_HEADSET: return "Bluetooth : " + d.getProductName(); // LE Audio
             case AudioDeviceInfo.TYPE_BUILTIN_MIC: return "Micro du téléphone";
             case AudioDeviceInfo.TYPE_BUILTIN_SPEAKER: return "Haut-parleur du téléphone";
+            case AudioDeviceInfo.TYPE_BUILTIN_EARPIECE: return "Écouteur du téléphone (à l’oreille)";
             case AudioDeviceInfo.TYPE_WIRED_HEADSET: return "Casque filaire";
             case AudioDeviceInfo.TYPE_WIRED_HEADPHONES: return "Écouteurs filaires";
             case AudioDeviceInfo.TYPE_USB_HEADSET: return "Casque USB";
@@ -365,10 +415,9 @@ public class MainActivity extends Activity {
     private void recovered(boolean input) {
         int id = Voix.recover(input);
         if (id == -2) return;
-        if (input) {
-            mic = id;
-            route(id);
-        } else out = id; // before the selection, so its listener does not rebuild the stream again
+        if (input) mic = id;
+        else out = id; // before the selection, so its listener does not rebuild the stream again
+        route(true);
         Spinner list = input ? micList : outList;
         int pos = Math.max(0, (input ? micIds : outIds).indexOf(id));
         list.setSelection(pos);
@@ -381,8 +430,8 @@ public class MainActivity extends Activity {
         if (input) mic = id;
         else out = id;
         if (!connected) return;
-        if (input) route(id);
-        String err = input ? Voix.setMic(id) : Voix.setOutput(id);
+        route(true);
+        String err = input ? Voix.setMic(id) : Voix.setOutput(outputId());
         if (!err.isEmpty()) Toast.makeText(this, err, Toast.LENGTH_LONG).show();
     }
 
@@ -500,12 +549,13 @@ public class MainActivity extends Activity {
                     ImageButton flip = new ImageButton(this);
                     flip.setImageResource(R.drawable.ic_flip_camera);
                     flip.setImageTintList(ColorStateList.valueOf(getColor(R.color.text)));
-                    flip.setBackgroundResource(R.drawable.circle);
+                    // A 40 dp disc in a 48 dp button: the size a finger needs, the look unchanged.
+                    flip.setBackground(new InsetDrawable(getDrawable(R.drawable.circle), dp(4)));
                     flip.setBackgroundTintList(ColorStateList.valueOf(getColor(R.color.bg)));
                     flip.setContentDescription("Retourner la caméra");
                     flip.setOnClickListener(v -> CallService.flipCamera(this));
-                    FrameLayout.LayoutParams fp = new FrameLayout.LayoutParams(dp(40), dp(40), Gravity.TOP | Gravity.END);
-                    fp.setMargins(0, dp(6), dp(6), 0);
+                    FrameLayout.LayoutParams fp = new FrameLayout.LayoutParams(dp(48), dp(48), Gravity.TOP | Gravity.END);
+                    fp.setMargins(0, dp(2), dp(2), 0); // the disc stays 6 dp from the corner
                     box.addView(flip, fp);
                 }
                 String key = e.getKey();
@@ -558,30 +608,116 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * A Bluetooth mic only sends sound in the headset's call mode, which Android switches on for the
-     * "communication device" (Android 12+; older versions do not list Bluetooth mics). The headset
-     * then also plays in call mode, mono and in lower quality, until another mic is chosen.
-     * The phone must be in call mode too: in normal mode Android keeps the sound on the headset's
-     * music mode, which call mode suspends (nothing heard, nothing recorded).
-     * Any other id (-1 at hang-up) gives the headset back its normal mode.
+     * The call goes the way phone calls go (its sound plays as a call, see call_out.rs): on the
+     * call volume, apart from the game's, which the volume keys then change. Android 12+: the
+     * phone in call mode, the sound and the mic on the "communication device": the output
+     * picked, or the Bluetooth headset whose mic is picked (its mic only works in its call mode,
+     * which carries its sound too), else a Bluetooth headset, a wired or USB one, the loudspeaker.
+     * The earpiece only when picked. Older versions: the phone stays in normal mode (in call mode
+     * a Bluetooth headset would go silent), the loudspeaker unless a headset or the earpiece.
+     * `on` false (hang-up) gives the phone, and the headset, back their normal mode.
      */
-    private void route(int micId) {
-        if (Build.VERSION.SDK_INT < 31) return;
-        for (AudioDeviceInfo m : audio.getDevices(AudioManager.GET_DEVICES_INPUTS)) {
-            int type = m.getType();
-            if (m.getId() != micId || (type != AudioDeviceInfo.TYPE_BLUETOOTH_SCO && type != AudioDeviceInfo.TYPE_BLE_HEADSET)) continue;
-            if (phoneCall) break; // never take the call mode from a phone call: set again once it ends
-            audio.setMode(AudioManager.MODE_IN_COMMUNICATION);
-            for (AudioDeviceInfo d : audio.getAvailableCommunicationDevices()) {
-                if (d.getType() == type && audio.setCommunicationDevice(d)) {
-                    ourCallMode = true;
-                    return;
-                }
+    private void route(boolean on) {
+        if (!on) {
+            if (Build.VERSION.SDK_INT >= 31) audio.clearCommunicationDevice();
+            else audio.setSpeakerphoneOn(false);
+            if (ourCallMode) audio.setMode(AudioManager.MODE_NORMAL);
+            ourCallMode = false;
+            setVolumeControlStream(AudioManager.USE_DEFAULT_STREAM_TYPE);
+            return;
+        }
+        setVolumeControlStream(AudioManager.STREAM_VOICE_CALL);
+        if (phoneCall) return; // never take the call mode from a phone call: set again once it ends
+        AudioDeviceInfo want = find(mic, AudioManager.GET_DEVICES_INPUTS);
+        if (want == null || !bluetooth(want.getType())) want = find(out, AudioManager.GET_DEVICES_OUTPUTS);
+        if (Build.VERSION.SDK_INT < 31) {
+            int type = want == null ? -1 : want.getType();
+            audio.setSpeakerphoneOn(type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER || (want == null && !headset()));
+            return;
+        }
+        audio.setMode(AudioManager.MODE_IN_COMMUNICATION);
+        ourCallMode = true;
+        AudioDeviceInfo best = null;
+        int bestRank = Integer.MAX_VALUE;
+        for (AudioDeviceInfo d : audio.getAvailableCommunicationDevices()) {
+            // The one picked first, else by kind (a Bluetooth headset picked but not ready yet too).
+            boolean picked = want != null && (d.getType() == want.getType()
+                    || (bluetooth(d.getType()) && bluetooth(want.getType()) && d.getAddress().equals(want.getAddress())));
+            int rank = picked ? -1 : autoRank(d.getType());
+            if (rank < bestRank) {
+                best = d;
+                bestRank = rank;
             }
         }
-        audio.clearCommunicationDevice();
-        audio.setMode(AudioManager.MODE_NORMAL);
-        ourCallMode = false;
+        if (best == null || !audio.setCommunicationDevice(best)) audio.clearCommunicationDevice();
+    }
+
+    /** Where the call goes on its own: a headset first, the loudspeaker last, never the earpiece. */
+    private static int autoRank(int type) {
+        switch (type) {
+            case AudioDeviceInfo.TYPE_BLE_HEADSET: return 0;
+            case AudioDeviceInfo.TYPE_BLUETOOTH_SCO: case AudioDeviceInfo.TYPE_HEARING_AID: return 1;
+            case AudioDeviceInfo.TYPE_WIRED_HEADSET: case AudioDeviceInfo.TYPE_WIRED_HEADPHONES:
+            case AudioDeviceInfo.TYPE_USB_HEADSET: return 2;
+            case AudioDeviceInfo.TYPE_BUILTIN_SPEAKER: return 3;
+            default: return Integer.MAX_VALUE;
+        }
+    }
+
+    private static boolean bluetooth(int type) {
+        return type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO || type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP
+                || type == AudioDeviceInfo.TYPE_BLE_HEADSET;
+    }
+
+    /** A headset of any kind plugged or paired: the loudspeaker stays off (Android 11 and older). */
+    private boolean headset() {
+        for (AudioDeviceInfo d : audio.getDevices(AudioManager.GET_DEVICES_OUTPUTS)) {
+            if (autoRank(d.getType()) < 3 || d.getType() == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP) return true;
+        }
+        return false;
+    }
+
+    /** The device with this id, null for -1 (automatic) or if it is gone. */
+    private AudioDeviceInfo find(int id, int kind) {
+        for (AudioDeviceInfo d : audio.getDevices(kind)) {
+            if (d.getId() == id) return d;
+        }
+        return null;
+    }
+
+    /** The output the call's stream opens: Android 12+ follows the communication device (route). */
+    private int outputId() {
+        return Build.VERSION.SDK_INT >= 31 ? -1 : out;
+    }
+
+    /** Sends what was typed to the call's chat; it shows once the server has it. */
+    private void sendChat() {
+        String text = chatText.getText().toString().trim();
+        if (text.isEmpty() || !connected) return;
+        Voix.sendChat(text);
+        chatText.setText("");
+    }
+
+    /** One line of Voix.chat(): '1' if ours, the name ("" for a note from voix), a tab, the text. */
+    private void showChat(String line) {
+        chatShown++;
+        int tab = line.indexOf('\t');
+        if (tab < 1) return;
+        boolean me = line.charAt(0) == '1';
+        String who = line.substring(1, tab), text = line.substring(tab + 1);
+        SpannableStringBuilder s = new SpannableStringBuilder();
+        if (!who.isEmpty()) {
+            s.append(me ? "Toi" : who, new ForegroundColorSpan(getColor(me ? R.color.voice : R.color.muted)), 0);
+            s.append("  ");
+        }
+        s.append(text);
+        TextView row = new TextView(this);
+        row.setText(s);
+        row.setTextColor(getColor(who.isEmpty() ? R.color.hangup : R.color.text));
+        row.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        row.setTextIsSelectable(true);
+        row.setPadding(0, dp(4), 0, dp(4));
+        chat.addView(row);
     }
 
     /**
@@ -635,13 +771,13 @@ public class MainActivity extends Activity {
         showCallState("Connexion…", R.color.idle);
         setStatus("", R.color.muted);
         float t = threshold();
-        int m = mic, o = out;
-        route(m);
+        int m = mic, o = out, oid = outputId();
+        route(true);
         // Started now, while the app is surely in front: Android 12+ refuses (and crashes the app)
         // once the player went back to the game during a slow connection.
         CallService.start(this);
         new Thread(() -> {
-            String err = Voix.start(inv, who, t, m, o);
+            String err = Voix.start(inv, who, t, m, oid);
             ui.post(() -> {
                 join.setEnabled(true);
                 join.setAlpha(1f);
@@ -652,17 +788,21 @@ public class MainActivity extends Activity {
                 } else if (!err.isEmpty()) {
                     CallService.stop(this);
                     callState.setVisibility(View.GONE);
-                    route(-1);
+                    pulse(false);
+                    route(false);
                     setEditable(true);
                     setStatus(err, R.color.hangup);
                 } else {
                     connected = true;
                     // The slider or the device lists may have changed while connecting.
                     Voix.setThreshold(threshold());
+                    for (Map.Entry<String, Integer> v : volumes.entrySet()) Voix.setVolume(v.getKey(), v.getValue() / 100f);
                     applyProcessing();
                     if (mic != m) use(true, mic, true);
                     if (out != o) use(false, out, true);
                     CallService.refresh(this); // its buttons, now that the call is up
+                    // The screen stays on while voix is in front: a call (a video) without touching it.
+                    getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                     joinBox.setVisibility(View.GONE);
                     callBox.setVisibility(View.VISIBLE);
                     ui.post(poll);
@@ -674,16 +814,21 @@ public class MainActivity extends Activity {
     private void hangUp() {
         Voix.stop();
         phoneCall = false;
-        volumes.clear();
-        route(-1);
+        shownWarning = "";
+        route(false);
         CallService.stop(this);
         connected = false;
+        getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         shownPeople = "";
         people.removeAllViews();
+        chat.removeAllViews(); // the chat lasts the call
+        chatShown = 0;
+        chatText.setText("");
         syncOverlay();
         showOff(false, false);
         callBox.setVisibility(View.GONE);
         callState.setVisibility(View.GONE);
+        pulse(false);
         joinBox.setVisibility(View.VISIBLE);
         sharePanel.setVisibility(View.GONE);
         closeFull();
@@ -708,6 +853,7 @@ public class MainActivity extends Activity {
     @Override
     protected void onDestroy() {
         ui.removeCallbacks(poll);
+        ui.removeCallbacks(settled);
         audio.unregisterAudioDeviceCallback(devicesChanged);
         if (connected) { // closing the app hangs up
             Voix.stop();
@@ -715,7 +861,7 @@ public class MainActivity extends Activity {
             connected = false;
             syncOverlay();
         }
-        route(-1);
+        route(false);
         super.onDestroy();
     }
 
@@ -763,6 +909,26 @@ public class MainActivity extends Activity {
         callState.setVisibility(View.VISIBLE);
         stateDot.setBackgroundTintList(ColorStateList.valueOf(getColor(color)));
         setIfChanged(stateText, text);
+        pulse(color == R.color.idle); // still connecting
+    }
+
+    /** The dot breathing while a connection is on its way (up to 5 s): the wait shows it goes on. */
+    private ObjectAnimator pulse;
+
+    private void pulse(boolean on) {
+        if (on && pulse == null) {
+            // Ends on full: with animations off in Android's settings, the dot just stays lit.
+            pulse = ObjectAnimator.ofFloat(stateDot, View.ALPHA, 0.3f, 1f);
+            pulse.setDuration(600);
+            pulse.setRepeatMode(ValueAnimator.REVERSE);
+            pulse.setRepeatCount(ValueAnimator.INFINITE);
+            pulse.setInterpolator(new AccelerateDecelerateInterpolator());
+            pulse.start();
+        } else if (!on && pulse != null) {
+            pulse.cancel();
+            pulse = null;
+            stateDot.setAlpha(1f);
+        }
     }
 
     /** Polled every 50 ms: setting the same text again would relayout the screen each time. */
@@ -802,7 +968,10 @@ public class MainActivity extends Activity {
         int disc = dp(small ? 24 : 36);
         for (String line : list.split("\n")) {
             boolean talking = line.charAt(0) == '1';
-            String who = line.length() > 4 ? line.substring(4) : "…";
+            int tab = line.indexOf('\t');
+            boolean named = tab + 1 < line.length();
+            String who = named ? line.substring(tab + 1) : "…";
+            String quality = line.substring(5, tab);
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
@@ -836,6 +1005,15 @@ public class MainActivity extends Activity {
             lp.setMarginStart(dp(small ? 8 : 12));
             row.addView(label, lp);
 
+            // Ping, direct or through the server, voice lost: red when it hurts.
+            if (!small && !quality.isEmpty()) {
+                TextView q = new TextView(this);
+                q.setText(quality);
+                q.setTextSize(12);
+                q.setTextColor(getColor(line.charAt(4) == '1' ? R.color.hangup : R.color.muted));
+                q.setPaddingRelative(0, 0, dp(8), 0);
+                row.addView(q);
+            }
             int volume = volumes.getOrDefault(who, 100);
             if (!small && volume != 100) {
                 TextView v = new TextView(this);
@@ -844,7 +1022,7 @@ public class MainActivity extends Activity {
                 v.setTextColor(getColor(R.color.muted));
                 row.addView(v);
             }
-            if (!small && line.charAt(3) == '0' && line.length() > 4) {
+            if (!small && line.charAt(3) == '0' && named) {
                 row.setOnClickListener(x -> askVolume(who));
                 label.setContentDescription(label.getContentDescription() + ", volume " + volume + " %, touche pour le régler");
             }
@@ -852,6 +1030,13 @@ public class MainActivity extends Activity {
             if (line.charAt(2) == '1') row.addView(mark(R.drawable.ic_headphones_off, "son coupé", small));
             box.addView(row, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(small ? 30 : 48)));
         }
+    }
+
+    /** The volumes, for the next calls (read back in onCreate). */
+    private void saveVolumes() {
+        StringBuilder b = new StringBuilder();
+        for (Map.Entry<String, Integer> v : volumes.entrySet()) b.append(v.getKey()).append('\t').append(v.getValue()).append('\n');
+        prefs.edit().putString("volumes", b.toString()).apply();
     }
 
     /** A slider for how loud `who` plays, 0 to 200 %, applied while it moves. */
@@ -871,8 +1056,10 @@ public class MainActivity extends Activity {
         bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
-                volumes.put(who, p);
+                if (p == 100) volumes.remove(who);
+                else volumes.put(who, p);
                 Voix.setVolume(who, p / 100f);
+                saveVolumes();
                 dialog.setTitle("Volume " + of(who) + " : " + p + " %");
             }
 

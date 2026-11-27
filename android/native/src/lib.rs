@@ -17,6 +17,16 @@ use voix::{
     video::{Kind, Preview, Quality},
 };
 
+#[cfg(target_os = "android")]
+mod call_out;
+#[cfg(target_os = "android")]
+use call_out::call_output;
+/// Elsewhere (tests on the build machine): as is.
+#[cfg(not(target_os = "android"))]
+fn call_output(dev: cpal::Device) -> cpal::Device {
+    dev
+}
+
 static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 /// Our camera and our shared screen (with its sound) while we send them, and what they look like.
 static CAMERA: Mutex<Option<(VideoOut, Preview)>> = Mutex::new(None);
@@ -33,7 +43,8 @@ fn device(id: jint, input: bool) -> Result<cpal::Device, Box<dyn Error>> {
     } else {
         cpal::default_host().device_by_id(&format!("aaudio:{id}").parse()?)
     };
-    Ok(dev.ok_or("périphérique audio débranché")?)
+    let dev = dev.ok_or("périphérique audio débranché")?;
+    Ok(if input { dev } else { call_output(dev) })
 }
 
 /// "" on success, else the error, as a Java string.
@@ -160,32 +171,105 @@ pub extern "system" fn Java_app_voix_Voix_recover(
     _: JClass,
     input: jboolean,
 ) -> jint {
-    session(|s| s.recover(input))
-        .flatten()
-        .and_then(|d| d.id().ok()?.id().parse().ok())
+    session(|s| {
+        let d = s.recover(input)?;
+        if !input {
+            let _ = s.set_output(&call_output(d.clone())); // opened by cpal as media: as a call again
+        }
+        Some(d)
+    })
+    .flatten()
+    .and_then(|d| d.id().ok()?.id().parse().ok())
         .unwrap_or(-2)
 }
 
-/// One line per player, us first: 4 flags as '1'/'0' (talking, muted, deafened, me), then the
-/// name (names never contain a line break: control characters are removed).
+/// One line per player, us first: 5 flags as '1'/'0' (talking, muted, deafened, me, poor
+/// connection), the connection in words (Person::quality), a tab, then the name (names never
+/// contain a tab or line break: control characters are removed).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_voix_Voix_people<'l>(
-    mut env: EnvUnowned<'l>,
+    env: EnvUnowned<'l>,
     _: JClass<'l>,
 ) -> JString<'l> {
     let text = session(|s| {
-        let flag = |b: bool| if b { '1' } else { '0' };
-        let rows: Vec<String> = (s.people().into_iter())
-            .map(|p| {
-                let flags = [p.talking, p.muted, p.deafened, p.me].map(flag);
-                format!("{}{}", String::from_iter(flags), p.name)
-            })
-            .collect();
+        let rows: Vec<String> = s.people().iter().map(person_line).collect();
         rows.join("\n")
     })
     .unwrap_or_default();
+    java_string(env, text)
+}
+
+/// One player's line of `people`, as MainActivity.showPeople reads it.
+fn person_line(p: &voix::Person) -> String {
+    let flag = |b: bool| if b { '1' } else { '0' };
+    let flags = [p.talking, p.muted, p.deafened, p.me, p.poor()].map(flag);
+    format!("{}{}\t{}", String::from_iter(flags), p.quality(), p.name)
+}
+
+/// The Java side reads 5 flags, the words up to the tab, the name after it: a change here
+/// without the same change there throws on every poll of the call screen.
+#[test]
+fn person_lines_keep_their_format() {
+    let p = voix::Person {
+        name: "Léa (2)".into(),
+        talking: true,
+        muted: false,
+        deafened: false,
+        me: false,
+        volume: 1.0,
+        ping: Some(42),
+        direct: false,
+        loss: Some(8),
+    };
+    // flags 1,0,0,0,1 (talking, poor), the words, a tab, the name.
+    assert_eq!(person_line(&p), "1000142 ms · relais · 8 % perdus\tLéa (2)");
+    let unnamed = voix::Person { name: String::new(), ping: None, loss: None, ..p };
+    assert_eq!(person_line(&unnamed), "10000\t");
+}
+
+/// Who in the call has another version, as a sentence; "" when all agree.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_voix_Voix_versionWarning<'l>(
+    env: EnvUnowned<'l>,
+    _: JClass<'l>,
+) -> JString<'l> {
+    java_string(env, session(|s| s.version_warning()).flatten().unwrap_or_default())
+}
+
+fn java_string(mut env: EnvUnowned<'_>, text: String) -> JString<'_> {
     env.with_env(|env| -> Result<_, jni::errors::Error> { JString::from_str(env, text) })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+/// Sends a chat message to the call.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_voix_Voix_sendChat<'l>(
+    mut env: EnvUnowned<'l>,
+    _: JClass<'l>,
+    text: JString<'l>,
+) {
+    let text = env
+        .with_env(|_| -> Result<_, jni::errors::Error> { Ok(text.to_string()) })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    session(|s| s.send_chat(&text));
+}
+
+/// The chat from message `from` on, one line each: '1' if ours else '0', the name ("" for a
+/// note from voix), a tab, the text. Neither has a tab or line break (control characters go).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_voix_Voix_chat<'l>(
+    env: EnvUnowned<'l>,
+    _: JClass<'l>,
+    from: jint,
+) -> JString<'l> {
+    let text = session(|s| {
+        let lines: Vec<String> = (s.chat(from.max(0) as usize).iter())
+            .map(|l| format!("{}{}\t{}", if l.me { '1' } else { '0' }, l.name, l.text))
+            .collect();
+        lines.join("\n")
+    })
+    .unwrap_or_default();
+    java_string(env, text)
 }
 
 /// False once hung up, including from the notification (CallService).

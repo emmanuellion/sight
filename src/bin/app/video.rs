@@ -121,7 +121,7 @@ impl Stage {
             });
         };
         for p in &self.people {
-            // shortcut: a camera goes to the player by name, the only link videos have to players.
+            // A camera goes to the player by name: unique in the call (see Person::name).
             let picture = if p.me {
                 mine(Kind::Camera)
             } else {
@@ -255,6 +255,7 @@ impl Render for Stage {
                 .overflow_hidden()
                 .bg(rgb(SURFACE))
                 .cursor_pointer()
+                .hover(|s| s.bg(rgb(LINE))) // seen around a picture, and behind an initial
                 .child(body)
                 // The ring of who talks: drawn over the picture, it never moves it.
                 .child(
@@ -304,7 +305,12 @@ impl Render for Stage {
                     .flex_col()
                     .items_center()
                     .gap(px(gap))
-                    .child(tile(big, bw, bh, cx))
+                    // Fades in, once per tile enlarged (its id names it).
+                    .child(tile(big, bw, bh, cx).with_animation(
+                        SharedString::from(format!("enlarged-{focus}")),
+                        Animation::new(DUR_BASE).with_easing(ease_out_quint()),
+                        |d, t| d.opacity(t),
+                    ))
                     .child(
                         div().flex().gap(px(gap)).children(
                             (0..tiles.len())
@@ -371,5 +377,6 @@ pub fn choice(id: SharedString, text: String, picked: bool) -> gpui::Stateful<gp
         .text_sm()
         .text_color(rgb(if picked { TEXT } else { MUTED }))
         .cursor_pointer()
+        .when(!picked, |d| d.hover(|s| s.bg(rgb(LINE)).text_color(rgb(TEXT))))
         .child(text)
 }
