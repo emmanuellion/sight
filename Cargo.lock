@@ -5376,6 +5376,40 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
 
 [[package]]
+name = "sight"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "chacha20poly1305",
+ "cpal",
+ "embed-resource",
+ "getrandom 0.4.3",
+ "gpui",
+ "image",
+ "nnnoiseless",
+ "nokhwa",
+ "openh264",
+ "opus",
+ "raw-window-handle",
+ "screencapturekit",
+ "socket2",
+ "sonora",
+ "wasapi",
+ "xcap",
+]
+
+[[package]]
+name = "sight-android"
+version = "0.1.0"
+dependencies = [
+ "cpal",
+ "jni",
+ "libc",
+ "ndk-context",
+ "sight",
+]
+
+[[package]]
 name = "signal-hook-registry"
 version = "1.4.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6480,40 +6514,6 @@ name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
-
-[[package]]
-name = "voix"
-version = "0.1.0"
-dependencies = [
- "blake3",
- "chacha20poly1305",
- "cpal",
- "embed-resource",
- "getrandom 0.4.3",
- "gpui",
- "image",
- "nnnoiseless",
- "nokhwa",
- "openh264",
- "opus",
- "raw-window-handle",
- "screencapturekit",
- "socket2",
- "sonora",
- "wasapi",
- "xcap",
-]
-
-[[package]]
-name = "voix-android"
-version = "0.1.0"
-dependencies = [
- "cpal",
- "jni",
- "libc",
- "ndk-context",
- "voix",
-]
 
 [[package]]
 name = "vswhom"
