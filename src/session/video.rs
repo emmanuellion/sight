@@ -219,9 +219,11 @@ impl VideoFeed {
     /// compare with `Arc::ptr_eq` to redraw only when it changed.
     pub fn videos(&self) -> Vec<Video> {
         let members = self.0.members.lock().unwrap();
+        // Players still in the call only: a hung-up player's last image waits STALE to go.
         let mut videos: Vec<Video> = (self.0.video.pictures.lock().unwrap().iter())
-            .map(|((id, kind), (picture, _))| Video {
-                name: members.get(id).map(|m| m.name.clone()).unwrap_or_default(),
+            .filter_map(|((id, kind), (picture, _))| Some((members.get(id)?, kind, picture)))
+            .map(|(m, kind, picture)| Video {
+                name: m.name.clone(),
                 kind: *kind,
                 picture: picture.clone(),
             })

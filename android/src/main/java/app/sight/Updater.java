@@ -58,6 +58,12 @@ final class Updater {
      * (the answer comes back to MainActivity as INSTALLED). The first time, Android wants the
      * player to allow sight to install apps: its settings open, then a second tap installs.
      */
+    /**
+     * An install handed to Android and not answered yet: MainActivity takes an INSTALLED intent
+     * only then (it is exported, any app could send one).
+     */
+    static volatile boolean installing;
+
     static void install(Activity a, String apk, Consumer<String> problem) {
         if (Build.VERSION.SDK_INT >= 26 && !a.getPackageManager().canRequestPackageInstalls()) {
             a.startActivity(new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + a.getPackageName())));
@@ -71,6 +77,9 @@ final class Updater {
                 id = installer.createSession(new PackageInstaller.SessionParams(PackageInstaller.SessionParams.MODE_FULL_INSTALL));
                 try (PackageInstaller.Session session = installer.openSession(id)) {
                     HttpURLConnection c = (HttpURLConnection) new URL(apk).openConnection();
+                    // A stalled network fails instead of leaving "Téléchargement…" forever.
+                    c.setConnectTimeout(10000);
+                    c.setReadTimeout(30000);
                     try (InputStream in = c.getInputStream(); OutputStream out = session.openWrite("sight.apk", 0, c.getContentLengthLong())) {
                         byte[] buf = new byte[64 * 1024];
                         for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
@@ -79,6 +88,7 @@ final class Updater {
                     // Mutable: the installer adds its answer to it.
                     int flags = PendingIntent.FLAG_UPDATE_CURRENT | (Build.VERSION.SDK_INT >= 31 ? PendingIntent.FLAG_MUTABLE : 0);
                     Intent back = new Intent(a, MainActivity.class).setAction(INSTALLED);
+                    installing = true;
                     session.commit(PendingIntent.getActivity(a, 0, back, flags).getIntentSender());
                 }
             } catch (Exception e) {

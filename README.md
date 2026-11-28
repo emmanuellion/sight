@@ -108,11 +108,13 @@ voix perdue en route quand il parle (« 3 % perdus »). En rouge au-delà de 150
 Deux joueurs du même nom apparaissent comme « Léa » et « Léa (2) », chacun avec son volume et sa
 caméra.
 
-Dans la partie Audio, deux réglages retenus : **Réduction de bruit** (+10 ms, activée) et
+Les réglages sont dans le panneau de gauche sur PC et Mac (le bouton en bas à gauche le cache ou
+l'affiche, retenu), et derrière l'icône en haut à droite sur Android. Deux réglages audio retenus : **Réduction de bruit** (+10 ms, activée) et
 **Annulation d'écho** (+8 ms, à cocher seulement sans casque). Pour la latence la plus basse,
-décochez les deux.
+décochez les deux. Sur PC et Mac, **Thème** : Système (suit le mode clair ou sombre de l'ordinateur),
+Clair ou Sombre.
 
-La barre du micro montre votre niveau. Le **trait blanc** est le seuil au-delà duquel la voix est
+La barre du micro montre votre niveau. Le **trait** est le seuil au-delà duquel la voix est
 envoyée : `−` et `+` le règlent (un curseur sur Android). L'appli retient l'invitation et le seuil,
 ainsi que les périphériques sur PC et Mac.
 
@@ -125,11 +127,13 @@ liste. Débrancher ou éteindre un casque en cours d'appel repasse le micro et l
 **Automatique**. Pendant un appel téléphonique, sight coupe le micro et le son, puis les remet comme
 avant à la fin. L'écran ne se met pas en veille tant que l'appli est affichée pendant un appel.
 
-**Chat** : pendant l'appel, on peut aussi s'écrire (à droite sur PC et Mac, sous l'appel sur
-Android ; dans la version terminal, tout texte qui n'est pas une commande). Chiffré comme la voix,
-le serveur le garde sans pouvoir le lire, et le montre à ceux qui arrivent, tant que quelqu'un est
-dans l'appel : quand le dernier part, il est effacé. Il faut un serveur à jour. Le bouton **Chat**
-l'affiche ou le masque (retenu) ; masqué, il compte les messages arrivés depuis.
+**Chat** : pendant l'appel, on peut aussi s'écrire (un panneau à droite sur PC et Mac, qui monte du
+bas sur Android ; dans la version terminal, tout texte qui n'est pas une commande). Chiffré comme
+la voix, le serveur le garde sans pouvoir le lire, et le montre à ceux qui arrivent, tant que
+quelqu'un est dans l'appel : quand le dernier part, il est effacé. Il faut un serveur à jour. Son
+bouton l'ouvre ou le ferme ; fermé, une pastille compte les messages des autres arrivés depuis. Sur
+Android, quand sight n'est pas à l'écran, ces messages arrivent aussi en notification ; la toucher
+ouvre le chat.
 
 Un son de deux notes quand quelqu'un rejoint l'appel (montantes) ou le quitte (descendantes),
 vous compris.

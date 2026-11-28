@@ -24,10 +24,11 @@
         android:icon="@mipmap/ic_launcher"
         android:label="sight"
         android:theme="@style/Sight">
-        <!-- configChanges: rotating, folding, dark mode or font size must not recreate the activity: that hangs up the call. -->
+        <!-- configChanges: rotating, folding, dark mode, font size, language or bold text must not
+             recreate the activity: that hangs up the call. -->
         <activity
             android:name=".MainActivity"
-            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|fontScale"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden|keyboard|navigation|uiMode|density|fontScale|locale|layoutDirection|fontWeightAdjustment|colorMode|touchscreen|grammaticalGender"
             android:exported="true"
             android:launchMode="singleTask"
             android:windowSoftInputMode="adjustResize">

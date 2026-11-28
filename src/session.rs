@@ -763,7 +763,11 @@ impl Shared {
     /// the player list is locked, which the audio thread waits on.
     fn chime(&self, join: bool) {
         let sound = &self.chime_sounds[join as usize];
-        self.chimes.lock().unwrap().extend(sound);
+        let mut chimes = self.chimes.lock().unwrap();
+        // A second at most waiting: a flood of new ids (a buggy or hostile client) stays quiet.
+        if chimes.len() < RATE as usize {
+            chimes.extend(sound);
+        }
     }
 
     /// Every player's voice and screen sound into `mono`, each at its volume.
@@ -779,9 +783,11 @@ impl Shared {
 
     /// `[CHAT, epoch, index, message]` from the server: taken if it is the next one we miss.
     /// Answers ours too, so we stop sending it again.
-    fn chat_heard(&self, pkt: &mut [u8]) {
+    /// True when a sync's batch may have just ended: ask for the next at once, not at the next
+    /// keepalive (a long chat took a minute to reach a joiner, live messages waiting behind it).
+    fn chat_heard(&self, pkt: &mut [u8]) -> bool {
         let Some((head, sealed)) = pkt.split_at_mut_checked(9) else {
-            return;
+            return false;
         };
         let epoch: [u8; 4] = head[1..5].try_into().unwrap();
         let index = u32::from_be_bytes(head[5..9].try_into().unwrap());
@@ -808,17 +814,23 @@ impl Shared {
             (chat.epoch, chat.have) = (epoch, 0); // the call emptied while we were away
         }
         if index != chat.have {
-            return; // a copy, or one we missed something before: the next sync brings them in order
+            return false; // a copy, or one we missed something before: the next sync brings them in order
         }
         chat.have += 1;
         chat.lines.extend(line); // one we cannot read still counts, or we would wait for it forever
+        (chat.have as usize).is_multiple_of(crate::CHAT_BATCH)
+    }
+
+    /// Asks the server for the messages after those we have.
+    fn chat_sync(&self, sock: &UdpSocket) {
+        let have = self.chat.lock().unwrap().have;
+        let _ = sock.send_to(&[&[CHAT_SYNC][..], &have.to_be_bytes()].concat(), self.server);
     }
 
     /// With each keepalive: asks for what we miss, sends ours again until answered, then gives up.
     fn chat_tick(&self, sock: &UdpSocket) {
+        self.chat_sync(sock);
         let mut chat = self.chat.lock().unwrap();
-        let sync = [&[CHAT_SYNC][..], &chat.have.to_be_bytes()].concat();
-        let _ = sock.send_to(&sync, self.server);
         let Chat { lines, pending, .. } = &mut *chat;
         pending.retain(|(pkt, text, at)| {
             if at.elapsed() < CHAT_GIVE_UP {
@@ -964,6 +976,9 @@ fn receive(rx: UdpSocket, sh: &Shared, auth: &Key, mix: &Speakers) {
             };
             *sh.peers.lock().unwrap() = p;
             last_peers = Instant::now();
+            // join() resends on a slow network: an extra answer must not time a keepalive sent
+            // before the drop (a ping of seconds, the video lowered).
+            asked = None;
             let _ = rx.set_read_timeout(Some(RECV_TIMEOUT)); // join() set its own
         }
         if last_keepalive.elapsed() >= KEEPALIVE_EVERY {
@@ -995,7 +1010,9 @@ fn receive(rx: UdpSocket, sh: &Shared, auth: &Key, mix: &Speakers) {
             continue;
         }
         if from == sh.server && pkt.first() == Some(&CHAT) {
-            sh.chat_heard(pkt);
+            if sh.chat_heard(pkt) {
+                sh.chat_sync(&rx);
+            }
             continue;
         }
         if from == sh.server && pkt.first() == Some(&VERSIONS) {
@@ -1011,8 +1028,12 @@ fn receive(rx: UdpSocket, sh: &Shared, auth: &Key, mix: &Speakers) {
             continue;
         };
         let mut speakers = mix.lock().unwrap();
+        // shortcut: a decoder per (id, track) is never freed, so new ids stop at 64 (a buggy or
+        // hostile client sending random ids); free departed ones if calls ever get that big.
+        let full = speakers.len() >= 64;
         let sp = match speakers.entry((id, track)) {
             Entry::Occupied(e) => e.into_mut(),
+            Entry::Vacant(_) if full => continue,
             Entry::Vacant(e) => {
                 let Ok(sp) = Speaker::new() else { continue };
                 e.insert(sp)
@@ -1908,6 +1929,14 @@ fn chat_follows_the_server() {
     sh.chat_heard(&mut from(&voice, 2, 1, [7; 8], 9, b"Lea\nre"));
     assert_eq!(shown().len(), 4);
     assert_eq!(shown()[3], "Lea:re");
+
+    // A long chat comes by batches: the batch's last message asks for the next at once.
+    let batch: Vec<bool> = (2..crate::CHAT_BATCH as u32)
+        .map(|i| sh.chat_heard(&mut from(&voice, 2, i, [7; 8], 10 + i, b"Lea
+x")))
+        .collect();
+    assert_eq!(batch.iter().filter(|&&b| b).count(), 1);
+    assert!(batch.last().unwrap()); // the 32nd
 }
 
 /// A volume set by name scales that player alone; a player whose name has not arrived yet, or

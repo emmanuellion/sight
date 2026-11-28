@@ -5,6 +5,10 @@ import android.animation.ObjectAnimator;
 import android.animation.ValueAnimator;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
@@ -35,6 +39,8 @@ import android.view.View;
 import android.view.ViewGroup;
 import android.view.WindowManager;
 import android.view.animation.AccelerateDecelerateInterpolator;
+import android.view.animation.OvershootInterpolator;
+import android.view.animation.PathInterpolator;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.AdapterView;
@@ -94,7 +100,6 @@ public class MainActivity extends Activity {
         ImageView image;
         String label;
         Bitmap bitmap;
-        ByteBuffer pixels;
         long version;
     }
     private TextView muteLabel, deafenLabel, summary, stateText;
@@ -124,13 +129,24 @@ public class MainActivity extends Activity {
     private LinearLayout chat;
     private int chatShown;
     private EditText chatText;
-    /** The chat shown or hidden (saved as "chat_open"), its box and button; messages read so far. */
-    private boolean chatOpen;
-    private int chatSeen;
-    private View chatBox, chatEmpty;
+    /** The others' messages come while the chat was closed (its badge), the author of the last one. */
+    private int chatUnread;
+    private String chatLast = "";
+    private View chatEmpty;
     private android.widget.ScrollView chatScroll;
     private ImageButton chatToggle;
-    private TextView chatLabel;
+    private TextView chatBadge;
+    /** The others' messages that came while sight was not in front, as notified ("Léa : salut"). */
+    private final List<String> notified = new ArrayList<>();
+    private static final String CHAT_CHANNEL = "chat", OPEN_CHAT = "app.sight.OPEN_CHAT";
+    private static final int CHAT_NOTIFICATION = 2; // the call's own is 1
+    /** The chat and the settings rise from the bottom as sheets over a dimmed screen; the open one. */
+    private View chatSheet, settingsSheet, scrim, callBar, sheet;
+    /** Back closes the open sheet (Android 13+, as backCloses for the full screen video). */
+    private android.window.OnBackInvokedCallback backClosesSheet;
+    /** Coming in decelerates, leaving accelerates and is shorter. */
+    private static final PathInterpolator EASE_OUT = new PathInterpolator(0.22f, 1f, 0.36f, 1f);
+    private static final PathInterpolator EASE_IN = new PathInterpolator(0.55f, 0f, 1f, 0.45f);
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     private final Runnable poll = new Runnable() {
@@ -160,7 +176,15 @@ public class MainActivity extends Activity {
             if (problem != null) setStatus(problem, R.color.hangup);
             String said = Sight.chat(chatShown);
             if (!said.isEmpty()) {
-                for (String line : said.split("\n")) showChat(line);
+                List<String> theirs = new ArrayList<>();
+                for (String line : said.split("\n")) {
+                    showChat(line);
+                    // The others' messages only: not ours, not sight's notes ("" as name).
+                    int tab = line.indexOf('\t');
+                    if (tab > 1 && line.charAt(0) != '1') theirs.add(line.substring(1, tab) + " : " + line.substring(tab + 1));
+                }
+                notifyChat(theirs);
+                if (sheet != chatSheet) chatUnread += theirs.size(); // ours, or sight's notes, are not news
                 // The newest at the bottom, in view (scrollTo: the field being typed in keeps the focus).
                 chatScroll.post(() -> chatScroll.scrollTo(0, chat.getHeight()));
                 showChatButton();
@@ -349,11 +373,14 @@ public class MainActivity extends Activity {
         });
         chat = findViewById(R.id.chat);
         chatText = findViewById(R.id.chat_text);
-        chatBox = findViewById(R.id.chat_box);
+        chatSheet = findViewById(R.id.chat_sheet);
+        settingsSheet = findViewById(R.id.settings_sheet);
+        scrim = findViewById(R.id.scrim);
+        callBar = findViewById(R.id.call_bar);
         chatEmpty = findViewById(R.id.chat_empty);
         chatScroll = findViewById(R.id.chat_scroll);
         chatToggle = findViewById(R.id.chat_toggle);
-        chatLabel = findViewById(R.id.chat_label);
+        chatBadge = findViewById(R.id.chat_badge);
         Button update = findViewById(R.id.update);
         Updater.check(Sight.version(), (tag, apk) -> {
             update.setText("Mettre à jour (" + tag + ")");
@@ -368,14 +395,11 @@ public class MainActivity extends Activity {
                 });
             });
         });
-        chatOpen = prefs.getBoolean("chat_open", true);
-        showChatButton();
-        chatToggle.setOnClickListener(v -> {
-            chatOpen = !chatOpen;
-            prefs.edit().putBoolean("chat_open", chatOpen).apply();
-            showChatButton();
-            if (chatOpen) chatScroll.post(() -> chatScroll.scrollTo(0, chat.getHeight()));
-        });
+        chatToggle.setOnClickListener(v -> openSheet(chatSheet));
+        findViewById(R.id.settings).setOnClickListener(v -> openSheet(settingsSheet));
+        findViewById(R.id.chat_close).setOnClickListener(v -> closeSheet());
+        findViewById(R.id.settings_close).setOnClickListener(v -> closeSheet());
+        scrim.setOnClickListener(v -> closeSheet());
         findViewById(R.id.chat_send).setOnClickListener(v -> sendChat());
         chatText.setOnEditorActionListener((v, action, e) -> {
             sendChat();
@@ -486,14 +510,29 @@ public class MainActivity extends Activity {
     @Override
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
-        if (!Updater.INSTALLED.equals(intent.getAction())) return;
-        int status = intent.getIntExtra(android.content.pm.PackageInstaller.EXTRA_STATUS, -1);
+        if (OPEN_CHAT.equals(intent.getAction())) { // a tap on the chat's notification
+            if (connected) openSheet(chatSheet);
+            return;
+        }
+        // Only while our own install waits for its answer: this activity is exported, and another
+        // app's fake "installed" would make us start whatever activity it put in (or crash).
+        if (!Updater.INSTALLED.equals(intent.getAction()) || !Updater.installing) return;
+        // No status: not from the installer (-1, the default before, is "pending user action").
+        int status = intent.getIntExtra(android.content.pm.PackageInstaller.EXTRA_STATUS, Integer.MIN_VALUE);
+        if (status == Integer.MIN_VALUE) return;
         if (status == android.content.pm.PackageInstaller.STATUS_PENDING_USER_ACTION) {
             Intent confirm = Build.VERSION.SDK_INT >= 33
                     ? intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent.class)
                     : intent.getParcelableExtra(Intent.EXTRA_INTENT);
-            if (confirm != null) startActivity(confirm);
-        } else if (status != android.content.pm.PackageInstaller.STATUS_SUCCESS) {
+            try {
+                if (confirm != null) startActivity(confirm);
+            } catch (RuntimeException e) { // never worth the call
+                setStatus("Mise à jour impossible : " + e.getMessage(), R.color.hangup);
+            }
+            return;
+        }
+        Updater.installing = false; // answered
+        if (status != android.content.pm.PackageInstaller.STATUS_SUCCESS) {
             String why = intent.getStringExtra(android.content.pm.PackageInstaller.EXTRA_STATUS_MESSAGE);
             setStatus("Mise à jour non installée" + (why == null ? "." : " : " + why), R.color.hangup);
             Button update = findViewById(R.id.update);
@@ -516,7 +555,8 @@ public class MainActivity extends Activity {
     @Override
     @SuppressWarnings("deprecation") // Android 12 and older; 13+ uses backCloses
     public void onBackPressed() {
-        if (fullKey != null) closeFull();
+        if (sheet != null) closeSheet();
+        else if (fullKey != null) closeFull();
         else super.onBackPressed();
     }
 
@@ -557,13 +597,12 @@ public class MainActivity extends Activity {
             int w = Integer.parseInt(f[3]), h = Integer.parseInt(f[4]);
             if (t.bitmap == null || t.bitmap.getWidth() != w || t.bitmap.getHeight() != h) {
                 t.bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888);
-                t.pixels = ByteBuffer.allocateDirect(w * h * 4);
                 t.image.setImageBitmap(t.bitmap);
                 if (e.getKey().equals(fullKey)) fullImage.setImageBitmap(t.bitmap);
             }
-            if (!Sight.videoCopy(version, t.pixels)) continue;
-            t.pixels.rewind();
-            t.bitmap.copyPixelsFromBuffer(t.pixels);
+            // Behind the full screen one: not seen, not copied.
+            if (fullKey != null && !e.getKey().equals(fullKey)) continue;
+            if (!Sight.videoCopy(version, t.bitmap)) continue;
             t.version = version;
             t.image.invalidate();
             if (e.getKey().equals(fullKey)) fullImage.invalidate();
@@ -756,21 +795,103 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * The chat box shown or not, and its button: green while shown; hidden, the number of
-     * messages that came since ("Chat · 3").
+     * Raises a sheet (chat, settings) from the bottom over a dimmed screen, closing the other.
+     * Touched again while it moves, it goes on from where it is.
      */
-    private void showChatButton() {
-        if (chatOpen) chatSeen = chatShown;
-        chatBox.setVisibility(chatOpen ? View.VISIBLE : View.GONE);
-        chatToggle.setBackgroundTintList(ColorStateList.valueOf(getColor(chatOpen ? R.color.voice : R.color.surface)));
-        chatToggle.setImageTintList(ColorStateList.valueOf(getColor(chatOpen ? R.color.bg : R.color.text)));
-        chatToggle.setContentDescription(chatOpen ? "Masquer le chat" : "Afficher le chat");
-        int unread = chatShown - chatSeen;
-        chatLabel.setText(unread > 0 ? "Chat · " + unread : "Chat");
-        chatLabel.setTextColor(getColor(unread > 0 ? R.color.voice : R.color.muted));
+    private void openSheet(View s) {
+        if (sheet == s) return;
+        if (sheet != null) closeSheet();
+        sheet = s;
+        s.animate().cancel();
+        if (s.getVisibility() != View.VISIBLE) {
+            s.setTranslationY(s.getHeight() > 0 ? s.getHeight() : getResources().getDisplayMetrics().heightPixels);
+            s.setVisibility(View.VISIBLE);
+        }
+        s.animate().translationY(0).setDuration(320).setInterpolator(EASE_OUT).start();
+        scrim.animate().cancel();
+        scrim.setVisibility(View.VISIBLE);
+        scrim.animate().alpha(1).setDuration(320).setInterpolator(EASE_OUT).start();
+        if (Build.VERSION.SDK_INT >= 33 && backClosesSheet == null) {
+            backClosesSheet = this::closeSheet;
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, backClosesSheet);
+        }
+        if (s == chatSheet) {
+            showChatButton();
+            chatScroll.post(() -> chatScroll.scrollTo(0, chat.getHeight()));
+        }
     }
 
-    /** One line of Sight.chat(): '1' if ours, the name ("" for a note from sight), a tab, the text. */
+    /** Lowers the open sheet back out of the screen, and the keyboard with it. */
+    private void closeSheet() {
+        View s = sheet;
+        if (s == null) return;
+        sheet = null;
+        getSystemService(InputMethodManager.class).hideSoftInputFromWindow(s.getWindowToken(), 0);
+        s.animate().translationY(s.getHeight()).setDuration(220).setInterpolator(EASE_IN)
+                .withEndAction(() -> s.setVisibility(View.INVISIBLE)).start();
+        scrim.animate().alpha(0).setDuration(220).setInterpolator(EASE_IN)
+                .withEndAction(() -> { if (sheet == null) scrim.setVisibility(View.GONE); }).start();
+        if (Build.VERSION.SDK_INT >= 33 && backClosesSheet != null) {
+            getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backClosesSheet);
+            backClosesSheet = null;
+        }
+    }
+
+    /**
+     * The chat's button: a green badge counts the messages that came while the chat was closed.
+     * It pops in (a short overshoot) when the first one comes.
+     */
+    private void showChatButton() {
+        if (sheet == chatSheet) chatUnread = 0;
+        int unread = chatUnread;
+        boolean was = chatBadge.getVisibility() == View.VISIBLE;
+        chatBadge.setText(unread > 99 ? "99+" : String.valueOf(unread));
+        chatBadge.setVisibility(unread > 0 ? View.VISIBLE : View.GONE);
+        chatToggle.setContentDescription(unread > 0 ? "Ouvrir le chat, " + unread + " message(s) non lu(s)" : "Ouvrir le chat");
+        if (unread > 0 && !was) {
+            chatBadge.setScaleX(0);
+            chatBadge.setScaleY(0);
+            chatBadge.animate().scaleX(1).scaleY(1).setDuration(220).setInterpolator(new OvershootInterpolator(2f)).start();
+        }
+    }
+
+    /**
+     * sight is not in front: the others' new messages go in a notification (with sound, popping
+     * up), one for them all, updated as more come. A tap opens the chat.
+     */
+    private void notifyChat(List<String> lines) {
+        if (inFront || lines.isEmpty()) return;
+        notified.addAll(lines);
+        NotificationManager nm = getSystemService(NotificationManager.class);
+        nm.createNotificationChannel(new NotificationChannel(CHAT_CHANNEL, "Messages du chat", NotificationManager.IMPORTANCE_HIGH));
+        int n = notified.size();
+        Notification.InboxStyle inbox = new Notification.InboxStyle();
+        for (String l : notified.subList(Math.max(0, n - 5), n)) inbox.addLine(l);
+        Intent open = new Intent(this, MainActivity.class).setAction(OPEN_CHAT);
+        nm.notify(CHAT_NOTIFICATION, new Notification.Builder(this, CHAT_CHANNEL)
+                .setSmallIcon(R.drawable.ic_chat)
+                .setContentTitle(n == 1 ? "Nouveau message" : n + " nouveaux messages")
+                .setContentText(notified.get(n - 1))
+                .setStyle(inbox)
+                .setNumber(n)
+                .setCategory(Notification.CATEGORY_MESSAGE)
+                .setColor(getColor(R.color.voice))
+                .setAutoCancel(true)
+                .setContentIntent(PendingIntent.getActivity(this, 1, open, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT))
+                .build());
+    }
+
+    /** Back in front, or the call over: the chat's notification goes. */
+    private void clearChatNotification() {
+        notified.clear();
+        getSystemService(NotificationManager.class).cancel(CHAT_NOTIFICATION);
+    }
+
+    /**
+     * One line of Sight.chat(): '1' if ours, the name ("" for a note from sight), a tab, the text.
+     * A bubble: ours green on the right, the others' grey on the left under their name (once
+     * for messages in a row); a note from sight centered in red.
+     */
     private void showChat(String line) {
         chatShown++;
         chatEmpty.setVisibility(View.GONE);
@@ -778,19 +899,41 @@ public class MainActivity extends Activity {
         if (tab < 1) return;
         boolean me = line.charAt(0) == '1';
         String who = line.substring(1, tab), text = line.substring(tab + 1);
-        SpannableStringBuilder s = new SpannableStringBuilder();
-        if (!who.isEmpty()) {
-            s.append(me ? "Toi" : who, new ForegroundColorSpan(getColor(me ? R.color.voice : R.color.muted)), 0);
-            s.append("  ");
+        String author = me ? "\u0001" : who; // ours never mixed with someone named like us
+        boolean sameAuthor = author.equals(chatLast);
+        chatLast = author;
+        TextView bubble = new TextView(this);
+        bubble.setText(text);
+        bubble.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        bubble.setTextIsSelectable(true);
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        if (who.isEmpty()) {
+            bubble.setTextColor(getColor(R.color.hangup));
+            bubble.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            bubble.setGravity(Gravity.CENTER);
+            lp.width = LinearLayout.LayoutParams.MATCH_PARENT;
+            lp.topMargin = dp(10);
+            chat.addView(bubble, lp);
+            return;
         }
-        s.append(text);
-        TextView row = new TextView(this);
-        row.setText(s);
-        row.setTextColor(getColor(who.isEmpty() ? R.color.hangup : R.color.text));
-        row.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        row.setTextIsSelectable(true);
-        row.setPadding(0, dp(4), 0, dp(4));
-        chat.addView(row);
+        if (!me && !sameAuthor) {
+            TextView name = new TextView(this);
+            name.setText(who);
+            name.setTextColor(getColor(R.color.muted));
+            name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+            LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            nlp.topMargin = dp(12);
+            nlp.setMarginStart(dp(12));
+            chat.addView(name, nlp);
+        }
+        bubble.setBackgroundResource(R.drawable.bubble);
+        bubble.setBackgroundTintList(ColorStateList.valueOf(getColor(me ? R.color.voice : R.color.line)));
+        bubble.setTextColor(getColor(me ? R.color.bg : R.color.text));
+        bubble.setPadding(dp(14), dp(8), dp(14), dp(8));
+        bubble.setMaxWidth(getResources().getDisplayMetrics().widthPixels * 3 / 4);
+        lp.gravity = me ? Gravity.END : Gravity.START;
+        lp.topMargin = dp(sameAuthor ? 3 : me ? 12 : 4);
+        chat.addView(bubble, lp);
     }
 
     /**
@@ -878,6 +1021,7 @@ public class MainActivity extends Activity {
                     getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                     joinBox.setVisibility(View.GONE);
                     callBox.setVisibility(View.VISIBLE);
+                    callBar.setVisibility(View.VISIBLE);
                     ui.post(poll);
                 }
             });
@@ -897,12 +1041,16 @@ public class MainActivity extends Activity {
         chat.removeViews(1, chat.getChildCount() - 1); // the chat lasts the call (chatEmpty stays)
         chatEmpty.setVisibility(View.VISIBLE);
         chatShown = 0;
-        chatSeen = 0;
+        chatUnread = 0;
+        chatLast = "";
+        clearChatNotification();
+        if (sheet == chatSheet) closeSheet();
         showChatButton();
         chatText.setText("");
         syncOverlay();
         showOff(false, false);
         callBox.setVisibility(View.GONE);
+        callBar.setVisibility(View.GONE);
         callState.setVisibility(View.GONE);
         pulse(false);
         joinBox.setVisibility(View.VISIBLE);
@@ -1039,10 +1187,22 @@ public class MainActivity extends Activity {
      * talk, their name, red icons when muted or deaf. `small`: the overlay's rows.
      */
     private void showPeople(LinearLayout box, String list, boolean small) {
+        String[] lines = list.isEmpty() ? new String[0] : list.split("\n");
+        // Who talks and the pings change all the time: updated in place. The rows are built again
+        // only when someone comes, goes, mutes… (a row replaced under a finger lost its tap).
+        StringBuilder rows = new StringBuilder();
+        for (String l : lines) {
+            int tab = l.indexOf('\t');
+            rows.append(l, 1, 4).append(tab > 5 ? 'q' : '-').append(l.substring(tab)).append('\n');
+        }
+        if (rows.toString().equals(box.getTag()) && box.getChildCount() == lines.length) {
+            for (int i = 0; i < lines.length; i++) refreshRow((LinearLayout) box.getChildAt(i), lines[i], small);
+            return;
+        }
+        box.setTag(rows.toString());
         box.removeAllViews();
-        if (list.isEmpty()) return;
         int disc = dp(small ? 24 : 36);
-        for (String line : list.split("\n")) {
+        for (String line : lines) {
             boolean talking = line.charAt(0) == '1';
             int tab = line.indexOf('\t');
             boolean named = tab + 1 < line.length();
@@ -1101,10 +1261,27 @@ public class MainActivity extends Activity {
             if (!small && line.charAt(3) == '0' && named) {
                 row.setOnClickListener(x -> askVolume(who));
                 label.setContentDescription(label.getContentDescription() + ", volume " + volume + " %, touche pour le régler");
+                label.setTag(", volume " + volume + " %, touche pour le régler"); // kept by refreshRow
             }
             if (line.charAt(1) == '1') row.addView(mark(R.drawable.ic_mic_off, "micro coupé", small));
             if (line.charAt(2) == '1') row.addView(mark(R.drawable.ic_headphones_off, "son coupé", small));
             box.addView(row, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(small ? 30 : 48)));
+        }
+    }
+
+    /** A row as built by showPeople, its talking ring and ping brought up to date. */
+    private void refreshRow(LinearLayout row, String line, boolean small) {
+        boolean talking = line.charAt(0) == '1';
+        row.getChildAt(0).setBackgroundResource(talking ? R.drawable.avatar_talking : R.drawable.avatar);
+        TextView label = (TextView) row.getChildAt(1);
+        if (small) label.setTextColor(getColor(talking ? R.color.text : R.color.muted));
+        Object volume = label.getTag();
+        label.setContentDescription(label.getText() + (talking ? ", parle" : "") + (volume == null ? "" : (String) volume));
+        int tab = line.indexOf('\t');
+        if (!small && tab > 5) {
+            TextView q = (TextView) row.getChildAt(2);
+            q.setText(line.substring(5, tab));
+            q.setTextColor(getColor(line.charAt(4) == '1' ? R.color.hangup : R.color.muted));
         }
     }
 
@@ -1127,7 +1304,10 @@ public class MainActivity extends Activity {
                 .setView(bar)
                 .setPositiveButton("OK", null)
                 .setNeutralButton("100 %", null) // its listener is set below: this one would close
-                .setOnDismissListener(d -> showPeople(people, shownPeople, false))
+                .setOnDismissListener(d -> {
+                    people.setTag(null); // its volume shows: built again
+                    showPeople(people, shownPeople, false);
+                })
                 .create();
         bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
@@ -1196,6 +1376,7 @@ public class MainActivity extends Activity {
     protected void onResume() {
         super.onResume();
         inFront = true;
+        clearChatNotification();
         syncOverlay();
     }
 

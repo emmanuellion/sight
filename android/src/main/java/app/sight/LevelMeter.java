@@ -40,7 +40,7 @@ public class LevelMeter extends View {
     @Override
     protected void onDraw(Canvas c) {
         float w = getWidth(), h = getHeight(), round = h / 2;
-        paint.setColor(getContext().getColor(R.color.surface));
+        paint.setColor(getContext().getColor(R.color.line));
         r.set(0, 0, w, h);
         c.drawRoundRect(r, round, round, paint);
         if (level > 0) {

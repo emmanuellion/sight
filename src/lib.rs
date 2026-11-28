@@ -263,7 +263,7 @@ struct Member {
 }
 
 /// Chat messages a sync answers with at most: a joiner gets a long chat over a few keepalives.
-const CHAT_BATCH: usize = 32;
+pub const CHAT_BATCH: usize = 32;
 /// Chat messages kept per call: about 3 MB.
 const CHAT_KEPT: usize = 2000;
 

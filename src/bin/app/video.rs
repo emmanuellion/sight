@@ -35,7 +35,7 @@ pub struct SharePanel {
 /// The quality the sharer picked.
 pub fn share_quality(size: usize, fps: u32) -> Quality {
     let (_, width, height) = SIZES[size.min(SIZES.len() - 1)];
-    Quality { width, height, fps }
+    Quality { width, height, fps: fps.clamp(1, 60) } // a bad settings file must not give 0
 }
 
 /// One tile of the stage: a player (their camera, else their initial) or a shared screen.
@@ -67,7 +67,7 @@ pub struct Stage {
     /// The call's players and our own videos as we send them: set by the main view.
     pub people: Vec<Person>,
     pub mine: Vec<(Kind, Preview)>,
-    /// Width taken beside the stage by the chat, while it shows.
+    /// Width taken beside the stage by the sidebar and the chat, while they show.
     pub beside: f32,
     tiles: Vec<Tile>,
     /// The tile shown big, by key.
@@ -216,10 +216,10 @@ impl Render for Stage {
         let images: Vec<Option<Arc<RenderImage>>> = (tiles.iter())
             .map(|t| Some(self.image(&t.key, t.picture.as_ref()?, window)))
             .collect();
-        // The stage's room: the window but the sidebar, the chat while it shows, the call's
+        // The stage's room: the window but the sidebar and the chat while they show, the call's
         // buttons and the margins.
         let size = window.viewport_size();
-        let w = f32::from(size.width) - SIDEBAR_W - self.beside - 2. * STAGE_PAD;
+        let w = f32::from(size.width) - self.beside - 2. * STAGE_PAD;
         let h = f32::from(size.height) - CONTROLS_H - 2. * STAGE_PAD;
         let gap = 10.;
         let tile = |i: usize, tw: f32, th: f32, cx: &mut Context<Self>| {
@@ -286,7 +286,7 @@ impl Render for Stage {
                         .items_center()
                         .gap_1()
                         .rounded(px(RADIUS - 2.))
-                        .bg(rgba(0x0F1316CC))
+                        .bg(rgba(BG << 8 | 0xCC))
                         .text_xs()
                         .child(div().truncate().child(t.label.clone()))
                         .when(muted, |d| d.child(icon("mic-off", 12., HANGUP)))

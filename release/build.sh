@@ -10,7 +10,9 @@ cd "$(dirname "$0")/.."
 out=dist/$tag
 mkdir -p "$out"
 # The tag's code, not whatever the working tree holds.
-[ "$(git rev-parse HEAD)" = "$(git rev-parse "$tag^{commit}")" ] && git diff --quiet HEAD -- src android assets build.rs release .github Cargo.toml Cargo.lock \
+# Untracked files too: a new icon or layout left out of the commit would end up in the build.
+[ "$(git rev-parse HEAD)" = "$(git rev-parse "$tag^{commit}")" ] \
+  && [ -z "$(git status --porcelain -- src android assets build.rs release .github Cargo.toml Cargo.lock)" ] \
   || { echo "Check out $tag with a clean tree first." >&2; exit 1; }
 
 # Mac: rustup's cargo (Homebrew's Rust has no Intel target). Tests here, like the CI.
@@ -18,6 +20,7 @@ export PATH=/opt/homebrew/opt/rustup/bin:$PATH
 # The version each build tells the server (build.rs), the same on every platform.
 export SIGHT_VERSION="$tag"
 cargo test --release --features video
+cargo test --release --features app --bin app
 sh release/mac.sh
 mv sight.dmg sight-terminal.dmg "$out/"
 

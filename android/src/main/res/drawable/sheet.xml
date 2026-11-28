@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A sheet rising from the bottom (chat, settings): rounded on top only. -->
+<shape xmlns:android="http://schemas.android.com/apk/res/android">
+    <solid android:color="@color/surface" />
+    <corners android:topLeftRadius="24dp" android:topRightRadius="24dp" />
+</shape>

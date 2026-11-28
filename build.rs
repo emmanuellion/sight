@@ -41,8 +41,9 @@ fn main() {
             println!("cargo:rustc-link-search=native={clt}");
         }
         // And loads Swift's runtime by @rpath: it is part of macOS (12 and later) in /usr/lib/swift.
+        // Every binary: with this feature the terminal client links it too (its tests aborted).
         if mac {
-            println!("cargo:rustc-link-arg-bin=app=-Wl,-rpath,/usr/lib/swift");
+            println!("cargo:rustc-link-arg-bins=-Wl,-rpath,/usr/lib/swift");
         }
     }
 }

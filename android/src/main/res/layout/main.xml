@@ -1,28 +1,25 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- fitsSystemWindows replaces padding with the system bar insets, hence the inner layout. -->
+<!-- fitsSystemWindows replaces padding with the system bar insets (the keyboard's too: adjustResize),
+     hence the inner layouts. The screen: a top bar, what scrolls (join or call), the call's buttons
+     fixed at the bottom; the chat and the settings rise over it as sheets. -->
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:fitsSystemWindows="true">
 
-<ScrollView
-    android:layout_width="match_parent"
-    android:layout_height="match_parent">
-
 <LinearLayout
     android:layout_width="match_parent"
-    android:layout_height="wrap_content"
-    android:orientation="vertical"
-    android:paddingHorizontal="20dp"
-    android:paddingTop="16dp"
-    android:paddingBottom="24dp">
+    android:layout_height="match_parent"
+    android:orientation="vertical">
 
-    <!-- "sight", and the call's state when there is one. -->
+    <!-- "sight", the call's state when there is one, and the settings' button. -->
     <LinearLayout
         android:layout_width="match_parent"
-        android:layout_height="40dp"
+        android:layout_height="56dp"
         android:gravity="center_vertical"
-        android:orientation="horizontal">
+        android:orientation="horizontal"
+        android:paddingStart="20dp"
+        android:paddingEnd="8dp">
 
         <TextView
             android:layout_width="0dp"
@@ -37,6 +34,7 @@
             android:id="@+id/call_state"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
+            android:layout_marginEnd="8dp"
             android:gravity="center_vertical"
             android:orientation="horizontal"
             android:visibility="gone">
@@ -56,233 +54,185 @@
                 android:textColor="@color/muted"
                 android:textSize="14sp" />
         </LinearLayout>
+
+        <ImageButton
+            android:id="@+id/settings"
+            style="@style/IconButton"
+            android:contentDescription="Réglages"
+            android:src="@drawable/ic_tune" />
     </LinearLayout>
 
-    <!-- Before the call: invite, name, join. -->
+    <ScrollView
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1">
+
     <LinearLayout
-        android:id="@+id/join_box"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:layout_marginTop="20dp"
-        android:orientation="vertical">
+        android:orientation="vertical"
+        android:paddingHorizontal="20dp"
+        android:paddingBottom="16dp">
 
-        <!-- A newer release: shown when there is one (Updater), before a call only. -->
-        <Button
-            android:id="@+id/update"
-            android:layout_width="match_parent"
-            android:layout_height="48dp"
-            android:layout_marginBottom="20dp"
-            android:background="@drawable/pill"
-            android:backgroundTint="@color/surface"
-            android:stateListAnimator="@null"
-            android:textAllCaps="false"
-            android:textColor="@color/voice"
-            android:textSize="15sp"
-            android:visibility="gone" />
-
-        <TextView
-            style="@style/Label"
-            android:labelFor="@id/invite"
-            android:text="Invitation" />
-
+        <!-- Before the call: invite, name, join. -->
         <LinearLayout
+            android:id="@+id/join_box"
             android:layout_width="match_parent"
-            android:layout_height="48dp"
-            android:layout_marginTop="8dp"
-            android:background="@drawable/field"
-            android:gravity="center_vertical"
-            android:orientation="horizontal"
-            android:paddingEnd="4dp">
+            android:layout_height="wrap_content"
+            android:layout_marginTop="12dp"
+            android:orientation="vertical">
+
+            <!-- A newer release: shown when there is one (Updater), before a call only. -->
+            <Button
+                android:id="@+id/update"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:layout_marginBottom="20dp"
+                android:background="@drawable/pill"
+                android:backgroundTint="@color/surface"
+                android:stateListAnimator="@null"
+                android:textAllCaps="false"
+                android:textColor="@color/voice"
+                android:textSize="15sp"
+                android:visibility="gone" />
+
+            <TextView
+                style="@style/Label"
+                android:labelFor="@id/invite"
+                android:text="Invitation" />
+
+            <LinearLayout
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/field"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingEnd="4dp">
+
+                <EditText
+                    android:id="@+id/invite"
+                    android:layout_width="0dp"
+                    android:layout_height="match_parent"
+                    android:layout_weight="1"
+                    android:background="@null"
+                    android:hint="Colle l’invitation reçue"
+                    android:importantForAutofill="no"
+                    android:inputType="textUri|textNoSuggestions"
+                    android:paddingHorizontal="14dp"
+                    android:singleLine="true"
+                    android:textColor="@color/text"
+                    android:textColorHint="@color/idle"
+                    android:textSize="14sp" />
+
+                <Button
+                    android:id="@+id/paste"
+                    style="@style/Small"
+                    android:text="Coller" />
+            </LinearLayout>
+
+            <TextView
+                style="@style/Label"
+                android:layout_marginTop="16dp"
+                android:labelFor="@id/name"
+                android:text="Ton nom, vu par les autres" />
 
             <EditText
-                android:id="@+id/invite"
-                android:layout_width="0dp"
-                android:layout_height="match_parent"
-                android:layout_weight="1"
-                android:background="@null"
-                android:hint="Colle l’invitation reçue"
+                android:id="@+id/name"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:layout_marginTop="8dp"
+                android:background="@drawable/field"
+                android:hint="Ton nom"
                 android:importantForAutofill="no"
-                android:inputType="textUri|textNoSuggestions"
+                android:inputType="textPersonName|textCapWords"
+                android:maxLength="24"
                 android:paddingHorizontal="14dp"
                 android:singleLine="true"
                 android:textColor="@color/text"
                 android:textColorHint="@color/idle"
-                android:textSize="14sp" />
+                android:textSize="15sp" />
 
             <Button
-                android:id="@+id/paste"
-                style="@style/Small"
-                android:text="Coller" />
+                android:id="@+id/join"
+                android:layout_width="match_parent"
+                android:layout_height="52dp"
+                android:layout_marginTop="20dp"
+                android:background="@drawable/pill"
+                android:backgroundTint="@color/voice"
+                android:stateListAnimator="@null"
+                android:text="Rejoindre"
+                android:textAllCaps="false"
+                android:textColor="@color/bg"
+                android:textSize="17sp"
+                android:textStyle="bold" />
         </LinearLayout>
 
-        <TextView
-            style="@style/Label"
-            android:layout_marginTop="16dp"
-            android:labelFor="@id/name"
-            android:text="Ton nom, vu par les autres" />
-
-        <EditText
-            android:id="@+id/name"
-            android:layout_width="match_parent"
-            android:layout_height="48dp"
-            android:layout_marginTop="8dp"
-            android:background="@drawable/field"
-            android:hint="Ton nom"
-            android:importantForAutofill="no"
-            android:inputType="textPersonName|textCapWords"
-            android:maxLength="24"
-            android:paddingHorizontal="14dp"
-            android:singleLine="true"
-            android:textColor="@color/text"
-            android:textColorHint="@color/idle"
-            android:textSize="15sp" />
-
-        <Button
-            android:id="@+id/join"
-            android:layout_width="match_parent"
-            android:layout_height="52dp"
-            android:layout_marginTop="20dp"
-            android:background="@drawable/pill"
-            android:backgroundTint="@color/voice"
-            android:stateListAnimator="@null"
-            android:text="Rejoindre"
-            android:textAllCaps="false"
-            android:textColor="@color/bg"
-            android:textSize="17sp"
-            android:textStyle="bold" />
-    </LinearLayout>
-
-    <!-- In the call: who is there, who talks, and the call's buttons. -->
-    <LinearLayout
-        android:id="@+id/call_box"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="20dp"
-        android:orientation="vertical"
-        android:visibility="gone">
-
-        <!-- The call's videos (ours included), two per row; a tap shows one full screen. -->
+        <!-- In the call: the videos, who is there, who talks. -->
         <LinearLayout
-            android:id="@+id/videos"
+            android:id="@+id/call_box"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginBottom="12dp"
-            android:orientation="vertical" />
+            android:layout_marginTop="8dp"
+            android:orientation="vertical"
+            android:visibility="gone">
 
+            <!-- The call's videos (ours included), two per row; a tap shows one full screen. -->
+            <LinearLayout
+                android:id="@+id/videos"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="12dp"
+                android:orientation="vertical" />
+
+            <TextView
+                android:id="@+id/summary"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:textColor="@color/muted"
+                android:textSize="14sp" />
+
+            <!-- One row per player, filled in code. -->
+            <LinearLayout
+                android:id="@+id/people"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:orientation="vertical" />
+        </LinearLayout>
+
+        <!-- The latest problem or event, in red when it needs the player. -->
         <TextView
-            android:id="@+id/summary"
+            android:id="@+id/status"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
+            android:layout_marginTop="10dp"
+            android:accessibilityLiveRegion="polite"
+            android:minHeight="20dp"
             android:textColor="@color/muted"
             android:textSize="14sp" />
+    </LinearLayout>
+    </ScrollView>
 
-        <!-- One row per player, filled in code. -->
-        <LinearLayout
-            android:id="@+id/people"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:orientation="vertical" />
-
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="20dp"
-            android:gravity="center_horizontal"
-            android:orientation="horizontal">
-
-            <LinearLayout style="@style/Control">
-
-                <ImageButton
-                    android:id="@+id/mute"
-                    style="@style/ControlButton"
-                    android:contentDescription="Couper le micro"
-                    android:src="@drawable/ic_mic" />
-
-                <TextView
-                    android:id="@+id/mute_label"
-                    style="@style/ControlLabel"
-                    android:text="Micro" />
-            </LinearLayout>
-
-            <LinearLayout style="@style/Control">
-
-                <ImageButton
-                    android:id="@+id/deafen"
-                    style="@style/ControlButton"
-                    android:contentDescription="Couper le son"
-                    android:src="@drawable/ic_headphones" />
-
-                <TextView
-                    android:id="@+id/deafen_label"
-                    style="@style/ControlLabel"
-                    android:text="Son" />
-            </LinearLayout>
-
-            <LinearLayout style="@style/Control">
-
-                <ImageButton
-                    android:id="@+id/camera"
-                    style="@style/ControlButton"
-                    android:contentDescription="Allumer la caméra"
-                    android:src="@drawable/ic_video" />
-
-                <TextView
-                    style="@style/ControlLabel"
-                    android:text="Caméra" />
-            </LinearLayout>
-
-            <LinearLayout style="@style/Control">
-
-                <ImageButton
-                    android:id="@+id/screen"
-                    style="@style/ControlButton"
-                    android:contentDescription="Partager l’écran"
-                    android:src="@drawable/ic_screen_share" />
-
-                <TextView
-                    style="@style/ControlLabel"
-                    android:text="Écran" />
-            </LinearLayout>
-
-            <LinearLayout style="@style/Control">
-
-                <ImageButton
-                    android:id="@+id/chat_toggle"
-                    style="@style/ControlButton"
-                    android:contentDescription="Afficher le chat"
-                    android:src="@drawable/ic_chat" />
-
-                <TextView
-                    android:id="@+id/chat_label"
-                    style="@style/ControlLabel"
-                    android:text="Chat" />
-            </LinearLayout>
-
-            <!-- Set apart: a missed touch on Écran must not hang up. -->
-            <LinearLayout
-                style="@style/Control"
-                android:layout_marginStart="12dp">
-
-                <ImageButton
-                    android:id="@+id/hang_up"
-                    style="@style/ControlButton"
-                    android:backgroundTint="@color/hangup"
-                    android:contentDescription="Raccrocher"
-                    android:src="@drawable/ic_hang_up" />
-
-                <TextView
-                    style="@style/ControlLabel"
-                    android:text="Raccrocher" />
-            </LinearLayout>
-        </LinearLayout>
+    <!-- In the call, fixed at the bottom: the screen sharing choices when asked, the call's buttons. -->
+    <LinearLayout
+        android:id="@+id/call_bar"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:background="@drawable/bar"
+        android:orientation="vertical"
+        android:paddingHorizontal="12dp"
+        android:paddingTop="12dp"
+        android:paddingBottom="12dp"
+        android:visibility="gone">
 
         <!-- Screen sharing: the sharer picks the size and frame rate, and the sound. -->
         <LinearLayout
             android:id="@+id/share_panel"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="16dp"
+            android:layout_marginHorizontal="8dp"
+            android:layout_marginBottom="12dp"
             android:background="@drawable/field"
             android:orientation="vertical"
             android:padding="16dp"
@@ -379,234 +329,381 @@
             </LinearLayout>
         </LinearLayout>
 
-        <!-- The call's chat, kept while someone is in the call; shown or hidden with its button.
-             Its messages scroll inside a box of fixed height: the settings below stay put. -->
         <LinearLayout
-            android:id="@+id/chat_box"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:orientation="vertical">
+            android:gravity="center_horizontal"
+            android:orientation="horizontal">
+
+            <LinearLayout style="@style/Control">
+
+                <ImageButton
+                    android:id="@+id/mute"
+                    style="@style/ControlButton"
+                    android:contentDescription="Couper le micro"
+                    android:src="@drawable/ic_mic" />
+
+                <TextView
+                    android:id="@+id/mute_label"
+                    style="@style/ControlLabel"
+                    android:text="Micro" />
+            </LinearLayout>
+
+            <LinearLayout style="@style/Control">
+
+                <ImageButton
+                    android:id="@+id/deafen"
+                    style="@style/ControlButton"
+                    android:contentDescription="Couper le son"
+                    android:src="@drawable/ic_headphones" />
+
+                <TextView
+                    android:id="@+id/deafen_label"
+                    style="@style/ControlLabel"
+                    android:text="Son" />
+            </LinearLayout>
+
+            <LinearLayout style="@style/Control">
+
+                <ImageButton
+                    android:id="@+id/camera"
+                    style="@style/ControlButton"
+                    android:contentDescription="Allumer la caméra"
+                    android:src="@drawable/ic_video" />
+
+                <TextView
+                    style="@style/ControlLabel"
+                    android:text="Caméra" />
+            </LinearLayout>
+
+            <LinearLayout style="@style/Control">
+
+                <ImageButton
+                    android:id="@+id/screen"
+                    style="@style/ControlButton"
+                    android:contentDescription="Partager l’écran"
+                    android:src="@drawable/ic_screen_share" />
+
+                <TextView
+                    style="@style/ControlLabel"
+                    android:text="Écran" />
+            </LinearLayout>
+
+            <LinearLayout style="@style/Control">
+
+                <!-- The button, and over its corner the count of messages not seen yet. -->
+                <FrameLayout
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content">
+
+                    <ImageButton
+                        android:id="@+id/chat_toggle"
+                        style="@style/ControlButton"
+                        android:contentDescription="Ouvrir le chat"
+                        android:src="@drawable/ic_chat" />
+
+                    <TextView
+                        android:id="@+id/chat_badge"
+                        android:layout_width="wrap_content"
+                        android:layout_height="20dp"
+                        android:layout_gravity="top|end"
+                        android:background="@drawable/pill"
+                        android:backgroundTint="@color/voice"
+                        android:elevation="2dp"
+                        android:gravity="center"
+                        android:minWidth="20dp"
+                        android:paddingHorizontal="5dp"
+                        android:textColor="@color/bg"
+                        android:textSize="11sp"
+                        android:textStyle="bold"
+                        android:visibility="gone" />
+                </FrameLayout>
+
+                <TextView
+                    style="@style/ControlLabel"
+                    android:text="Chat" />
+            </LinearLayout>
+
+            <!-- Set apart: a missed touch on Écran must not hang up. -->
+            <LinearLayout
+                style="@style/Control"
+                android:layout_marginStart="12dp">
+
+                <ImageButton
+                    android:id="@+id/hang_up"
+                    style="@style/ControlButton"
+                    android:backgroundTint="@color/hangup"
+                    android:contentDescription="Raccrocher"
+                    android:src="@drawable/ic_hang_up" />
+
+                <TextView
+                    style="@style/ControlLabel"
+                    android:text="Raccrocher" />
+            </LinearLayout>
+        </LinearLayout>
+    </LinearLayout>
+</LinearLayout>
+
+<!-- Behind an open sheet: dims the screen, a tap closes the sheet. -->
+<View
+    android:id="@+id/scrim"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:alpha="0"
+    android:background="#99000000"
+    android:clickable="true"
+    android:focusable="false"
+    android:visibility="gone" />
+
+<!-- The call's chat, kept while someone is in the call: a sheet rising from the bottom, its
+     messages above the field (the keyboard pushes both up). -->
+<LinearLayout
+    android:id="@+id/chat_sheet"
+    style="@style/Sheet">
+
+    <View style="@style/SheetHandle" />
+
+    <LinearLayout style="@style/SheetHeader">
+
+        <TextView
+            style="@style/SheetTitle"
+            android:text="Chat de l’appel" />
+
+        <ImageButton
+            android:id="@+id/chat_close"
+            style="@style/IconButton"
+            android:contentDescription="Fermer le chat"
+            android:src="@drawable/ic_close" />
+    </LinearLayout>
+
+    <ScrollView
+        android:id="@+id/chat_scroll"
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1"
+        android:paddingHorizontal="16dp">
+
+        <LinearLayout
+            android:id="@+id/chat"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="vertical"
+            android:paddingBottom="8dp">
+
+            <TextView
+                android:id="@+id/chat_empty"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:gravity="center"
+                android:paddingVertical="32dp"
+                android:text="Les messages restent tant que quelqu’un est dans l’appel."
+                android:textColor="@color/idle"
+                android:textSize="14sp" />
+        </LinearLayout>
+    </ScrollView>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingHorizontal="12dp"
+        android:paddingVertical="10dp">
+
+        <EditText
+            android:id="@+id/chat_text"
+            android:layout_width="0dp"
+            android:layout_height="48dp"
+            android:layout_marginEnd="8dp"
+            android:layout_weight="1"
+            android:background="@drawable/pill"
+            android:backgroundTint="@color/line"
+            android:hint="Écrire un message…"
+            android:imeOptions="actionSend"
+            android:importantForAutofill="no"
+            android:inputType="textShortMessage|textCapSentences"
+            android:maxLength="500"
+            android:paddingHorizontal="18dp"
+            android:singleLine="true"
+            android:textColor="@color/text"
+            android:textColorHint="@color/idle"
+            android:textSize="15sp" />
+
+        <ImageButton
+            android:id="@+id/chat_send"
+            android:layout_width="48dp"
+            android:layout_height="48dp"
+            android:background="@drawable/circle"
+            android:backgroundTint="@color/voice"
+            android:contentDescription="Envoyer"
+            android:scaleType="center"
+            android:src="@drawable/ic_send"
+            android:stateListAnimator="@null"
+            android:tint="@color/bg" />
+    </LinearLayout>
+</LinearLayout>
+
+<!-- The settings, before and during the call: a sheet too. Each says what it does and costs; saved. -->
+<LinearLayout
+    android:id="@+id/settings_sheet"
+    style="@style/Sheet">
+
+    <View style="@style/SheetHandle" />
+
+    <LinearLayout style="@style/SheetHeader">
+
+        <TextView
+            style="@style/SheetTitle"
+            android:text="Réglages" />
+
+        <ImageButton
+            android:id="@+id/settings_close"
+            style="@style/IconButton"
+            android:contentDescription="Fermer les réglages"
+            android:src="@drawable/ic_close" />
+    </LinearLayout>
+
+    <ScrollView
+        android:layout_width="match_parent"
+        android:layout_height="0dp"
+        android:layout_weight="1">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:paddingHorizontal="20dp"
+        android:paddingBottom="24dp">
 
         <TextView
             style="@style/Label"
-            android:layout_marginTop="24dp"
-            android:labelFor="@id/chat_text"
-            android:text="Chat de l’appel" />
+            android:labelFor="@id/mic"
+            android:text="Micro" />
 
-        <ScrollView
-            android:id="@+id/chat_scroll"
+        <FrameLayout
             android:layout_width="match_parent"
-            android:layout_height="200dp"
+            android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
-            android:background="@drawable/field"
-            android:fadeScrollbars="false"
-            android:nestedScrollingEnabled="true"
-            android:paddingHorizontal="12dp"
-            android:paddingVertical="6dp"
-            android:scrollbarStyle="outsideOverlay"
-            android:scrollbars="vertical">
+            android:background="@drawable/field">
 
-            <LinearLayout
-                android:id="@+id/chat"
+            <Spinner
+                android:id="@+id/mic"
                 android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:orientation="vertical">
+                android:layout_height="48dp"
+                android:popupBackground="@color/surface" />
+        </FrameLayout>
+
+        <app.sight.LevelMeter
+            android:id="@+id/meter"
+            android:layout_width="match_parent"
+            android:layout_height="20dp"
+            android:layout_marginTop="12dp" />
+
+        <TextView
+            android:id="@+id/state"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="○ silence"
+            android:textColor="@color/muted"
+            android:textSize="13sp" />
+
+        <TextView
+            style="@style/Label"
+            android:layout_marginTop="12dp"
+            android:labelFor="@id/threshold"
+            android:text="Seuil de la voix (le trait) : à gauche, plus sensible" />
+
+        <SeekBar
+            android:id="@+id/threshold"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:max="60"
+            android:paddingHorizontal="0dp" />
+
+        <TextView
+            style="@style/Label"
+            android:layout_marginTop="16dp"
+            android:labelFor="@id/out"
+            android:text="Sortie" />
+
+        <FrameLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:background="@drawable/field">
+
+            <Spinner
+                android:id="@+id/out"
+                android:layout_width="match_parent"
+                android:layout_height="48dp"
+                android:popupBackground="@color/surface" />
+        </FrameLayout>
+
+        <LinearLayout style="@style/SettingRow">
+
+            <LinearLayout style="@style/SettingText">
 
                 <TextView
-                    android:id="@+id/chat_empty"
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:paddingVertical="4dp"
-                    android:text="Les messages restent tant que quelqu’un est dans l’appel."
-                    android:textColor="@color/idle"
-                    android:textSize="14sp" />
+                    style="@style/SettingTitle"
+                    android:text="Réduction de bruit" />
+
+                <TextView
+                    style="@style/SettingDetail"
+                    android:text="Ventilateur, souffle, rue. +10 ms de latence." />
             </LinearLayout>
-        </ScrollView>
 
-        <LinearLayout
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="8dp"
-            android:gravity="center_vertical"
-            android:orientation="horizontal">
-
-            <EditText
-                android:id="@+id/chat_text"
-                android:layout_width="0dp"
-                android:layout_height="48dp"
-                android:layout_marginEnd="8dp"
-                android:layout_weight="1"
-                android:background="@drawable/field"
-                android:hint="Écrire un message…"
-                android:imeOptions="actionSend"
-                android:importantForAutofill="no"
-                android:inputType="textShortMessage|textCapSentences"
-                android:maxLength="500"
-                android:paddingHorizontal="14dp"
-                android:singleLine="true"
-                android:textColor="@color/text"
-                android:textColorHint="@color/idle"
-                android:textSize="15sp" />
-
-            <Button
-                android:id="@+id/chat_send"
-                style="@style/Small"
-                android:layout_height="44dp"
-                android:text="Envoyer" />
+            <Switch
+                android:id="@+id/denoise"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:checked="true"
+                android:contentDescription="Réduction de bruit" />
         </LinearLayout>
+
+        <LinearLayout style="@style/SettingRow">
+
+            <LinearLayout style="@style/SettingText">
+
+                <TextView
+                    style="@style/SettingTitle"
+                    android:text="Annulation d’écho" />
+
+                <TextView
+                    style="@style/SettingDetail"
+                    android:text="Sur haut-parleur seulement. +8 ms de latence." />
+            </LinearLayout>
+
+            <Switch
+                android:id="@+id/unecho"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:contentDescription="Annulation d’écho" />
+        </LinearLayout>
+
+        <LinearLayout style="@style/SettingRow">
+
+            <LinearLayout style="@style/SettingText">
+
+                <TextView
+                    style="@style/SettingTitle"
+                    android:text="Overlay en jeu" />
+
+                <TextView
+                    style="@style/SettingDetail"
+                    android:text="Qui parle, par-dessus les autres applis." />
+            </LinearLayout>
+
+            <Switch
+                android:id="@+id/overlay"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:contentDescription="Overlay en jeu" />
         </LinearLayout>
     </LinearLayout>
-
-    <!-- The latest problem or event, in red when it needs the player. -->
-    <TextView
-        android:id="@+id/status"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="10dp"
-        android:accessibilityLiveRegion="polite"
-        android:minHeight="20dp"
-        android:textColor="@color/muted"
-        android:textSize="14sp" />
-
-    <TextView
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="20dp"
-        android:text="Audio"
-        android:textColor="@color/text"
-        android:textSize="17sp"
-        android:textStyle="bold" />
-
-    <TextView
-        style="@style/Label"
-        android:layout_marginTop="12dp"
-        android:labelFor="@id/mic"
-        android:text="Micro" />
-
-    <FrameLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:background="@drawable/field">
-
-        <Spinner
-            android:id="@+id/mic"
-            android:layout_width="match_parent"
-            android:layout_height="48dp"
-            android:popupBackground="@color/surface" />
-    </FrameLayout>
-
-    <app.sight.LevelMeter
-        android:id="@+id/meter"
-        android:layout_width="match_parent"
-        android:layout_height="20dp"
-        android:layout_marginTop="12dp" />
-
-    <TextView
-        android:id="@+id/state"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="4dp"
-        android:text="○ silence"
-        android:textColor="@color/muted"
-        android:textSize="13sp" />
-
-    <TextView
-        style="@style/Label"
-        android:layout_marginTop="12dp"
-        android:labelFor="@id/threshold"
-        android:text="Seuil de la voix (trait blanc) : à gauche, plus sensible" />
-
-    <SeekBar
-        android:id="@+id/threshold"
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="6dp"
-        android:max="60"
-        android:paddingHorizontal="0dp" />
-
-    <TextView
-        style="@style/Label"
-        android:layout_marginTop="16dp"
-        android:labelFor="@id/out"
-        android:text="Sortie" />
-
-    <FrameLayout
-        android:layout_width="match_parent"
-        android:layout_height="wrap_content"
-        android:layout_marginTop="8dp"
-        android:background="@drawable/field">
-
-        <Spinner
-            android:id="@+id/out"
-            android:layout_width="match_parent"
-            android:layout_height="48dp"
-            android:popupBackground="@color/surface" />
-    </FrameLayout>
-
-    <!-- Settings, each with what it does and costs; saved. -->
-    <LinearLayout style="@style/SettingRow">
-
-        <LinearLayout style="@style/SettingText">
-
-            <TextView
-                style="@style/SettingTitle"
-                android:text="Réduction de bruit" />
-
-            <TextView
-                style="@style/SettingDetail"
-                android:text="Ventilateur, souffle, rue. +10 ms de latence." />
-        </LinearLayout>
-
-        <Switch
-            android:id="@+id/denoise"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:checked="true"
-            android:contentDescription="Réduction de bruit" />
-    </LinearLayout>
-
-    <LinearLayout style="@style/SettingRow">
-
-        <LinearLayout style="@style/SettingText">
-
-            <TextView
-                style="@style/SettingTitle"
-                android:text="Annulation d’écho" />
-
-            <TextView
-                style="@style/SettingDetail"
-                android:text="Sur haut-parleur seulement. +8 ms de latence." />
-        </LinearLayout>
-
-        <Switch
-            android:id="@+id/unecho"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:contentDescription="Annulation d’écho" />
-    </LinearLayout>
-
-    <LinearLayout style="@style/SettingRow">
-
-        <LinearLayout style="@style/SettingText">
-
-            <TextView
-                style="@style/SettingTitle"
-                android:text="Overlay en jeu" />
-
-            <TextView
-                style="@style/SettingDetail"
-                android:text="Qui parle, par-dessus les autres applis." />
-        </LinearLayout>
-
-        <Switch
-            android:id="@+id/overlay"
-            android:layout_width="wrap_content"
-            android:layout_height="wrap_content"
-            android:contentDescription="Overlay en jeu" />
-    </LinearLayout>
+    </ScrollView>
 </LinearLayout>
-</ScrollView>
 
 <!-- One video full screen (a tap on its tile); a tap closes it. -->
 <FrameLayout

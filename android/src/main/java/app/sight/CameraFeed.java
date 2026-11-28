@@ -95,8 +95,9 @@ final class CameraFeed {
         manager.openCamera(id, new CameraDevice.StateCallback() {
             @Override
             public void onOpened(CameraDevice d) {
-                if (stopped) {
+                if (stopped) { // stopped while it was opening: stop() left this end to us
                     d.close();
+                    end();
                     return;
                 }
                 device = d;
@@ -126,15 +127,23 @@ final class CameraFeed {
             @Override
             public void onDisconnected(CameraDevice d) {
                 d.close();
+                if (stopped && device == null) end(); // never opened, stop() waiting for this
                 if (!stopped) onError.accept("Une autre appli a pris la caméra.");
             }
 
             @Override
             public void onError(CameraDevice d, int error) {
                 d.close();
+                if (stopped && device == null) end(); // never opened, stop() waiting for this
                 if (!stopped) onError.accept("La caméra s'est arrêtée (erreur " + error + ").");
             }
         }, handler);
+    }
+
+    /** On the camera's thread, once the camera is closed: nothing more comes. */
+    private void end() {
+        reader.close();
+        thread.quitSafely();
     }
 
     /** The smallest YUV size covering 640×360 (the video's size), else the largest. */
@@ -155,9 +164,11 @@ final class CameraFeed {
         stopped = true;
         tilt.disable();
         handler.post(() -> {
-            if (device != null) device.close();
-            reader.close();
-            thread.quitSafely();
+            // Still opening (camera turned off right after on): onOpened comes on this thread
+            // and closes it. Ending the thread now would lose that call and leave it open.
+            if (device == null) return;
+            device.close();
+            end();
         });
         try {
             thread.join(1000);

@@ -8,12 +8,14 @@ use gpui::{
     Animation, AnimationExt, App, Application, Bounds, Context, Entity, FocusHandle, FontWeight, Hsla,
     KeyDownEvent, ScrollHandle, SharedString, Task, TitlebarOptions, Window, WindowBackgroundAppearance,
     WindowBounds, WindowHandle, WindowKind, WindowOptions, div, ease_out_quint, point, prelude::*,
-    pulsating_between, px, relative, rgb, rgba, size, svg,
+    pulsating_between, px, relative, size, svg, WindowAppearance,
 };
 use std::{
     borrow::Cow,
     collections::HashMap,
+    f32::consts::TAU,
     path::PathBuf,
+    sync::atomic::{AtomicBool, Ordering::Relaxed},
     time::{Duration, Instant},
 };
 use sight::{
@@ -44,6 +46,39 @@ const MUTED: u32 = 0x8B959E;
 const VOICE: u32 = 0x4CD6A8;
 const IDLE: u32 = 0x56616B;
 const HANGUP: u32 = 0xE5534B;
+
+/// The colours above are the dark theme's. With the system in light mode, each one draws as
+/// its light counterpart (the main window reads the mode at each draw).
+static LIGHT: AtomicBool = AtomicBool::new(false);
+
+fn themed(c: u32) -> u32 {
+    if !LIGHT.load(Relaxed) {
+        return c;
+    }
+    match c {
+        BG => 0xF2F3F5,
+        SIDEBAR => 0xFAFAFB,
+        SURFACE => 0xE6E8EB,
+        LINE => 0xD7DBDF,
+        HOVER => 0xC9CED3,
+        TEXT => 0x1B2126,
+        MUTED => 0x5D6871,
+        // Darker: white text on it stays readable, and so does it as text on white.
+        VOICE => 0x0B8A66,
+        IDLE => 0x8E98A1,
+        HANGUP => 0xD63B33,
+        c => c,
+    }
+}
+
+/// GPUI's `rgb` and `rgba`, in the system's theme.
+fn rgb(c: u32) -> gpui::Rgba {
+    gpui::rgb(themed(c))
+}
+
+fn rgba(c: u32) -> gpui::Rgba {
+    gpui::rgba(themed(c >> 8) << 8 | c & 0xFF)
+}
 /// Corner radius of fields, lists and buttons (discs and switches are fully round).
 const RADIUS: f32 = 8.;
 const TILE_RADIUS: f32 = 12.;
@@ -54,10 +89,14 @@ const STAGE_PAD: f32 = 20.;
 const CONTROLS_H: f32 = 116.;
 
 /// Motion, a few things only: a switch's thumb, a panel or an enlarged tile coming in, the
-/// pulse of a connection on its way. Leaving is instant (GPUI does not keep a removed element).
+/// pulse of a connection on its way, the chat and the sidebar sliding in and out (a spring,
+/// see Panel). Leaving is instant otherwise (GPUI does not keep a removed element: a panel
+/// stays drawn while it slides out).
 const DUR_FAST: Duration = Duration::from_millis(150);
 const DUR_BASE: Duration = Duration::from_millis(220);
 const PULSE: Duration = Duration::from_millis(1200);
+/// The panels' spring (chat, sidebar): how fast they get there (s), like Apple's drawers.
+const PANEL_RESPONSE: f32 = 0.3;
 
 /// Threshold in dB (-60..0), -40 dB = RMS 0.01, the terminal client's default.
 const DEFAULT_DB: i32 = -40;
@@ -104,13 +143,15 @@ struct Sight {
     draft: String,
     draft_focus: FocusHandle,
     chat_scroll: ScrollHandle,
-    /// The chat shown beside the call (setting saved), and how many messages were there when
-    /// it last showed: the others count as unread on its button.
-    chat_open: bool,
+    /// The chat beside the call (shown or not: setting saved), and how many messages were
+    /// there when it last showed: the others count as unread on its button.
+    chat_panel: Panel,
     chat_seen: usize,
-    /// The settings unfolded in the sidebar.
-    settings_open: bool,
-    /// The switch clicked last, and when: its thumb slides then, not when the settings unfold.
+    /// The sidebar: the call's players and the settings (shown or not: setting saved).
+    side_panel: Panel,
+    /// Light, dark or as the system (setting saved).
+    theme: Theme,
+    /// The switch clicked last, and when: its thumb slides then, not when the sidebar opens.
     switched: Option<(&'static str, Instant)>,
     connecting: bool,
     status: (String, u32),
@@ -168,9 +209,14 @@ impl Sight {
             draft: String::new(),
             draft_focus: cx.focus_handle(),
             chat_scroll: ScrollHandle::new(),
-            chat_open: saved.get(13).is_none_or(|s| s != "0"),
+            chat_panel: Panel::new(saved.get(13).is_none_or(|s| s != "0"), CHAT_W),
             chat_seen: 0,
-            settings_open: true,
+            side_panel: Panel::new(saved.get(15).is_none_or(|s| s != "0"), SIDEBAR_W),
+            theme: match saved.get(14).map(String::as_str) {
+                Some("1") => Theme::Light,
+                Some("2") => Theme::Dark,
+                _ => Theme::System,
+            },
             switched: None,
             connecting: false,
             status: (String::new(), MUTED),
@@ -197,7 +243,7 @@ impl Sight {
             if !new.is_empty() {
                 self.chat.extend(new);
                 self.chat_scroll.scroll_to_bottom();
-                if self.chat_open {
+                if self.chat_panel.open {
                     self.chat_seen = self.chat.len();
                 }
             }
@@ -279,7 +325,9 @@ impl Sight {
                 .map(|(name, v)| format!("{name}\t{v}"))
                 .collect::<Vec<_>>()
                 .join("\t"),
-            (self.chat_open as u8).to_string(),
+            (self.chat_panel.open as u8).to_string(),
+            (self.theme as u8).to_string(),
+            (self.side_panel.open as u8).to_string(),
         ]);
     }
 
@@ -341,7 +389,9 @@ impl Sight {
     /// Beside the call: the messages, oldest first, and the field to write one.
     fn chat_view(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let editing = self.draft_focus.is_focused(window);
-        let lines = self.chat.iter().map(|l| {
+        // shortcut: the last 200 lines only (the server keeps up to 2000, all rebuilt at every
+        // frame otherwise); a virtual list (gpui::list) if older ones must be scrolled back to.
+        let lines = self.chat[self.chat.len().saturating_sub(200)..].iter().map(|l| {
             let who = match (l.name.as_str(), l.me) {
                 ("", _) => None,
                 (_, true) => Some(div().text_color(rgb(VOICE)).child("Toi")),
@@ -489,11 +539,9 @@ impl Sight {
         let people = s.people();
         let feed = s.video_feed();
         let stage = (self.stage).get_or_insert_with(|| cx.new(|cx| Stage::new(feed, cx)));
-        let beside = if self.chat_open { CHAT_W } else { 0. };
         stage.update(cx, |stage, _| {
             stage.people = people;
             stage.mine = mine;
-            stage.beside = beside;
         });
     }
 
@@ -657,8 +705,10 @@ impl Sight {
             .read_from_clipboard()
             .and_then(|c| c.text())
             .unwrap_or_default();
-        if parse_invite(&text).is_some() {
-            self.invite = text.trim().to_string();
+        // The invite alone: copied from a message, it may come with words and line breaks
+        // around it, which would also shift every line of the settings file.
+        if let Some(invite) = find_invite(&text) {
+            self.invite = invite.to_string();
             self.status = (String::new(), MUTED);
             self.save();
         } else {
@@ -736,16 +786,9 @@ impl Sight {
     }
 
     fn pick(&mut self, input: bool, id: Option<DeviceId>) {
-        if input {
-            self.mic = id;
-        } else {
-            self.out = id;
-        }
-        self.save();
-        let Some(dev) = self.device(input) else {
-            return;
-        };
-        if let Some(s) = &mut self.session {
+        let slot = if input { &mut self.mic } else { &mut self.out };
+        let before = std::mem::replace(slot, id);
+        if let (Some(dev), Some(s)) = (self.device(input), &mut self.session) {
             let r = if input {
                 s.set_mic(&dev)
             } else {
@@ -753,9 +796,14 @@ impl Sight {
             };
             self.status = match r {
                 Ok(()) => (String::new(), MUTED),
-                Err(e) => (format!("{e} (rien n'a changé)"), HANGUP),
+                Err(e) => {
+                    // Not shown as picked, nor saved: the call goes on with the one before.
+                    *(if input { &mut self.mic } else { &mut self.out }) = before;
+                    (format!("{e} (rien n'a changé)"), HANGUP)
+                }
             };
         }
+        self.save();
     }
 
     fn set_threshold(&mut self, db: i32) {
@@ -1063,91 +1111,138 @@ impl Sight {
                 .mb_2(),
             )
             .child(
+                // The call's buttons centered; the chat's at the right edge, by the chat and
+                // away from Raccrocher.
                 div()
-                    .px_3()
-                    .pt_3()
-                    .pb_2()
+                    .w_full()
+                    .relative()
                     .flex()
-                    .gap_1()
-                    .rounded(px(TILE_RADIUS + 6.))
-                    .bg(rgb(SIDEBAR))
-                    .border_1()
-                    .border_color(rgb(LINE))
+                    .justify_center()
                     .child(
-                        control(
-                            "mute",
-                            if muted { "mic-off" } else { "mic" },
-                            if muted { "Micro coupé" } else { "Micro" },
-                            if muted { HANGUP } else { SURFACE },
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(s) = &this.session {
-                                s.set_muted(!s.muted());
-                            }
-                            cx.notify();
-                        })),
+                        div()
+                            .px_3()
+                            .pt_3()
+                            .pb_2()
+                            .flex()
+                            .gap_1()
+                            .rounded(px(TILE_RADIUS + 6.))
+                            .bg(rgb(SIDEBAR))
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .child(
+                                control(
+                                    "mute",
+                                    if muted { "mic-off" } else { "mic" },
+                                    if muted { "Micro coupé" } else { "Micro" },
+                                    if muted { HANGUP } else { SURFACE },
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(s) = &this.session {
+                                        s.set_muted(!s.muted());
+                                    }
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                control(
+                                    "deafen",
+                                    if deaf { "headphones-off" } else { "headphones" },
+                                    if deaf { "Son coupé" } else { "Son" },
+                                    if deaf { HANGUP } else { SURFACE },
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(s) = &this.session {
+                                        s.set_deafened(!s.deafened());
+                                    }
+                                    cx.notify();
+                                })),
+                            )
+                            .child(
+                                // Green while on: the label stays short.
+                                control("camera", "video", "Caméra", on(self.camera.is_some()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.toggle_camera();
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                control("screen", "screen-share", "Écran", on(self.screen.is_some()))
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        // Sharing: stops it. Else opens (or closes) the choice panel.
+                                        if this.screen.take().is_none() {
+                                            this.share_panel = match this.share_panel {
+                                                Some(_) => None,
+                                                None => Some(SharePanel {
+                                                    screens: sight::capture::screens(),
+                                                    screen: 0,
+                                                }),
+                                            };
+                                        }
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                // Set apart from the others: a missed click on Écran must not hang up.
+                                control("hang-up", "hang-up", "Raccrocher", HANGUP).ml_4().on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.hang_up();
+                                        cx.notify();
+                                    }),
+                                ),
+                            )
                     )
+                    .child(self.chat_toggle(cx))
                     .child(
-                        control(
-                            "deafen",
-                            if deaf { "headphones-off" } else { "headphones" },
-                            if deaf { "Son coupé" } else { "Son" },
-                            if deaf { HANGUP } else { SURFACE },
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            if let Some(s) = &this.session {
-                                s.set_deafened(!s.deafened());
-                            }
-                            cx.notify();
-                        })),
-                    )
-                    .child(
-                        // Green while on: the label stays short.
-                        control("camera", "video", "Caméra", on(self.camera.is_some()))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toggle_camera();
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        control("screen", "screen-share", "Écran", on(self.screen.is_some()))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                // Sharing: stops it. Else opens (or closes) the choice panel.
-                                if this.screen.take().is_none() {
-                                    this.share_panel = match this.share_panel {
-                                        Some(_) => None,
-                                        None => Some(SharePanel {
-                                            screens: sight::capture::screens(),
-                                            screen: 0,
-                                        }),
-                                    };
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child({
-                        let unread = self.chat.len() - self.chat_seen;
-                        control("chat", "chat", "Chat", on(self.chat_open))
-                            .relative()
-                            .when(!self.chat_open && unread > 0, |d| d.child(badge(unread)))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.chat_open = !this.chat_open;
-                                this.chat_seen = this.chat.len();
-                                this.chat_scroll.scroll_to_bottom();
-                                this.save();
-                                cx.notify();
-                            }))
-                    })
-                    .child(
-                        // Set apart from the others: a missed click on Écran must not hang up.
-                        control("hang-up", "hang-up", "Raccrocher", HANGUP).ml_4().on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.hang_up();
-                                cx.notify();
-                            }),
-                        ),
+                        div()
+                            .absolute()
+                            .left(px(STAGE_PAD))
+                            .top_0()
+                            .bottom_0()
+                            .flex()
+                            .items_center()
+                            .child(self.side_toggle(cx)),
                     ),
             )
+    }
+
+    /// At the right edge, level with the call's buttons: shows or hides the chat, its arrow
+    /// pointing where the chat will go. A tooltip names it (no label under it).
+    fn chat_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        // The others' messages: ours, or a note from sight, are not news.
+        let unread = (self.chat[self.chat_seen..].iter())
+            .filter(|l| !l.me && !l.name.is_empty())
+            .count();
+        let open = self.chat_panel.open;
+        let (name, tip) = match open {
+            true => ("panel-right-close", "Masquer le chat"),
+            false => ("panel-right-open", "Afficher le chat"),
+        };
+        let edge = div().absolute().right(px(STAGE_PAD)).top_0().bottom_0().flex().items_center();
+        edge.child(
+            panel_button("chat-toggle", name, tip)
+                .when(!open && unread > 0, |d| d.child(badge(unread)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.chat_panel.toggle();
+                    this.chat_seen = this.chat.len();
+                    this.chat_scroll.scroll_to_bottom();
+                    this.save();
+                    cx.notify();
+                })),
+        )
+    }
+
+    /// The sidebar's button, the chat's mirror: bottom left, its arrow pointing where the
+    /// sidebar will go.
+    fn side_toggle(&self, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        let (name, tip) = match self.side_panel.open {
+            true => ("panel-left-close", "Masquer le panneau"),
+            false => ("panel-left-open", "Afficher le panneau"),
+        };
+        panel_button("side-toggle", name, tip).on_click(cx.listener(|this, _, _, cx| {
+            this.side_panel.toggle();
+            this.save();
+            cx.notify();
+        }))
     }
 
     /// The latest problem or event, in red when it needs the player: `problem` (a dead device,
@@ -1165,35 +1260,13 @@ impl Sight {
             .child(text)
     }
 
-    /// Devices, voice threshold and the processing switches, before and during the call:
-    /// folded away with a click on their title.
+    /// Devices, voice threshold and the processing switches, before and during the call, with
+    /// no title (the whole sidebar hides with its button).
     fn settings_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let open = self.settings_open;
-        let title = div()
-            .id("settings")
-            .mt_6()
-            .flex()
-            .items_center()
-            .justify_between()
-            .cursor_pointer()
-            .mb_3()
-            .child(section_title("Réglages".into()))
-            .child(icon(if open { "chevron-up" } else { "chevron-down" }, 16., MUTED))
-            .on_click(cx.listener(|this, _, _, cx| {
-                this.settings_open = !this.settings_open;
-                cx.notify();
-            }));
-        div()
-            .flex()
-            .flex_col()
-            .child(title)
-            .when(open, |d| d.child(self.audio_view(cx)))
-    }
-
-    fn audio_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let talking = self.session.as_ref().is_some_and(|s| s.talking());
-        let tick: Hsla = gpui::white();
+        let tick = rgb(TEXT);
         div()
+            .mt_6()
             .flex()
             .flex_col()
             .child(field_label("Micro"))
@@ -1237,7 +1310,7 @@ impl Sight {
                             .flex_1()
                             .min_w(px(0.))
                             .truncate()
-                            .child("Seuil (trait blanc)"),
+                            .child("Seuil (le trait)"),
                     )
                     .child(stepper(
                         ["lower".into(), "raise".into()],
@@ -1290,6 +1363,19 @@ impl Sight {
                     ))
                     .when(self.overlay_on, |d| d.child(self.opacity_row(cx))),
             )
+            .child(field_label("Thème").mt_4())
+            .child(div().flex().gap_2().children(
+                [(Theme::System, "Système"), (Theme::Light, "Clair"), (Theme::Dark, "Sombre")].map(
+                    |(theme, text)| {
+                        choice(format!("theme-{text}").into(), text.into(), self.theme == theme)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.theme = theme;
+                                this.save();
+                                cx.notify();
+                            }))
+                    },
+                ),
+            ))
     }
 }
 
@@ -1303,7 +1389,7 @@ impl Sight {
             .gap_2()
             .text_sm()
             .text_color(rgb(MUTED))
-            .child(div().flex_1().child("Opacité du fond de l'overlay"))
+            .child(div().flex_1().min_w(px(0.)).child("Opacité du fond de l'overlay"))
             .child(stepper(
                 ["overlay-clearer".into(), "overlay-darker".into()],
                 format!("{} %", self.overlay_opacity),
@@ -1318,6 +1404,19 @@ impl Sight {
                 }),
             ))
     }
+}
+
+/// The invite in a pasted text: the last word that is one.
+fn find_invite(text: &str) -> Option<&str> {
+    text.split_whitespace().rev().find(|w| parse_invite(w).is_some())
+}
+
+#[test]
+fn invite_is_found_in_a_message() {
+    let invite = format!("1.2.3.4:4000/{}", "ab".repeat(32));
+    assert_eq!(find_invite(&format!("Invitation :\n{invite}\n")), Some(invite.as_str()));
+    assert_eq!(find_invite(&invite), Some(invite.as_str()));
+    assert_eq!(find_invite("salut\n1.2.3.4:4000"), None);
 }
 
 /// `1.2.3.4:4000/••••` : the key is the secret, never shown.
@@ -1352,7 +1451,10 @@ impl gpui::AssetSource for Assets {
         }
         let svg = icons!(
             "mic",
-            "chat",
+            "panel-right-open",
+            "panel-right-close",
+            "panel-left-open",
+            "panel-left-close",
             "mic-off",
             "headphones",
             "headphones-off",
@@ -1403,8 +1505,6 @@ fn small_button(id: impl Into<gpui::ElementId>, text: &'static str) -> gpui::Sta
         .child(text)
 }
 
-/// A round call button with its label below. `bg`: red while its thing is off (and for hanging
-/// up), green while we send video, grey otherwise.
 /// Where a scrolled list is, as a thin bar along its right edge: its length is the share shown,
 /// its place the place in the list. None while it all fits. From the last frame's layout.
 fn scrollbar(scroll: &ScrollHandle) -> Option<gpui::Div> {
@@ -1427,12 +1527,124 @@ fn scrollbar(scroll: &ScrollHandle) -> Option<gpui::Div> {
     )
 }
 
-/// Unread messages, over the Chat button while the chat is hidden.
+/// A panel that slides in and out beside the call (the chat, the sidebar): shown or not, its
+/// full width, and when its button was clicked last with its width and speed (px/s) then.
+struct Panel {
+    open: bool,
+    full: f32,
+    moved: Option<Instant>,
+    from: f32,
+    speed: f32,
+}
+
+impl Panel {
+    fn new(open: bool, full: f32) -> Self {
+        Panel { open, full, moved: None, from: 0., speed: 0. }
+    }
+
+    /// Its width and speed while it slides, None once still. A critically damped spring (no
+    /// overshoot: a click carries no momentum) toward open or closed, from the width and speed
+    /// of the last click: turned back mid-way, it neither jumps nor halts.
+    fn motion(&self) -> Option<(f32, f32)> {
+        let to = if self.open { self.full } else { 0. };
+        let t = self.moved?.elapsed().as_secs_f32();
+        let (d, v) = spring(self.from - to, self.speed, t);
+        (d.abs() >= 0.5 || v.abs() >= 10.).then_some((to + d, v))
+    }
+
+    /// Its width now.
+    fn w(&self) -> f32 {
+        let still = if self.open { self.full } else { 0. };
+        self.motion().map_or(still, |(w, _)| w.clamp(0., self.full))
+    }
+
+    /// Turns it the other way, from where it is and how fast it goes.
+    fn toggle(&mut self) {
+        (self.from, self.speed) = self.motion().unwrap_or((self.w(), 0.));
+        self.open = !self.open;
+        self.moved = Some(Instant::now());
+    }
+}
+
+/// The colours: as the system, or one kept whatever it says. Saved as its number.
+#[derive(Clone, Copy, PartialEq)]
+enum Theme {
+    System = 0,
+    Light = 1,
+    Dark = 2,
+}
+
+/// A panel's button: its icon only, named by a tooltip.
+fn panel_button(
+    id: &'static str,
+    icon_name: &'static str,
+    tip: &'static str,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .relative()
+        .size(px(40.))
+        .rounded(px(RADIUS))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(SURFACE)))
+        .active(|s| s.opacity(0.8))
+        .child(icon(icon_name, 22., MUTED))
+        .tooltip(move |_, cx| cx.new(|_| Tip(tip)).into())
+}
+
+/// A critically damped spring of PANEL_RESPONSE: its distance to the target and its speed
+/// `t` s after starting at distance `d0` with speed `v0`.
+fn spring(d0: f32, v0: f32, t: f32) -> (f32, f32) {
+    let w = TAU / PANEL_RESPONSE;
+    let decay = (-w * t).exp();
+    let d = (d0 + (v0 + w * d0) * t) * decay;
+    let v = (v0 - w * (v0 + w * d0) * t) * decay;
+    (d, v)
+}
+
+#[test]
+fn spring_settles_without_overshoot_and_keeps_its_speed() {
+    assert_eq!(spring(-280., 0., 0.), (-280., 0.));
+    let (d, v) = spring(-280., 0., 0.5);
+    assert!(d.abs() < 0.5 && v.abs() < 10.); // still within half a second
+    for i in 1..50 {
+        let (d, _) = spring(-280., 0., i as f32 * 0.01);
+        assert!((-280. ..=0.).contains(&d)); // never past the target
+    }
+    // The speed is the distance's rate of change: no jump when a click turns it back.
+    let (t, h) = (0.1, 1e-3);
+    let (_, v) = spring(-280., 0., t);
+    let slope = (spring(-280., 0., t + h).0 - spring(-280., 0., t - h).0) / (2. * h);
+    assert!((v - slope).abs() < 5.);
+}
+
+/// A tooltip: one line of text.
+struct Tip(&'static str);
+
+impl Render for Tip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px_2()
+            .py_1()
+            .rounded(px(RADIUS))
+            .bg(rgb(SURFACE))
+            .border_1()
+            .border_color(rgb(LINE))
+            .text_xs()
+            .text_color(rgb(TEXT))
+            .child(self.0)
+    }
+}
+
+/// Unread messages, over the chat's button while the chat is hidden.
 fn badge(count: usize) -> gpui::Div {
     div()
         .absolute()
-        .top(px(-4.))
-        .right(px(10.))
+        .top(px(-6.))
+        .right(px(-6.))
         .min_w(px(20.))
         .h(px(20.))
         .px_1()
@@ -1447,6 +1659,8 @@ fn badge(count: usize) -> gpui::Div {
         .child(if count > 99 { "99+".to_string() } else { count.to_string() })
 }
 
+/// A round call button with its label below. `bg`: red while its thing is off (and for hanging
+/// up), green while we send video, grey otherwise.
 fn control(
     id: &'static str,
     icon_name: &'static str,
@@ -1664,6 +1878,21 @@ fn person_row(p: &Person, size: f32) -> impl IntoElement {
 
 impl Render for Sight {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let light = match self.theme {
+            Theme::System => {
+                matches!(window.appearance(), WindowAppearance::Light | WindowAppearance::VibrantLight)
+            }
+            theme => theme == Theme::Light,
+        };
+        LIGHT.store(light, Relaxed);
+        let chat_w = if self.session.is_some() { self.chat_panel.w() } else { 0. };
+        let side_w = self.side_panel.w();
+        if self.chat_panel.motion().is_some() || self.side_panel.motion().is_some() {
+            window.request_animation_frame(); // sliding: draw again at the next frame
+        }
+        if let Some(stage) = &self.stage {
+            stage.update(cx, |stage, _| stage.beside = side_w + chat_w);
+        }
         let sidebar = div()
             .id("sidebar")
             .w(px(SIDEBAR_W))
@@ -1712,7 +1941,15 @@ impl Render for Sight {
                 .flex()
                 .items_center()
                 .justify_center()
-                .child(self.join_view(window, cx)),
+                .relative()
+                .child(self.join_view(window, cx))
+                .child(
+                    div()
+                        .absolute()
+                        .left(px(STAGE_PAD))
+                        .bottom(px(STAGE_PAD))
+                        .child(self.side_toggle(cx)),
+                ),
         };
         div()
             .size_full()
@@ -1720,9 +1957,17 @@ impl Render for Sight {
             .bg(rgb(BG))
             .text_color(rgb(TEXT))
             .font_family(".SystemUIFont")
-            .child(sidebar)
+            // Slides like the chat, from the left: the sidebar keeps its width, pinned right.
+            .when(side_w > 0., |d| {
+                let holder = div().w(px(side_w)).flex_none().h_full().overflow_hidden();
+                d.child(holder.flex().justify_end().child(sidebar))
+            })
             .child(main)
-            .when(self.session.is_some() && self.chat_open, |d| d.child(self.chat_view(window, cx)))
+            // Slides: its holder widens or narrows, the chat inside keeps its width.
+            .when(chat_w > 0., |d| {
+                let holder = div().w(px(chat_w)).flex_none().h_full().overflow_hidden();
+                d.child(holder.child(self.chat_view(window, cx)))
+            })
     }
 }
 
@@ -1909,7 +2154,8 @@ fn typed(k: &gpui::Keystroke) -> Option<&str> {
 
 /// Settings file, one per line: invite, threshold (dB), mic id, output id, name, overlay on,
 /// noise reduction on, echo cancellation on, screen sharing size (index of SIZES), frame rate,
-/// sound on, the overlay's background opacity (%), the players' volumes, chat shown.
+/// sound on, the overlay's background opacity (%), the players' volumes, chat shown, theme
+/// (0 system, 1 light, 2 dark), sidebar shown.
 fn config_path() -> Option<PathBuf> {
     let env = |k| std::env::var_os(k).map(PathBuf::from);
     let base = if cfg!(windows) {
@@ -1958,13 +2204,17 @@ fn main() {
                     window_min_size: Some(size(px(860.), px(560.))),
                     titlebar: Some(TitlebarOptions {
                         title: Some("sight".into()),
-                        // macOS: the window's buttons over the dark sidebar, no white title bar.
+                        // macOS: the window's buttons over the sidebar, no separate title bar.
                         appears_transparent: cfg!(target_os = "macos"),
                         traffic_light_position: Some(point(px(14.), px(16.))),
                     }),
                     ..Default::default()
                 },
-                |_, cx| cx.new(Sight::new),
+                |window, cx| {
+                    // Light or dark, as the system: switching draws again in the other colours.
+                    window.observe_window_appearance(|window, _| window.refresh()).detach();
+                    cx.new(Sight::new)
+                },
             )
             .unwrap();
         // Closing the main window ends the app (and the call), on macOS too. Not the overlay's.

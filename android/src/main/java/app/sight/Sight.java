@@ -115,5 +115,5 @@ final class Sight {
     static native String videos();
 
     /** Copies image `version` into dst (RGBA, width×height×4, a Bitmap's layout). */
-    static native boolean videoCopy(long version, ByteBuffer dst);
+    static native boolean videoCopy(long version, android.graphics.Bitmap dst);
 }

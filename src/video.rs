@@ -231,7 +231,9 @@ impl Encoder {
             kind,
             chosen: quality,
             quality,
-            frame: 0,
+            // Not 0: a viewer still holding our previous video (stopped and started again within
+            // seconds) would take the new images as late ones of the old, keyframe included.
+            frame: u32::from_ne_bytes(crate::random()),
             next_at: Instant::now(),
             time: Duration::ZERO,
             scaled: vec![],
@@ -260,11 +262,6 @@ impl Encoder {
         Ok(())
     }
 
-    /// The size and frame rate sent now.
-    pub fn quality(&self) -> Quality {
-        self.quality
-    }
-
     /// A viewer lost a piece, or just arrived: the next image is complete on its own. At most
     /// one every 500 ms, so several viewers asking at once cost one big image.
     pub fn want_keyframe(&mut self) {
@@ -287,7 +284,7 @@ impl Encoder {
             return false;
         }
         // Next slot from the previous one, not from now: the rate holds even if images arrive late.
-        let period = Duration::from_secs(1) / self.quality.fps;
+        let period = Duration::from_secs(1) / self.quality.fps.max(1); // 0 from a bad settings file
         self.next_at = (self.next_at + period).max(now - period);
         let (w, h) = fit(width, height, self.quality.width, self.quality.height);
         scale(rgba, width, height, &mut self.scaled, w, h);
@@ -683,7 +680,7 @@ mod tests {
         assert_eq!(sizes(&mut enc, &mut asm), [(1280, 720); 3]);
         enc.set_level(3).unwrap();
         assert_eq!(sizes(&mut enc, &mut asm), [(568, 320); 3]);
-        assert_eq!(enc.quality().fps, 30);
+        assert_eq!(enc.quality.fps, 30);
         enc.set_level(0).unwrap();
         assert_eq!(sizes(&mut enc, &mut asm), [(1280, 720); 3]);
     }
@@ -721,8 +718,8 @@ mod tests {
         assert!(matches!(asm.push(&bad), Assembled::Nothing));
     }
 
-    /// The sharer stops and starts again: a new encoder counts its images from 0 again. They
-    /// must show, not be taken for late pieces of the old video.
+    /// The sharer stops and starts again, long into a video or seconds after starting one: the
+    /// new images must show, not be taken for late pieces of the old video.
     #[test]
     fn restarted_video_shows_again() {
         let mut asm = Assembler::new().unwrap();
@@ -737,6 +734,14 @@ mod tests {
         assert_eq!(shown(&mut asm, send(&mut first, 3)), 3);
         let mut again = Encoder::new(Kind::Camera, Quality::CAMERA).unwrap();
         assert_eq!(shown(&mut asm, send(&mut again, 3)), 3);
+        // Seconds after starting one: a new encoder from 0 again had its first images (the
+        // keyframe too) taken for late ones of the old video.
+        let mut asm = Assembler::new().unwrap();
+        let mut short = Encoder::new(Kind::Camera, Quality::CAMERA).unwrap();
+        short.frame = 0;
+        assert_eq!(shown(&mut asm, send(&mut short, 10)), 10);
+        let mut quick = Encoder::new(Kind::Camera, Quality::CAMERA).unwrap();
+        assert_eq!(shown(&mut asm, send(&mut quick, 3)), 3);
     }
 
     /// Android tells a new image by this number: it must change even when the old picture's

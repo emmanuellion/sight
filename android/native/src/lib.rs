@@ -555,30 +555,80 @@ fn pictures() -> Vec<Shown> {
     all
 }
 
-/// Copies the picture of `version` (from videos) into `dst` (RGBA, width×height×4 bytes, the
-/// layout of an ARGB_8888 Bitmap). False if it is gone or `dst` has the wrong size.
+/// Copies the picture of `version` (from videos) straight into `bitmap` (ARGB_8888, its bytes in
+/// RGBA order, the picture's size): one copy, where a buffer in between made two of every
+/// image. False if it is gone or the bitmap does not fit.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_sight_Sight_videoCopy<'l>(
     env: EnvUnowned<'l>,
     _: JClass<'l>,
     version: jlong,
-    dst: JByteBuffer<'l>,
+    bitmap: JObject<'l>,
 ) -> jboolean {
     with_env(env, |env| {
-        let Some(dst) = buffer(env, &dst) else {
-            return false;
-        };
         let found = pictures()
             .into_iter()
             .find(|(.., p)| p.seq as jlong == version);
-        match found {
-            Some((.., p)) if p.rgba.len() == dst.len() => {
-                dst.copy_from_slice(&p.rgba);
-                true
-            }
-            _ => false,
-        }
+        let Some((.., p)) = found else {
+            return false;
+        };
+        copy_to_bitmap(env, &bitmap, &p).is_some()
     })
+}
+
+#[cfg(target_os = "android")]
+#[repr(C)]
+#[derive(Default)]
+struct BitmapInfo {
+    width: u32,
+    height: u32,
+    stride: u32,
+    format: i32,
+    flags: u32,
+}
+
+#[cfg(target_os = "android")]
+#[link(name = "jnigraphics")]
+unsafe extern "C" {
+    fn AndroidBitmap_getInfo(env: *mut jni::sys::JNIEnv, bitmap: jni::sys::jobject, info: *mut BitmapInfo) -> i32;
+    fn AndroidBitmap_lockPixels(env: *mut jni::sys::JNIEnv, bitmap: jni::sys::jobject, addr: *mut *mut std::ffi::c_void) -> i32;
+    fn AndroidBitmap_unlockPixels(env: *mut jni::sys::JNIEnv, bitmap: jni::sys::jobject) -> i32;
+}
+
+#[cfg(target_os = "android")]
+fn copy_to_bitmap(env: &mut jni::Env, bitmap: &JObject, p: &sight::video::Picture) -> Option<()> {
+    const RGBA_8888: i32 = 1; // ANDROID_BITMAP_FORMAT_RGBA_8888, what ARGB_8888 is in memory
+    let (raw, obj) = (env.get_raw(), bitmap.as_raw());
+    let mut info = BitmapInfo::default();
+    // Safety: a live Bitmap passed by Java for this call; its pixels are written only between
+    // lock and unlock, row by row within its stride.
+    unsafe {
+        let fits = AndroidBitmap_getInfo(raw, obj, &mut info) == 0
+            && info.format == RGBA_8888
+            && (info.width, info.height) == (p.width, p.height)
+            && info.stride as usize >= p.width as usize * 4
+            && p.rgba.len() == p.width as usize * p.height as usize * 4;
+        if !fits {
+            return None;
+        }
+        let mut addr = std::ptr::null_mut();
+        if AndroidBitmap_lockPixels(raw, obj, &mut addr) != 0 || addr.is_null() {
+            return None;
+        }
+        let row = p.width as usize * 4;
+        for (y, line) in p.rgba.chunks_exact(row).enumerate() {
+            let at = (addr as *mut u8).add(y * info.stride as usize);
+            std::ptr::copy_nonoverlapping(line.as_ptr(), at, row);
+        }
+        AndroidBitmap_unlockPixels(raw, obj);
+    }
+    Some(())
+}
+
+/// Elsewhere (the host's `cargo check`): no Bitmap to write.
+#[cfg(not(target_os = "android"))]
+fn copy_to_bitmap(_: &mut jni::Env, _: &JObject, _: &sight::video::Picture) -> Option<()> {
+    None
 }
 
 /// A camera image as Android gives it: YUV 4:2:0 planes with their strides.
