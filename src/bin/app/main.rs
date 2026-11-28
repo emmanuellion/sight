@@ -283,11 +283,12 @@ impl Sight {
     }
 
     /// The name field: GPUI has no text input, so typed characters arrive as key presses.
+    /// (See `typed`.)
     fn type_name(&mut self, ev: &KeyDownEvent) {
         let k = &ev.keystroke;
         if k.key == "backspace" {
             self.name.pop();
-        } else if let Some(text) = k.key_char.as_deref()
+        } else if let Some(text) = typed(k)
             && !k.modifiers.control
             && !k.modifiers.platform
         {
@@ -317,7 +318,7 @@ impl Sight {
                 (cx.read_from_clipboard()).and_then(|c| c.text()).unwrap_or_default()
             }
             _ if k.modifiers.control || k.modifiers.platform => return,
-            _ => k.key_char.clone().unwrap_or_default(),
+            _ => typed(k).unwrap_or_default().to_string(),
         };
         for c in text.chars().filter(|c| !c.is_control()) {
             if self.draft.len() + c.len_utf8() > CHAT_TEXT {
@@ -1608,6 +1609,7 @@ impl Render for Sight {
         let main = match (&self.session, &self.stage) {
             (Some(s), Some(stage)) => div()
                 .flex_1()
+                .min_w(px(0.)) // shrinks for the chat beside it, whatever the stage asks for
                 .h_full()
                 .relative()
                 .flex()
@@ -1822,6 +1824,12 @@ fn keep_on_top(window: &Window) {
         SetLayeredWindowAttributes(hwnd, 0, 255, LWA_ALPHA);
         SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOSIZE_NOMOVE_NOACTIVATE);
     }
+}
+
+/// The text a key press types. GPUI on Windows names the space bar "space" without the
+/// character: a space was lost in the name and chat fields.
+fn typed(k: &gpui::Keystroke) -> Option<&str> {
+    if k.key == "space" { Some(" ") } else { k.key_char.as_deref() }
 }
 
 /// Settings file, one per line: invite, threshold (dB), mic id, output id, name, overlay on,
