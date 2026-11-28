@@ -13,12 +13,16 @@ fn main() {
     };
     // shortcut: IPv4 only, add a [::] socket if players need IPv6-only connectivity.
     let sock = UdpSocket::bind(("0.0.0.0", port)).expect("port UDP indisponible");
-    // New secret on every start: restarting the server revokes all previous invites.
-    let secret = sight::random();
-    println!(
-        "Invitation à envoyer aux joueurs :\n{}",
-        sight::invite(&public, &secret)
-    );
+    // Under systemd (StateDirectory=sight), the invite is kept in its folder: a restart or an
+    // update keeps it. Deleting the file makes a new one (sight-invite --nouvelle). Elsewhere a
+    // new secret on every start.
+    let kept = std::env::var_os("STATE_DIRECTORY").map(|d| std::path::Path::new(&d).join("invite"));
+    let secret = kept.as_deref().and_then(saved_secret).unwrap_or_else(sight::random);
+    let invite = sight::invite(&public, &secret);
+    if let Some(path) = &kept {
+        save_invite(path, &invite);
+    }
+    println!("Invitation à envoyer aux joueurs :\n{invite}");
     // Only the auth key is kept: the server can admit players but cannot decrypt their voice.
     // Optional: SIGHT_WEBHOOK=https://discord.com/api/webhooks/… announces each player who joins
     // or leaves. Someone back within 5 min (dropped connection, restart) pings nobody: their
@@ -30,6 +34,34 @@ fn main() {
             announce(url, &message(name, count, joined));
         }
     });
+}
+
+/// The secret of the invite saved at `path`, if any (its address may have changed since).
+fn saved_secret(path: &std::path::Path) -> Option<sight::Key> {
+    let text = std::fs::read_to_string(path).ok()?;
+    Some(sight::parse_invite(&text)?.1)
+}
+
+/// Saved readable by the server alone: it is the key to every call.
+fn save_invite(path: &std::path::Path, invite: &str) {
+    let mut f = std::fs::OpenOptions::new();
+    f.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut f, 0o600);
+    let saved = f.open(path).and_then(|mut f| std::io::Write::write_all(&mut f, format!("{invite}\n").as_bytes()));
+    if let Err(e) = saved {
+        eprintln!("invitation non enregistrée ({e}) : elle changera au prochain démarrage");
+    }
+}
+
+#[test]
+fn invite_is_kept() {
+    let path = std::env::temp_dir().join(format!("sight-invite-{}", std::process::id()));
+    assert_eq!(saved_secret(&path), None);
+    let secret = sight::random();
+    save_invite(&path, &sight::invite("1.2.3.4:4000", &secret));
+    assert_eq!(saved_secret(&path), Some(secret));
+    let _ = std::fs::remove_file(path);
 }
 
 /// Posts to the Discord webhook with curl, in its own thread: the voice relay never waits.

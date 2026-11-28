@@ -22,10 +22,14 @@ sh release/mac.sh
 mv sight.dmg sight-terminal.dmg "$out/"
 
 # Windows and Android, in Docker. Downloads and build caches kept in volumes between releases.
-# The APK is signed with android/sight.keystore (see android/build.gradle).
+# The APK is signed with ~/.android/sight.keystore and ~/.android/sight.pass (copies of the
+# ones of the machine that made the key, see android/build.gradle).
+[ -f "$HOME/.android/sight.keystore" ] && [ -f "$HOME/.android/sight.pass" ] \
+  || { echo "Copy sight.keystore and sight.pass into ~/.android first." >&2; exit 1; }
 docker build --platform linux/amd64 -t sight-release release
 docker run --rm --platform linux/amd64 \
   -v "$PWD":/src -w /src -e SIGHT_VERSION \
+  -v "$HOME/.android":/root/.android:ro \
   -v sight-release-cargo:/usr/local/cargo/registry \
   -v sight-release-target:/target -e CARGO_TARGET_DIR=/target \
   -v sight-release-cache:/cache \

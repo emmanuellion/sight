@@ -1,17 +1,21 @@
 #!/bin/sh
-# Crée une nouvelle invitation et l'affiche. Redémarre le serveur : l'ancienne invitation
-# ne marche plus et les joueurs connectés doivent revenir avec la nouvelle.
+# Affiche l'invitation du serveur. Elle reste la même aux redémarrages et aux mises à jour.
+#   sight-invite              l'invitation actuelle
+#   sight-invite --nouvelle   en crée une autre : l'ancienne ne marche plus, tout le monde est
+#                             coupé et revient avec la nouvelle (pour exclure quelqu'un).
 set -e
 [ "$(id -u)" -eq 0 ] || exec sudo "$0" "$@"
-since=$(date '+%Y-%m-%d %H:%M:%S')
-systemctl restart sight
+file=/var/lib/sight/invite # StateDirectory=sight du service
+if [ "${1:-}" = --nouvelle ]; then
+  rm -f "$file"
+  systemctl restart sight
+fi
 for _ in 1 2 3 4 5 6 7 8 9 10; do
-  invite=$(journalctl -u sight --since "$since" -o cat --no-pager | grep -m1 -E ':[0-9]+/[0-9a-f]{64}$' || true)
-  if [ -n "$invite" ]; then
-    echo "$invite"
+  if [ -s "$file" ] && systemctl is-active --quiet sight; then
+    cat "$file"
     exit 0
   fi
   sleep 0.5
 done
-echo "Le serveur n'a pas démarré. Détails : journalctl -u sight -n 20" >&2
+echo "Pas d'invitation : le serveur ne tourne pas. Détails : journalctl -u sight -n 20" >&2
 exit 1

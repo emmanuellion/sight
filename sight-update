@@ -1,15 +1,17 @@
 #!/bin/sh
-# Met le serveur à jour : récupère le code, recompile, remplace le programme, puis redémarre
-# et affiche la nouvelle invitation (l'ancienne ne marche plus, les joueurs reviennent avec
-# celle-ci). À lancer depuis le dossier cloné, en utilisateur normal : ./sight-update
+# Met le serveur à jour : récupère le code, recompile, remplace le programme et redémarre.
+# L'invitation ne change pas : les joueurs n'ont rien à faire. À lancer depuis le dossier
+# cloné, en utilisateur normal : ./sight-update
 # Un serveur installé du temps où l'appli s'appelait « voix » passe à « sight » au passage,
-# webhook Discord compris.
+# webhook Discord et invitation compris.
 set -eu
 cd "$(dirname "$0")"
 
-# Le code d'abord, puis la version à jour de ce script prend la suite.
+# Le code d'abord (tel que sur GitHub, même si son historique a été réécrit), puis la version à
+# jour de ce script prend la suite.
 if [ "${1:-}" != --pulled ]; then
-  git pull --ff-only
+  git fetch --quiet origin
+  git reset --quiet --hard origin/main
   exec sh ./sight-update --pulled
 fi
 
@@ -18,8 +20,19 @@ cargo build --release --bin serveur --no-default-features
 sudo install -m 755 target/release/serveur /usr/local/bin/sight-serveur
 sudo install -m 755 sight-invite /usr/local/bin/
 
-# L'ancien service « voix » devient « sight » : même réglages, VOIX_WEBHOOK devient SIGHT_WEBHOOK.
 units=/etc/systemd/system
+# L'invitation en service, lue dans son journal : gardée pour le serveur qui ne l'enregistrait
+# pas encore (avant sa version avec StateDirectory), au lieu d'en créer une nouvelle.
+if [ ! -e /var/lib/sight/invite ] && [ ! -e /var/lib/private/sight/invite ]; then
+  current=$(sudo journalctl -u sight -u voix -o cat --no-pager 2>/dev/null | grep -E ':[0-9]+/[0-9a-f]{64}$' | tail -n 1 || true)
+  if [ -n "$current" ]; then
+    sudo mkdir -p /var/lib/sight
+    echo "$current" | sudo tee /var/lib/sight/invite >/dev/null
+    sudo chmod 600 /var/lib/sight/invite
+  fi
+fi
+
+# L'ancien service « voix » devient « sight » : mêmes réglages, VOIX_WEBHOOK devient SIGHT_WEBHOOK.
 if [ -f $units/voix.service ] && [ ! -f $units/sight.service ]; then
   sudo sh -c "sed 's/voix-serveur/sight-serveur/; s/vocal voix/vocal sight/' $units/voix.service > $units/sight.service"
   if [ -d $units/voix.service.d ]; then
@@ -30,9 +43,16 @@ if [ -f $units/voix.service ] && [ ! -f $units/sight.service ]; then
   fi
   sudo systemctl disable --now voix
   sudo rm -rf $units/voix.service $units/voix.service.d /usr/local/bin/voix-serveur /usr/local/bin/voix-invite
-  sudo systemctl daemon-reload
   sudo systemctl enable sight
   echo "Service voix renommé en sight."
 fi
 
+# Le dossier où le serveur garde son invitation (/var/lib/sight).
+if ! systemctl cat sight 2>/dev/null | grep -q '^StateDirectory='; then
+  sudo mkdir -p $units/sight.service.d
+  printf '[Service]\nStateDirectory=sight\n' | sudo tee $units/sight.service.d/invitation.conf >/dev/null
+fi
+
+sudo systemctl daemon-reload
+sudo systemctl restart sight
 sudo sight-invite

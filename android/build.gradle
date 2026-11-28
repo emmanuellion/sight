@@ -13,25 +13,34 @@ android {
         versionCode = 1
         versionName = '1.0'
     }
-    // The key every APK is signed with, in the repo (private): the same on every machine and in
-    // the CI, so a new APK always installs over the previous one. Anyone with the repo can sign
-    // an update with it.
+    // The key every APK is signed with, never in the repo: whoever holds it can sign an update
+    // that installs over sight. ~/.android/sight.keystore and its password in ~/.android/sight.pass,
+    // or SIGHT_KEYSTORE and SIGHT_KEYSTORE_PASSWORD (the CI's secrets). Lost, no APK installs over
+    // the previous one any more: keep a copy. Without it, debug builds use Android's debug key and
+    // release ones come out unsigned.
+    def home = System.getProperty('user.home')
+    def keystore = file(System.getenv('SIGHT_KEYSTORE') ?: "$home/.android/sight.keystore")
+    def passFile = file("$home/.android/sight.pass")
+    def password = System.getenv('SIGHT_KEYSTORE_PASSWORD') ?: (passFile.exists() ? passFile.text.trim() : null)
+    def signed = keystore.exists() && password
     signingConfigs {
-        sight {
-            storeFile = file('sight.keystore')
-            storePassword = 'android'
-            keyAlias = 'androiddebugkey'
-            keyPassword = 'android'
+        if (signed) {
+            sight {
+                storeFile = keystore
+                storePassword = password
+                keyAlias = 'sight'
+                keyPassword = password
+            }
         }
     }
     buildTypes {
         debug {
-            signingConfig = signingConfigs.sight
+            if (signed) signingConfig = signingConfigs.sight
         }
         // Releases are not "debuggable": over USB, a debuggable app's files (the invite, the
         // call's key) can be read with `adb run-as`.
         release {
-            signingConfig = signingConfigs.sight
+            if (signed) signingConfig = signingConfigs.sight
         }
     }
 }

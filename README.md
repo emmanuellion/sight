@@ -214,7 +214,7 @@ où le nom de celui qui parle s'allume en vert.
 - **Chiffrement de bout en bout** (ChaCha20-Poly1305). Le serveur relaie la voix sans pouvoir la lire.
 - **Qui est là ?** Le nombre de connectés est toujours affiché : une personne en trop se voit tout
   de suite.
-- **Exclure quelqu'un** : `sudo sight-invite` sur le serveur. Tout le monde est coupé, y compris en
+- **Exclure quelqu'un** : `sudo sight-invite --nouvelle` sur le serveur. Tout le monde est coupé, y compris en
   liaison directe, et revient avec la nouvelle invitation.
 
 > [!WARNING]
@@ -244,6 +244,7 @@ After=network-online.target
 [Service]
 ExecStart=/usr/local/bin/sight-serveur IP_DU_VPS:4000
 DynamicUser=yes
+StateDirectory=sight
 Restart=always
 
 [Install]
@@ -254,7 +255,7 @@ sudo systemctl enable --now sight
 # 4. Ouvrir le port UDP (et dans le pare-feu de l'hébergeur s'il en a un)
 sudo ufw allow 4000/udp
 
-# 5. Créer une invitation
+# 5. L'invitation à envoyer aux joueurs (gardée aux redémarrages et mises à jour)
 sudo install -m 755 sight-invite /usr/local/bin/
 sudo sight-invite
 
@@ -268,9 +269,9 @@ sudo systemctl edit sight && sudo systemctl restart sight
 
 | Commande | Effet |
 |---|---|
-| `sudo sight-invite` | Nouvelle invitation. L'ancienne ne marche plus, les joueurs reviennent avec la nouvelle. |
-| Redémarrage du VPS | Crée aussi une nouvelle invitation : `sudo sight-invite` pour la voir. |
-| `./sight-update` (dans le dossier cloné) | Mise à jour : récupère le code, recompile, remplace le serveur et affiche la nouvelle invitation. Un serveur installé sous l'ancien nom « voix » passe à « sight » au passage, webhook compris. La première fois depuis « voix » : `git pull && ./sight-update`. |
+| `sudo sight-invite` | Affiche l'invitation. Elle ne change ni aux redémarrages du serveur ou du VPS, ni aux mises à jour. |
+| `sudo sight-invite --nouvelle` | Nouvelle invitation. L'ancienne ne marche plus, les joueurs reviennent avec la nouvelle. |
+| `./sight-update` (dans le dossier cloné) | Mise à jour : récupère le code, recompile, remplace le serveur et redémarre. L'invitation reste la même : rien à faire pour les joueurs. Un serveur installé sous l'ancien nom « voix » passe à « sight » au passage, webhook et invitation compris. La première fois : `git fetch && git reset --hard origin/main && ./sight-update`. |
 
 ---
 
@@ -328,7 +329,7 @@ cd android && ./gradlew assembleDebug   # → build/outputs/apk/debug/sight-debu
   serveur, le client rejoint l'appel tout seul avec la même invitation. Une coupure d'une dizaine
   de secondes ne fait donc pas raccrocher (l'appli affiche « Reconnexion… »). Une invitation révoquée, elle, échoue et l'appel se termine.
 - Les paquets de voix rejoués (enregistrés puis renvoyés par un tiers) sont ignorés pendant l'appel.
-  Changer d'invitation (`sudo sight-invite`) rend aussi inutilisables les appels enregistrés avant.
+  Changer d'invitation (`sudo sight-invite --nouvelle`) rend aussi inutilisables les appels enregistrés avant.
 - Chaque paquet contient aussi une copie du précédent : un paquet perdu (Wi-Fi qui hoquette) est
   rejoué tel quel depuis le suivant, au lieu d'être remplacé par un son inventé qui rend la voix
   robotique. Discord et Meet font pareil.

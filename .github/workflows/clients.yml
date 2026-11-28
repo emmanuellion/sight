@@ -89,8 +89,15 @@ jobs:
       - run: cargo install cargo-ndk --locked
       # ANDROID_NDK_LATEST_HOME comes from the runner's shell env: `${{ env.* }}` does not see it.
       - run: ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME cargo ndk -P 26 -t arm64-v8a -t x86_64 --link-libcxx-shared -o android/src/main/jniLibs build --release -p sight-android
-      # Signed with android/sight.keystore, like every build: installs over the previous APK.
-      - run: |
+      # Signed with the key of every release (see android/build.gradle), from two secrets:
+      # SIGHT_KEYSTORE_BASE64 (`base64 -w0 ~/.android/sight.keystore`) and SIGHT_KEYSTORE_PASSWORD
+      # (~/.android/sight.pass). Without them the APK is not signed and this step fails.
+      - env:
+          KEYSTORE: ${{ secrets.SIGHT_KEYSTORE_BASE64 }}
+          SIGHT_KEYSTORE_PASSWORD: ${{ secrets.SIGHT_KEYSTORE_PASSWORD }}
+        run: |
+          echo "$KEYSTORE" | base64 -d > "$RUNNER_TEMP/sight.keystore"
+          export SIGHT_KEYSTORE="$RUNNER_TEMP/sight.keystore"
           cd android
           bash gradlew assembleRelease  # no exec bit needed on a Windows-made checkout
           cp build/outputs/apk/release/sight-release.apk ../sight.apk
