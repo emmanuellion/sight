@@ -1,5 +1,5 @@
 [package]
-name = "voix"
+name = "sight"
 version = "0.1.0"
 edition = "2024"
 
@@ -25,11 +25,11 @@ gpui = { version = "0.2.2", optional = true, default-features = false, features 
 # Desktop app: the overlay window's handle, so clicks go through it to the game.
 raw-window-handle = { version = "0.6.2", optional = true }
 
-# Desktop app on Windows: the sound of everything but voix, for screen sharing.
+# Desktop app on Windows: the sound of everything but sight, for screen sharing.
 [target.'cfg(windows)'.dependencies]
 wasapi = { version = "0.21.0", optional = true }
 
-# Desktop app: screen capture. On a Mac, ScreenCaptureKit (image and sound, voix's own sound
+# Desktop app: screen capture. On a Mac, ScreenCaptureKit (image and sound, sight's own sound
 # left out); elsewhere xcap.
 [target.'cfg(target_os = "macos")'.dependencies]
 screencapturekit = { version = "11.1.2", optional = true }

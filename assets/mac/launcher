@@ -1,5 +1,5 @@
 #!/bin/sh
-# Executable of voix.app. The client is a terminal program: run it in a Terminal window,
+# Executable of sight.app. The client is a terminal program: run it in a Terminal window,
 # like a double-clicked executable. The user already approved the app itself, so drop the
 # quarantine of the whole bundle: macOS kills the inner binary while its bundle is quarantined
 # (fails silently when run from the read-only dmg).

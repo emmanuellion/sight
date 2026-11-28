@@ -23,4 +23,4 @@ out = sys.argv[1]
 render(1024, 100 / 1024, 185 / 1024, 0.42).save(f"{out}/icon-mac.png")
 # Windows: full-bleed tile, readable down to 16 px.
 ico = render(256, 0.02, 0.22, 0.56)
-ico.save(f"{out}/voix.ico", sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
+ico.save(f"{out}/sight.ico", sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])

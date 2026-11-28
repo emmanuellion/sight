@@ -1,4 +1,4 @@
-package app.voix;
+package app.sight;
 
 import android.content.Context;
 import android.graphics.Canvas;

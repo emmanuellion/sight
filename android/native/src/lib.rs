@@ -1,4 +1,4 @@
-//! Pont JNI entre l'appli Android (`app.voix.Voix`) et `voix::Session`.
+//! Pont JNI entre l'appli Android (`app.sight.Sight`) et `sight::Session`.
 //! Les périphériques sont désignés par leur id Android (`AudioDeviceInfo.getId()`),
 //! -1 = automatique : Android route alors tout seul vers le casque branché.
 
@@ -12,7 +12,7 @@ use std::{
     error::Error,
     sync::{Arc, Mutex, Once},
 };
-use voix::{
+use sight::{
     AudioOut, Session, VideoOut,
     video::{Kind, Preview, Quality},
 };
@@ -39,7 +39,7 @@ fn session<T>(f: impl FnOnce(&mut Session) -> T) -> Option<T> {
 
 fn device(id: jint, input: bool) -> Result<cpal::Device, Box<dyn Error>> {
     let dev = if id < 0 {
-        voix::default_device(input)
+        sight::default_device(input)
     } else {
         cpal::default_host().device_by_id(&format!("aaudio:{id}").parse()?)
     };
@@ -58,7 +58,7 @@ fn report<'l>(env: EnvUnowned<'l>, r: impl FnOnce() -> Result<(), Box<dyn Error>
 
 /// At app start (again if Android recreates the activity in the same process): cpal reaches Android's AudioManager through this context.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_voix_Voix_init<'l>(
+pub extern "system" fn Java_app_sight_Sight_init<'l>(
     mut env: EnvUnowned<'l>,
     _: JClass<'l>,
     app: JObject<'l>,
@@ -75,7 +75,7 @@ pub extern "system" fn Java_app_voix_Voix_init<'l>(
 
 /// Blocks up to 5 s (handshake): call it off the UI thread.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_voix_Voix_start<'l>(
+pub extern "system" fn Java_app_sight_Sight_start<'l>(
     mut env: EnvUnowned<'l>,
     _: JClass<'l>,
     invite: JString<'l>,
@@ -104,7 +104,7 @@ pub extern "system" fn Java_app_voix_Voix_start<'l>(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_voix_Voix_setMic<'l>(
+pub extern "system" fn Java_app_sight_Sight_setMic<'l>(
     env: EnvUnowned<'l>,
     _: JClass<'l>,
     id: jint,
@@ -116,7 +116,7 @@ pub extern "system" fn Java_app_voix_Voix_setMic<'l>(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_voix_Voix_setOutput<'l>(
+pub extern "system" fn Java_app_sight_Sight_setOutput<'l>(
     env: EnvUnowned<'l>,
     _: JClass<'l>,
     id: jint,
@@ -128,7 +128,7 @@ pub extern "system" fn Java_app_voix_Voix_setOutput<'l>(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_voix_Voix_stop(_: EnvUnowned, _: JClass) {
+pub extern "system" fn Java_app_sight_Sight_stop(_: EnvUnowned, _: JClass) {
     *CAMERA.lock().unwrap() = None;
     *SCREEN.lock().unwrap() = None;
     *SESSION.lock().unwrap() = None;
@@ -136,37 +136,37 @@ pub extern "system" fn Java_app_voix_Voix_stop(_: EnvUnowned, _: JClass) {
 
 /// Loudest mic RMS since the previous call.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_voix_Voix_level(_: EnvUnowned, _: JClass) -> jfloat {
+pub extern "system" fn Java_app_sight_Sight_level(_: EnvUnowned, _: JClass) -> jfloat {
     session(|s| s.take_level()).unwrap_or(0.0)
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_voix_Voix_talking(_: EnvUnowned, _: JClass) -> jboolean {
+pub extern "system" fn Java_app_sight_Sight_talking(_: EnvUnowned, _: JClass) -> jboolean {
     session(|s| s.talking()).unwrap_or(false)
 }
 
 /// Players in the call, us included.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_voix_Voix_players(_: EnvUnowned, _: JClass) -> jint {
+pub extern "system" fn Java_app_sight_Sight_players(_: EnvUnowned, _: JClass) -> jint {
     session(|s| s.players() as jint).unwrap_or(0)
 }
 
 /// The server stopped answering (new invite or unreachable): the call is over.
 /// Rejoining after a network drop: the player count is meaningless meanwhile.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_voix_Voix_reconnecting(_: EnvUnowned, _: JClass) -> jboolean {
+pub extern "system" fn Java_app_sight_Sight_reconnecting(_: EnvUnowned, _: JClass) -> jboolean {
     session(|s| s.reconnecting()).unwrap_or(false)
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_voix_Voix_lost(_: EnvUnowned, _: JClass) -> jboolean {
+pub extern "system" fn Java_app_sight_Sight_lost(_: EnvUnowned, _: JClass) -> jboolean {
     session(|s| s.lost()).unwrap_or(false)
 }
 
 /// After a device failure the session moves to another device: its Android id (-1 = automatic),
 /// or -2 if nothing changed. Call it at every poll.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_voix_Voix_recover(
+pub extern "system" fn Java_app_sight_Sight_recover(
     _: EnvUnowned,
     _: JClass,
     input: jboolean,
@@ -187,7 +187,7 @@ pub extern "system" fn Java_app_voix_Voix_recover(
 /// connection), the connection in words (Person::quality), a tab, then the name (names never
 /// contain a tab or line break: control characters are removed).
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_voix_Voix_people<'l>(
+pub extern "system" fn Java_app_sight_Sight_people<'l>(
     env: EnvUnowned<'l>,
     _: JClass<'l>,
 ) -> JString<'l> {
@@ -200,7 +200,7 @@ pub extern "system" fn Java_app_voix_Voix_people<'l>(
 }
 
 /// One player's line of `people`, as MainActivity.showPeople reads it.
-fn person_line(p: &voix::Person) -> String {
+fn person_line(p: &sight::Person) -> String {
     let flag = |b: bool| if b { '1' } else { '0' };
     let flags = [p.talking, p.muted, p.deafened, p.me, p.poor()].map(flag);
     format!("{}{}\t{}", String::from_iter(flags), p.quality(), p.name)
@@ -210,7 +210,7 @@ fn person_line(p: &voix::Person) -> String {
 /// without the same change there throws on every poll of the call screen.
 #[test]
 fn person_lines_keep_their_format() {
-    let p = voix::Person {
+    let p = sight::Person {
         name: "Léa (2)".into(),
         talking: true,
         muted: false,
@@ -223,13 +223,13 @@ fn person_lines_keep_their_format() {
     };
     // flags 1,0,0,0,1 (talking, poor), the words, a tab, the name.
     assert_eq!(person_line(&p), "1000142 ms · relais · 8 % perdus\tLéa (2)");
-    let unnamed = voix::Person { name: String::new(), ping: None, loss: None, ..p };
+    let unnamed = sight::Person { name: String::new(), ping: None, loss: None, ..p };
     assert_eq!(person_line(&unnamed), "10000\t");
 }
 
 /// Who in the call has another version, as a sentence; "" when all agree.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_voix_Voix_versionWarning<'l>(
+pub extern "system" fn Java_app_sight_Sight_versionWarning<'l>(
     env: EnvUnowned<'l>,
     _: JClass<'l>,
 ) -> JString<'l> {
@@ -243,7 +243,7 @@ fn java_string(mut env: EnvUnowned<'_>, text: String) -> JString<'_> {
 
 /// Sends a chat message to the call.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_voix_Voix_sendChat<'l>(
+pub extern "system" fn Java_app_sight_Sight_sendChat<'l>(
     mut env: EnvUnowned<'l>,
     _: JClass<'l>,
     text: JString<'l>,
@@ -255,9 +255,9 @@ pub extern "system" fn Java_app_voix_Voix_sendChat<'l>(
 }
 
 /// The chat from message `from` on, one line each: '1' if ours else '0', the name ("" for a
-/// note from voix), a tab, the text. Neither has a tab or line break (control characters go).
+/// note from sight), a tab, the text. Neither has a tab or line break (control characters go).
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_voix_Voix_chat<'l>(
+pub extern "system" fn Java_app_sight_Sight_chat<'l>(
     env: EnvUnowned<'l>,
     _: JClass<'l>,
     from: jint,
@@ -274,32 +274,32 @@ pub extern "system" fn Java_app_voix_Voix_chat<'l>(
 
 /// False once hung up, including from the notification (CallService).
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_voix_Voix_inCall(_: EnvUnowned, _: JClass) -> jboolean {
+pub extern "system" fn Java_app_sight_Sight_inCall(_: EnvUnowned, _: JClass) -> jboolean {
     SESSION.lock().unwrap().is_some()
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_voix_Voix_muted(_: EnvUnowned, _: JClass) -> jboolean {
+pub extern "system" fn Java_app_sight_Sight_muted(_: EnvUnowned, _: JClass) -> jboolean {
     session(|s| s.muted()).unwrap_or(false)
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_voix_Voix_deafened(_: EnvUnowned, _: JClass) -> jboolean {
+pub extern "system" fn Java_app_sight_Sight_deafened(_: EnvUnowned, _: JClass) -> jboolean {
     session(|s| s.deafened()).unwrap_or(false)
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_voix_Voix_setMuted(_: EnvUnowned, _: JClass, on: jboolean) {
+pub extern "system" fn Java_app_sight_Sight_setMuted(_: EnvUnowned, _: JClass, on: jboolean) {
     session(|s| s.set_muted(on));
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_voix_Voix_setDeafened(_: EnvUnowned, _: JClass, on: jboolean) {
+pub extern "system" fn Java_app_sight_Sight_setDeafened(_: EnvUnowned, _: JClass, on: jboolean) {
     session(|s| s.set_deafened(on));
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_voix_Voix_setNoiseReduction(
+pub extern "system" fn Java_app_sight_Sight_setNoiseReduction(
     _: EnvUnowned,
     _: JClass,
     on: jboolean,
@@ -308,7 +308,7 @@ pub extern "system" fn Java_app_voix_Voix_setNoiseReduction(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_voix_Voix_setEchoCancellation(
+pub extern "system" fn Java_app_sight_Sight_setEchoCancellation(
     _: EnvUnowned,
     _: JClass,
     on: jboolean,
@@ -317,13 +317,13 @@ pub extern "system" fn Java_app_voix_Voix_setEchoCancellation(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_voix_Voix_setThreshold(_: EnvUnowned, _: JClass, t: jfloat) {
+pub extern "system" fn Java_app_sight_Sight_setThreshold(_: EnvUnowned, _: JClass, t: jfloat) {
     session(|s| s.set_threshold(t));
 }
 
-/// How loud the player named `name` plays for us: 0 to 2 (voix::MAX_VOLUME), 1 as sent.
+/// How loud the player named `name` plays for us: 0 to 2 (sight::MAX_VOLUME), 1 as sent.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_voix_Voix_setVolume<'l>(
+pub extern "system" fn Java_app_sight_Sight_setVolume<'l>(
     mut env: EnvUnowned<'l>,
     _: JClass<'l>,
     name: JString<'l>,
@@ -352,7 +352,7 @@ fn with_env<'l, T: Default>(mut env: EnvUnowned<'l>, f: impl FnOnce(&mut jni::En
 
 /// Starts sending the camera; frames then come through cameraFrame. "" or the error.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_voix_Voix_cameraStart<'l>(
+pub extern "system" fn Java_app_sight_Sight_cameraStart<'l>(
     env: EnvUnowned<'l>,
     _: JClass<'l>,
 ) -> JString<'l> {
@@ -366,14 +366,14 @@ pub extern "system" fn Java_app_voix_Voix_cameraStart<'l>(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_voix_Voix_cameraStop(_: EnvUnowned, _: JClass) {
+pub extern "system" fn Java_app_sight_Sight_cameraStop(_: EnvUnowned, _: JClass) {
     *CAMERA.lock().unwrap() = None;
 }
 
 /// One camera image (Android's YUV_420_888: three planes, strides as given), turned upright by
 /// `rotation` degrees clockwise (the sensor's orientation).
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_voix_Voix_cameraFrame<'l>(
+pub extern "system" fn Java_app_sight_Sight_cameraFrame<'l>(
     env: EnvUnowned<'l>,
     _: JClass<'l>,
     y: JByteBuffer<'l>,
@@ -415,7 +415,7 @@ pub extern "system" fn Java_app_voix_Voix_cameraFrame<'l>(
 /// Starts sharing the screen at most `width`×`height` and `fps` images/s, with its sound when
 /// `sound`; images come through screenFrame, sound through screenSound. "" or the error.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_voix_Voix_screenStart<'l>(
+pub extern "system" fn Java_app_sight_Sight_screenStart<'l>(
     env: EnvUnowned<'l>,
     _: JClass<'l>,
     width: jint,
@@ -443,13 +443,13 @@ pub extern "system" fn Java_app_voix_Voix_screenStart<'l>(
 }
 
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_voix_Voix_screenStop(_: EnvUnowned, _: JClass) {
+pub extern "system" fn Java_app_sight_Sight_screenStop(_: EnvUnowned, _: JClass) {
     *SCREEN.lock().unwrap() = None;
 }
 
 /// One screen image, RGBA rows of `row_stride` bytes (ImageReader may pad them).
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_voix_Voix_screenFrame<'l>(
+pub extern "system" fn Java_app_sight_Sight_screenFrame<'l>(
     env: EnvUnowned<'l>,
     _: JClass<'l>,
     pixels: JByteBuffer<'l>,
@@ -480,7 +480,7 @@ pub extern "system" fn Java_app_voix_Voix_screenFrame<'l>(
 
 /// The screen's sound: `bytes` bytes of mono 32-bit float samples at 48 kHz.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_voix_Voix_screenSound<'l>(
+pub extern "system" fn Java_app_sight_Sight_screenSound<'l>(
     env: EnvUnowned<'l>,
     _: JClass<'l>,
     samples: JByteBuffer<'l>,
@@ -503,7 +503,7 @@ pub extern "system" fn Java_app_voix_Voix_screenSound<'l>(
 /// The videos to show, ours first: one line each, "version|kind|me|width|height|name". kind is
 /// c (camera) or s (screen); version changes with every new image (copy it with videoCopy).
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_voix_Voix_videos<'l>(
+pub extern "system" fn Java_app_sight_Sight_videos<'l>(
     env: EnvUnowned<'l>,
     _: JClass<'l>,
 ) -> JString<'l> {
@@ -523,7 +523,7 @@ pub extern "system" fn Java_app_voix_Voix_videos<'l>(
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
 }
 
-type Shown = (Kind, bool, String, Arc<voix::video::Picture>);
+type Shown = (Kind, bool, String, Arc<sight::video::Picture>);
 
 /// Our previews, then the others' videos.
 fn pictures() -> Vec<Shown> {
@@ -552,7 +552,7 @@ fn pictures() -> Vec<Shown> {
 /// Copies the picture of `version` (from videos) into `dst` (RGBA, width×height×4 bytes, the
 /// layout of an ARGB_8888 Bitmap). False if it is gone or `dst` has the wrong size.
 #[unsafe(no_mangle)]
-pub extern "system" fn Java_app_voix_Voix_videoCopy<'l>(
+pub extern "system" fn Java_app_sight_Sight_videoCopy<'l>(
     env: EnvUnowned<'l>,
     _: JClass<'l>,
     version: jlong,

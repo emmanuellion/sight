@@ -17,7 +17,7 @@
     android:paddingTop="16dp"
     android:paddingBottom="24dp">
 
-    <!-- "voix", and the call's state when there is one. -->
+    <!-- "sight", and the call's state when there is one. -->
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="40dp"
@@ -28,7 +28,7 @@
             android:layout_width="0dp"
             android:layout_height="wrap_content"
             android:layout_weight="1"
-            android:text="voix"
+            android:text="sight"
             android:textColor="@color/text"
             android:textSize="22sp"
             android:textStyle="bold" />
@@ -437,7 +437,7 @@
             android:popupBackground="@color/surface" />
     </FrameLayout>
 
-    <app.voix.LevelMeter
+    <app.sight.LevelMeter
         android:id="@+id/meter"
         android:layout_width="match_parent"
         android:layout_height="20dp"

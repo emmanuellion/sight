@@ -1,4 +1,4 @@
-package app.voix;
+package app.sight;
 
 import android.annotation.SuppressLint;
 import android.content.Context;
@@ -20,7 +20,7 @@ import java.util.Collections;
 
 /**
  * The front (selfie) or back camera, else the first one, in its smallest format at least
- * 640×360: each image goes to Voix.cameraFrame, turned upright there whatever way the phone is
+ * 640×360: each image goes to Sight.cameraFrame, turned upright there whatever way the phone is
  * held. Runs on its own thread.
  */
 final class CameraFeed {
@@ -74,7 +74,7 @@ final class CameraFeed {
                 // Android's formula (CaptureRequest.JPEG_ORIENTATION): the sensor's mounting angle,
                 // plus how the phone is held, the other way round for the selfie camera.
                 int rotation = (sensor + (selfie ? -held : held) + 360) % 360;
-                Voix.cameraFrame(p[0].getBuffer(), p[1].getBuffer(), p[2].getBuffer(), dims, strides, rotation);
+                Sight.cameraFrame(p[0].getBuffer(), p[1].getBuffer(), p[2].getBuffer(), dims, strides, rotation);
             } finally {
                 img.close();
             }

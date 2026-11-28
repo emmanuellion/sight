@@ -158,7 +158,7 @@ pub const CHAT_TEXT: usize = 1000;
 /// A message the server has not answered by then is given up (an older server has no chat).
 const CHAT_GIVE_UP: Duration = Duration::from_secs(10);
 
-/// One chat message. An empty `name`: a note from voix itself (a message that could not go).
+/// One chat message. An empty `name`: a note from sight itself (a message that could not go).
 #[derive(Clone, Debug, PartialEq)]
 pub struct ChatLine {
     pub name: String,

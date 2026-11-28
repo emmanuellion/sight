@@ -1,10 +1,10 @@
-//! Mesure acoustique de la latence bouche-oreille d'une appli vocale (voix, Discord, TeamSpeak…).
+//! Mesure acoustique de la latence bouche-oreille d'une appli vocale (sight, Discord, TeamSpeak…).
 //! Méthode et résultats : LATENCE.md.
 //!
 //! `cargo run --release --example latence` : joue 10 bips sur la sortie par défaut, enregistre le micro
 //! par défaut et mesure l'écart entre chaque bip direct et son écho revenu par l'appli testée.
 //! `cargo run --release --example latence -- renvoi` : référence sans appli, renvoie le micro vers la
-//! sortie (tampons de 5 ms comme voix) pendant 25 s ; lancer la mesure dans un autre terminal.
+//! sortie (tampons de 5 ms comme sight) pendant 25 s ; lancer la mesure dans un autre terminal.
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{BufferSize, Device};
 use std::{

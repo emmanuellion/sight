@@ -14,18 +14,18 @@ fn main() {
     // shortcut: IPv4 only, add a [::] socket if players need IPv6-only connectivity.
     let sock = UdpSocket::bind(("0.0.0.0", port)).expect("port UDP indisponible");
     // New secret on every start: restarting the server revokes all previous invites.
-    let secret = voix::random();
+    let secret = sight::random();
     println!(
         "Invitation à envoyer aux joueurs :\n{}",
-        voix::invite(&public, &secret)
+        sight::invite(&public, &secret)
     );
     // Only the auth key is kept: the server can admit players but cannot decrypt their voice.
-    // Optional: VOIX_WEBHOOK=https://discord.com/api/webhooks/… announces each player who joins
+    // Optional: SIGHT_WEBHOOK=https://discord.com/api/webhooks/… announces each player who joins
     // or leaves. Someone back within 5 min (dropped connection, restart) pings nobody: their
     // departure is only told once they stayed away 5 min.
-    let webhook = std::env::var("VOIX_WEBHOOK").ok().filter(|u| !u.is_empty());
+    let webhook = std::env::var("SIGHT_WEBHOOK").ok().filter(|u| !u.is_empty());
     let quiet = std::time::Duration::from_secs(5 * 60);
-    voix::serve(sock, voix::derive(&secret).0, quiet, |name, count, joined| {
+    sight::serve(sock, sight::derive(&secret).0, quiet, |name, count, joined| {
         if let Some(url) = &webhook {
             announce(url, &message(name, count, joined));
         }

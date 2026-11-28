@@ -20,8 +20,8 @@
     <application
         android:allowBackup="false"
         android:icon="@mipmap/ic_launcher"
-        android:label="voix"
-        android:theme="@style/Voix">
+        android:label="sight"
+        android:theme="@style/Sight">
         <!-- configChanges: rotating, folding, dark mode or font size must not recreate the activity: that hangs up the call. -->
         <activity
             android:name=".MainActivity"

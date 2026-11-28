@@ -1,5 +1,5 @@
 #!/bin/sh
-# voix.exe and voix-terminal.exe into $1, cross-compiled in release/Dockerfile's image.
+# sight.exe and sight-terminal.exe into $1, cross-compiled in release/Dockerfile's image.
 set -eu
 out=$1
 t=x86_64-pc-windows-msvc
@@ -36,5 +36,5 @@ STAGE
   done
   cargo xwin build --release --target $t --bin app --features app
 fi
-cp /target/$t/release/app.exe "$out/voix.exe"
-cp /target/$t/release/client.exe "$out/voix-terminal.exe"
+cp /target/$t/release/app.exe "$out/sight.exe"
+cp /target/$t/release/client.exe "$out/sight-terminal.exe"

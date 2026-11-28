@@ -31,7 +31,7 @@ pub fn screens() -> Vec<Screen> {
 }
 
 /// Shares screen number `index` of `screens()` at `quality`; its sound too when `audio` is given,
-/// without voix's own sound (the others' voices would come back to them).
+/// without sight's own sound (the others' voices would come back to them).
 pub fn screen(index: usize, quality: Quality, video: VideoOut, audio: Option<AudioOut>) -> Capture {
     platform::screen(index, quality, video, audio)
 }
@@ -145,7 +145,7 @@ fn allow_camera() -> Result<(), String> {
 #[cfg(target_os = "macos")]
 mod platform {
     //! ScreenCaptureKit: macOS scales the screen to the size asked, keeps to the frame rate and
-    //! gives the sound of everything but voix.
+    //! gives the sound of everything but sight.
     use super::*;
     use screencapturekit::{cv::CVPixelBufferLockFlags, prelude::*};
 
@@ -274,7 +274,7 @@ mod platform {
 #[cfg(not(target_os = "macos"))]
 mod platform {
     //! xcap for the image (Windows.Graphics.Capture), WASAPI for the sound of every program but
-    //! voix (Windows 10 2004 and later).
+    //! sight (Windows 10 2004 and later).
     use super::*;
     use std::sync::mpsc::RecvTimeoutError;
 
@@ -330,7 +330,7 @@ mod platform {
         })
     }
 
-    /// Everything the computer plays except voix (its tree of processes excluded), 48 kHz stereo.
+    /// Everything the computer plays except sight (its tree of processes excluded), 48 kHz stereo.
     #[cfg(windows)]
     fn windows_sound(mut out: AudioOut, stop: &AtomicBool) {
         use wasapi::{AudioClient, Direction, SampleType, StreamMode, WaveFormat, initialize_mta};

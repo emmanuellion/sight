@@ -1,4 +1,4 @@
-package app.voix;
+package app.sight;
 
 import android.content.Context;
 import java.nio.ByteBuffer;
@@ -7,9 +7,9 @@ import java.nio.ByteBuffer;
  * The call itself runs in Rust: android/native/src/lib.rs. Devices are AudioDeviceInfo ids,
  * -1 = automatic. Methods returning a String return "" on success, else the error.
  */
-final class Voix {
+final class Sight {
     static {
-        System.loadLibrary("voix_jni");
+        System.loadLibrary("sight_jni");
     }
 
     static native void init(Context app);
@@ -66,7 +66,7 @@ final class Voix {
 
     /**
      * The chat from message `from` on, one line each: '1' if ours else '0', the name ("" for a
-     * note from voix, e.g. a message that could not go), a tab, the text. "" if nothing new.
+     * note from sight, e.g. a message that could not go), a tab, the text. "" if nothing new.
      */
     static native String chat(int from);
 

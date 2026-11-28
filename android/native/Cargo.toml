@@ -1,12 +1,12 @@
 [package]
-name = "voix-android"
+name = "sight-android"
 version = "0.1.0"
 edition = "2024"
 publish = false
 
-# Bibliothèque native de l'appli Android : `cargo ndk ... build --release -p voix-android`.
+# Bibliothèque native de l'appli Android : `cargo ndk ... build --release -p sight-android`.
 [lib]
-name = "voix_jni"
+name = "sight_jni"
 crate-type = ["cdylib"]
 
 [dependencies]
@@ -14,7 +14,7 @@ crate-type = ["cdylib"]
 cpal = { version = "0.18.2", features = ["custom"] }
 jni = "0.22.4"
 ndk-context = "0.1.1"
-voix = { path = "../..", features = ["video"] }
+sight = { path = "../..", features = ["video"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 libc = "0.2"

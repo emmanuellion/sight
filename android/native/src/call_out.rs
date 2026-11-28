@@ -3,7 +3,7 @@
 //! sends calls, the communication device MainActivity picks (earpiece, loudspeaker, Bluetooth
 //! headset in call mode…). cpal opens every stream as media: this device wraps one of cpal's
 //! and opens the output itself, with AAudio's C API (the usage is API 28, the `ndk` crate only
-//! offers it to apps that need 28 to start; voix starts from 26).
+//! offers it to apps that need 28 to start; sight starts from 26).
 
 use cpal::{
     BufferSize, Data, DeviceDescription, DeviceId, Error, ErrorKind, FrameCount, InputCallbackInfo,

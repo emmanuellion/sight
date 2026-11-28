@@ -1,4 +1,4 @@
-package app.voix;
+package app.sight;
 
 import android.app.Notification;
 import android.app.NotificationChannel;
@@ -19,16 +19,16 @@ import android.os.Looper;
  * Keeps the call alive with the screen off or another app in front: Android lets a background
  * app use the mic (and the camera, and capture the screen) only from a "foreground service",
  * which must show a notification. That notification mutes the mic and hangs up. The call itself
- * stays in Rust (Voix); this keeps the process allowed to record, and runs the camera and the
+ * stays in Rust (Sight); this keeps the process allowed to record, and runs the camera and the
  * screen sharing so they go on while a game is in front.
  */
 public class CallService extends Service {
-    private static final String MUTE = "app.voix.MUTE", HANG_UP = "app.voix.HANG_UP", CHANNEL = "call";
-    private static final String CAMERA_ON = "app.voix.CAMERA_ON", CAMERA_OFF = "app.voix.CAMERA_OFF";
-    private static final String CAMERA_FLIP = "app.voix.CAMERA_FLIP";
+    private static final String MUTE = "app.sight.MUTE", HANG_UP = "app.sight.HANG_UP", CHANNEL = "call";
+    private static final String CAMERA_ON = "app.sight.CAMERA_ON", CAMERA_OFF = "app.sight.CAMERA_OFF";
+    private static final String CAMERA_FLIP = "app.sight.CAMERA_FLIP";
     /** The selfie camera, or the back one: the player flips it. */
     private static boolean front = true;
-    private static final String SCREEN_ON = "app.voix.SCREEN_ON", SCREEN_OFF = "app.voix.SCREEN_OFF";
+    private static final String SCREEN_ON = "app.sight.SCREEN_ON", SCREEN_OFF = "app.sight.SCREEN_OFF";
     private static final int ID = 1;
     /** Our camera and screen sharing while on (main thread only). */
     private static CameraFeed camera;
@@ -84,7 +84,7 @@ public class CallService extends Service {
 
     /** After a mute change: the notification's text and button follow. */
     static void refresh(Context c) {
-        if (Voix.inCall()) c.getSystemService(NotificationManager.class).notify(ID, notification(c));
+        if (Sight.inCall()) c.getSystemService(NotificationManager.class).notify(ID, notification(c));
     }
 
     @Override
@@ -92,10 +92,10 @@ public class CallService extends Service {
         String action = intent == null ? null : intent.getAction();
         if (HANG_UP.equals(action)) {
             stopFeeds();
-            Voix.stop(); // the activity sees it at its next poll and resets its screen
+            Sight.stop(); // the activity sees it at its next poll and resets its screen
             stopSelf();
         } else if (MUTE.equals(action)) {
-            Voix.setMuted(!Voix.muted());
+            Sight.setMuted(!Sight.muted());
             refresh(this);
         } else if (CAMERA_ON.equals(action)) {
             startCamera();
@@ -131,7 +131,7 @@ public class CallService extends Service {
     private void startCamera() {
         if (camera != null) return;
         foreground(true, screen != null);
-        String err = Voix.cameraStart();
+        String err = Sight.cameraStart();
         if (err.isEmpty()) {
             try {
                 camera = openCamera();
@@ -162,9 +162,9 @@ public class CallService extends Service {
     private void endCamera(String why) {
         if (camera != null) camera.stop();
         camera = null;
-        Voix.cameraStop();
+        Sight.cameraStop();
         if (why != null) problem = why;
-        if (Voix.inCall()) foreground(false, screen != null);
+        if (Sight.inCall()) foreground(false, screen != null);
     }
 
     private void startScreen(Intent i) {
@@ -175,7 +175,7 @@ public class CallService extends Service {
         MediaProjection mp = getSystemService(MediaProjectionManager.class).getMediaProjection(i.getIntExtra("code", 0), data);
         int width = i.getIntExtra("width", 1280), height = i.getIntExtra("height", 720);
         boolean sound = i.getBooleanExtra("sound", true);
-        String err = mp == null ? "Partage d'écran refusé." : Voix.screenStart(width, height, i.getIntExtra("fps", 30), sound);
+        String err = mp == null ? "Partage d'écran refusé." : Sight.screenStart(width, height, i.getIntExtra("fps", 30), sound);
         if (err.isEmpty()) {
             try {
                 screen = new ScreenFeed(this, mp, width, height, sound, () -> main.post(() -> endScreen(null)));
@@ -191,9 +191,9 @@ public class CallService extends Service {
     private void endScreen(String why) {
         if (screen != null) screen.stop();
         screen = null;
-        Voix.screenStop();
+        Sight.screenStop();
         if (why != null) problem = why;
-        if (Voix.inCall()) foreground(camera != null, false);
+        if (Sight.inCall()) foreground(camera != null, false);
     }
 
     private static void stopFeeds() {
@@ -213,16 +213,16 @@ public class CallService extends Service {
         NotificationManager nm = c.getSystemService(NotificationManager.class);
         // Low importance: shown in the shade and the status bar, without sound or pop-up.
         nm.createNotificationChannel(new NotificationChannel(CHANNEL, "Appel en cours", NotificationManager.IMPORTANCE_LOW));
-        boolean muted = Voix.muted();
+        boolean muted = Sight.muted();
         PendingIntent open = PendingIntent.getActivity(c, 0, new Intent(c, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
         Notification.Builder n = new Notification.Builder(c, CHANNEL)
                 .setSmallIcon(R.drawable.ic_call)
-                .setContentTitle("Appel voix en cours")
+                .setContentTitle("Appel sight en cours")
                 .setContentIntent(open)
                 .setOngoing(true)
                 .setCategory(Notification.CATEGORY_CALL);
         // Started at the tap on Rejoindre: no buttons until the call is up (refresh() adds them).
-        if (!Voix.inCall()) return n.setContentText("Connexion…").build();
+        if (!Sight.inCall()) return n.setContentText("Connexion…").build();
         return n.setContentText(muted ? "Micro coupé" : "Micro ouvert")
                 .addAction(action(c, MUTE, muted ? "Rétablir le micro" : "Couper le micro"))
                 .addAction(action(c, HANG_UP, "Raccrocher"))

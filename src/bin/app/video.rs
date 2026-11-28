@@ -4,7 +4,7 @@
 use super::*;
 use gpui::{ImageSource, ObjectFit, RenderImage, img};
 use std::{collections::HashMap, sync::Arc};
-use voix::{
+use sight::{
     VideoFeed,
     capture::{Capture, Screen},
     video::{Kind, Picture, Preview, Quality},

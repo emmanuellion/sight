@@ -1,13 +1,13 @@
-// La voix (Rust) se compile à part dans src/main/jniLibs : voir le README.
+// Le code Rust (android/native) se compile à part dans src/main/jniLibs : voir le README.
 plugins {
     id 'com.android.application' version '9.5.1'
 }
 
 android {
-    namespace = 'app.voix'
+    namespace = 'app.sight'
     compileSdk = 36
     defaultConfig {
-        applicationId = 'app.voix'
+        applicationId = 'app.sight'
         minSdk = 26 // AAudio
         targetSdk = 36
         versionCode = 1
@@ -17,8 +17,8 @@ android {
     // the CI, so a new APK always installs over the previous one. Anyone with the repo can sign
     // an update with it.
     signingConfigs {
-        voix {
-            storeFile = file('voix.keystore')
+        sight {
+            storeFile = file('sight.keystore')
             storePassword = 'android'
             keyAlias = 'androiddebugkey'
             keyPassword = 'android'
@@ -26,12 +26,12 @@ android {
     }
     buildTypes {
         debug {
-            signingConfig = signingConfigs.voix
+            signingConfig = signingConfigs.sight
         }
         // Releases are not "debuggable": over USB, a debuggable app's files (the invite, the
         // call's key) can be read with `adb run-as`.
         release {
-            signingConfig = signingConfigs.voix
+            signingConfig = signingConfigs.sight
         }
     }
 }

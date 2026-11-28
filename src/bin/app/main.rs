@@ -16,7 +16,7 @@ use std::{
     path::PathBuf,
     time::{Duration, Instant},
 };
-use voix::{
+use sight::{
     CHAT_TEXT, ChatLine, NAME_MAX, Person, Session, clean_name, default_device, level_pos,
     parse_invite,
 };
@@ -30,7 +30,7 @@ pub static SWIFT_COMPATIBILITY_56: u8 = 0;
 
 mod video;
 use video::{FPS, SIZES, Sending, SharePanel, Stage, choice, share_quality};
-use voix::video::{Kind, Quality};
+use sight::video::{Kind, Quality};
 
 const BG: u32 = 0x0F1316;
 /// The sidebar, a shade lighter than the stage.
@@ -62,7 +62,7 @@ const PULSE: Duration = Duration::from_millis(1200);
 /// Threshold in dB (-60..0), -40 dB = RMS 0.01, the terminal client's default.
 const DEFAULT_DB: i32 = -40;
 
-struct Voix {
+struct Sight {
     invite: String,
     /// Shown to the others; typed in the "Ton nom" field.
     name: String,
@@ -115,7 +115,7 @@ struct Voix {
     _tick: Task<()>,
 }
 
-impl Voix {
+impl Sight {
     fn new(cx: &mut Context<Self>) -> Self {
         let tick = cx.spawn(async move |this, cx| {
             loop {
@@ -128,7 +128,7 @@ impl Voix {
             }
         });
         let saved = load();
-        let mut app = Voix {
+        let mut app = Sight {
             invite: saved.first().cloned().unwrap_or_default(),
             name: saved.get(4).cloned().unwrap_or_default(),
             name_focus: cx.focus_handle(),
@@ -420,7 +420,7 @@ impl Voix {
         match s.video_out(Kind::Camera, Quality::CAMERA) {
             Ok(out) => {
                 let preview = out.preview();
-                let capture = voix::capture::camera(out);
+                let capture = sight::capture::camera(out);
                 self.camera = Some(Sending { capture, preview });
             }
             Err(e) => self.status = (format!("Caméra impossible : {e}"), HANGUP),
@@ -438,7 +438,7 @@ impl Voix {
             Ok(out) => {
                 let preview = out.preview();
                 let sound = self.share_sound.then(|| s.screen_audio().ok()).flatten();
-                let capture = voix::capture::screen(panel.screen, quality, out, sound);
+                let capture = sight::capture::screen(panel.screen, quality, out, sound);
                 self.screen = Some(Sending { capture, preview });
             }
             Err(e) => self.status = (format!("Partage d'écran impossible : {e}"), HANGUP),
@@ -830,7 +830,7 @@ impl Voix {
             })
     }
 
-    /// "voix", and the call's state when there is one.
+    /// "sight", and the call's state when there is one.
     fn header(&self) -> impl IntoElement {
         let state = match &self.session {
             Some(s) if s.reconnecting() => Some(("Reconnexion…", IDLE)),
@@ -842,7 +842,7 @@ impl Voix {
             .flex()
             .items_center()
             .justify_between()
-            .child(div().text_xl().font_weight(FontWeight::BOLD).child("voix"))
+            .child(div().text_xl().font_weight(FontWeight::BOLD).child("sight"))
             .when_some(state, |d, (text, color)| {
                 let dot = div().size(px(8.)).rounded_full().bg(rgb(color));
                 // Up to 5 s of handshake: the dot breathes meanwhile, so the wait shows it goes on.
@@ -1097,7 +1097,7 @@ impl Voix {
                                     this.share_panel = match this.share_panel {
                                         Some(_) => None,
                                         None => Some(SharePanel {
-                                            screens: voix::capture::screens(),
+                                            screens: sight::capture::screens(),
                                             screen: 0,
                                         }),
                                     };
@@ -1211,7 +1211,7 @@ impl Voix {
                         format!("{} dB", self.threshold_db),
                         TEXT,
                         [-2, 2].map(|delta| {
-                            cx.listener(move |this: &mut Voix, _, _, cx| {
+                            cx.listener(move |this: &mut Sight, _, _, cx| {
                                 this.set_threshold(this.threshold_db + delta);
                                 cx.notify();
                             })
@@ -1260,7 +1260,7 @@ impl Voix {
     }
 }
 
-impl Voix {
+impl Sight {
     /// "Opacité du fond − 85 % +": 0 (names only) to 100 %, by steps of 10.
     fn opacity_row(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
@@ -1276,7 +1276,7 @@ impl Voix {
                 format!("{} %", self.overlay_opacity),
                 TEXT,
                 [-1, 1].map(|delta: i8| {
-                    cx.listener(move |this: &mut Voix, _, _, cx| {
+                    cx.listener(move |this: &mut Sight, _, _, cx| {
                         let now = (this.overlay_opacity as i8 / 10 + delta) * 10;
                         this.overlay_opacity = now.clamp(0, 100) as u8;
                         this.save();
@@ -1410,7 +1410,7 @@ fn control(
         )
 }
 
-impl Voix {
+impl Sight {
     /// A setting: its name, what it does and costs, and a switch. A click runs `toggle`.
     fn switch_row(
         &self,
@@ -1418,7 +1418,7 @@ impl Voix {
         (title, detail): (&'static str, &'static str),
         on: bool,
         cx: &mut Context<Self>,
-        toggle: impl Fn(&mut Voix) + 'static,
+        toggle: impl Fn(&mut Sight) + 'static,
     ) -> gpui::Stateful<gpui::Div> {
         // The thumb's left edge, off and on.
         let (off_x, on_x) = (2., 18.);
@@ -1509,15 +1509,15 @@ fn avatar(name: &str, talking: bool, size: f32) -> impl IntoElement {
 }
 
 /// "− 100 % +": how loud another player plays for us, by steps of 10 %, 0 to 200 %.
-fn volume_control(row: usize, p: &Person, cx: &mut Context<Voix>) -> impl IntoElement {
+fn volume_control(row: usize, p: &Person, cx: &mut Context<Sight>) -> impl IntoElement {
     stepper(
         [("volume-down", row).into(), ("volume-up", row).into()],
         format!("{:.0} %", p.volume * 100.),
         if p.volume == 1. { MUTED } else { TEXT },
         [-1., 1.].map(|delta| {
             let (name, now) = (p.name.clone(), p.volume);
-            cx.listener(move |this: &mut Voix, _, _, cx| {
-                let v = (((now * 10.).round() + delta) / 10.).clamp(0., voix::MAX_VOLUME);
+            cx.listener(move |this: &mut Sight, _, _, cx| {
+                let v = (((now * 10.).round() + delta) / 10.).clamp(0., sight::MAX_VOLUME);
                 if let Some(s) = &this.session {
                     s.set_volume(&name, v);
                 }
@@ -1586,7 +1586,7 @@ fn person_row(p: &Person, size: f32) -> impl IntoElement {
         })
 }
 
-impl Render for Voix {
+impl Render for Sight {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let sidebar = div()
             .id("sidebar")
@@ -1836,7 +1836,12 @@ fn config_path() -> Option<PathBuf> {
     } else {
         env("XDG_CONFIG_HOME").or_else(|| env("HOME").map(|h| h.join(".config")))
     };
-    Some(base?.join("voix").join("reglages"))
+    let (old, dir) = (base.as_ref()?.join("voix"), base?.join("sight"));
+    // The app was called voix: its settings move over once, the invite and name with them.
+    if !dir.exists() && old.exists() {
+        let _ = std::fs::rename(&old, &dir);
+    }
+    Some(dir.join("reglages"))
 }
 
 fn load() -> Vec<String> {
@@ -1869,14 +1874,14 @@ fn main() {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(860.), px(560.))),
                     titlebar: Some(TitlebarOptions {
-                        title: Some("voix".into()),
+                        title: Some("sight".into()),
                         // macOS: the window's buttons over the dark sidebar, no white title bar.
                         appears_transparent: cfg!(target_os = "macos"),
                         traffic_light_position: Some(point(px(14.), px(16.))),
                     }),
                     ..Default::default()
                 },
-                |_, cx| cx.new(Voix::new),
+                |_, cx| cx.new(Sight::new),
             )
             .unwrap();
         // Closing the main window ends the app (and the call), on macOS too. Not the overlay's.

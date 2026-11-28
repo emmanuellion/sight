@@ -1,13 +1,13 @@
 fn main() {
-    // voix::VERSION: the release tag (release/build.sh and the CI set VOIX_VERSION), else what
+    // sight::VERSION: the release tag (release/build.sh and the CI set SIGHT_VERSION), else what
     // git says (v0.8.0-3-gabc1234 between tags), else Cargo's.
-    println!("cargo:rerun-if-env-changed=VOIX_VERSION");
+    println!("cargo:rerun-if-env-changed=SIGHT_VERSION");
     for git in [".git/HEAD", ".git/refs"] {
         if std::path::Path::new(git).exists() {
             println!("cargo:rerun-if-changed={git}");
         }
     }
-    let version = std::env::var("VOIX_VERSION")
+    let version = std::env::var("SIGHT_VERSION")
         .ok()
         .filter(|v| !v.is_empty())
         .or_else(|| {
@@ -19,12 +19,12 @@ fn main() {
             (out.status.success() && !v.is_empty()).then_some(v)
         })
         .unwrap_or_else(|| std::env::var("CARGO_PKG_VERSION").unwrap());
-    println!("cargo:rustc-env=VOIX_VERSION={version}");
+    println!("cargo:rustc-env=SIGHT_VERSION={version}");
     // Windows icon of client.exe and app.exe (+ DPI manifest for the app); does nothing elsewhere.
     #[cfg(feature = "client")]
     {
         println!("cargo:rerun-if-changed=assets");
-        embed_resource::compile_for("assets/voix.rc", ["client"], embed_resource::NONE)
+        embed_resource::compile_for("assets/sight.rc", ["client"], embed_resource::NONE)
             .manifest_optional()
             .unwrap();
         embed_resource::compile_for("assets/app.rc", ["app"], embed_resource::NONE)

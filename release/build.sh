@@ -16,30 +16,30 @@ mkdir -p "$out"
 # Mac: rustup's cargo (Homebrew's Rust has no Intel target). Tests here, like the CI.
 export PATH=/opt/homebrew/opt/rustup/bin:$PATH
 # The version each build tells the server (build.rs), the same on every platform.
-export VOIX_VERSION="$tag"
+export SIGHT_VERSION="$tag"
 cargo test --release --features video
 sh release/mac.sh
-mv voix.dmg voix-terminal.dmg "$out/"
+mv sight.dmg sight-terminal.dmg "$out/"
 
 # Windows and Android, in Docker. Downloads and build caches kept in volumes between releases.
-# The APK is signed with android/voix.keystore (see android/build.gradle).
-docker build --platform linux/amd64 -t voix-release release
+# The APK is signed with android/sight.keystore (see android/build.gradle).
+docker build --platform linux/amd64 -t sight-release release
 docker run --rm --platform linux/amd64 \
-  -v "$PWD":/src -w /src -e VOIX_VERSION \
-  -v voix-release-cargo:/usr/local/cargo/registry \
-  -v voix-release-target:/target -e CARGO_TARGET_DIR=/target \
-  -v voix-release-cache:/cache \
-  -v voix-release-gradle:/root/.gradle \
-  voix-release sh -euc "
+  -v "$PWD":/src -w /src -e SIGHT_VERSION \
+  -v sight-release-cargo:/usr/local/cargo/registry \
+  -v sight-release-target:/target -e CARGO_TARGET_DIR=/target \
+  -v sight-release-cache:/cache \
+  -v sight-release-gradle:/root/.gradle \
+  sight-release sh -euc "
     sh release/windows.sh $out
-    cargo ndk -P 26 -t arm64-v8a -t x86_64 --link-libcxx-shared -o android/src/main/jniLibs build --release -p voix-android
+    cargo ndk -P 26 -t arm64-v8a -t x86_64 --link-libcxx-shared -o android/src/main/jniLibs build --release -p sight-android
     cd android && bash gradlew --no-daemon assembleRelease
-    cp build/outputs/apk/release/voix-release.apk ../$out/voix.apk
+    cp build/outputs/apk/release/sight-release.apk ../$out/sight.apk
   "
 ls -l "$out"
 
 [ "${2:-}" = --no-publish ] && exit 0
 # The CI may have made the release already (it runs on the tag too): then the files are added,
 # replacing the CI's.
-files="$out/voix.exe $out/voix-terminal.exe $out/voix.dmg $out/voix-terminal.dmg $out/voix.apk"
+files="$out/sight.exe $out/sight-terminal.exe $out/sight.dmg $out/sight-terminal.dmg $out/sight.apk"
 gh release create "$tag" $files --generate-notes || gh release upload "$tag" $files --clobber

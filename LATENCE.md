@@ -1,7 +1,7 @@
 # Latence de la voix
 
-**En bref : à travers Internet, voix met 92 ms de la bouche à l'oreille, Discord 225 ms.**
-Même machine, même méthode, mesuré le 17 novembre 2026 avec voix v0.4.0.
+**En bref : à travers Internet, sight met 92 ms de la bouche à l'oreille, Discord 225 ms.**
+Même machine, même méthode, mesuré le 17 novembre 2026 avec sight v0.4.0 (alors appelé voix).
 
 > Depuis la v0.6, deux traitements du micro, au choix : la réduction de bruit (+10 ms, activée par
 > défaut) et l'annulation d'écho (+8 ms, désactivée). Retards mesurés sur le signal, pas de bout en
@@ -15,13 +15,13 @@ La situation réelle : vous parlez à quelqu'un d'autre, à travers Internet.
 
 | Appli | Trajet de la voix | Bouche → oreille |
 |---|---|---|
-| **voix** | via le serveur du projet (ping 23 ms) | **92 ms** |
+| **sight** | via le serveur du projet (ping 23 ms) | **92 ms** |
 | Discord | via les serveurs de Discord | 225 ms |
 | TeamSpeak 3 | — | non mesuré via Internet (environ 170 ms estimés) |
 
 > [!NOTE]
 > Les deux clients étaient sur le même Mac : la voix a fait Mac → serveur → Mac. C'est le même trajet
-> qu'entre deux joueurs qui ont chacun ce ping vers le serveur. Entre deux maisons, voix peut même
+> qu'entre deux joueurs qui ont chacun ce ping vers le serveur. Entre deux maisons, sight peut même
 > passer en direct, sans détour par le serveur. Un test sur une seule machine ne peut pas le montrer.
 
 ### Ce que chaque appli ajoute
@@ -31,7 +31,7 @@ Sans Internet, sur la même machine, pour isoler le coût de l'appli elle-même 
 | Mesure | Bouche → oreille | Ajouté par l'appli |
 |---|---|---|
 | Micro renvoyé directement vers les haut-parleurs (aucune appli) | 63 à 68 ms | — |
-| voix, serveur local | 70 ms | **≈ 7 ms** |
+| sight, serveur local | 70 ms | **≈ 7 ms** |
 | TeamSpeak 3, serveur local | 150 ms | ≈ 87 ms |
 
 **À retenir : le matériel compte beaucoup.** Le micro et les haut-parleurs intégrés du MacBook coûtent
@@ -41,18 +41,18 @@ non mesuré ici).
 
 ---
 
-## Pourquoi voix est plus rapide
+## Pourquoi sight est plus rapide
 
-| | voix | Les autres |
+| | sight | Les autres |
 |---|---|---|
 | Taille des paquets | **10 ms** | souvent 20 ms : 10 ms d'attente en plus à l'envoi, et autant en réserve à la réception |
 | Trajet | **direct entre joueurs**, serveur en secours | toujours via un serveur |
 | Traitements (écho, bruit) | **au choix** : aucun (0 ms), bruit (+10 ms), écho (+8 ms) | annulation d'écho, suppression de bruit, toujours actives |
 | File d'attente à la réception | **10 ms** au départ, grossit seulement si besoin | en général plus grande (non mesuré) |
 
-### Où passent les ~35 ms de voix
+### Où passent les ~35 ms de sight
 
-Chronométré à l'intérieur de voix :
+Chronométré à l'intérieur de sight :
 
 | Étape | Durée |
 |---|---|
@@ -91,8 +91,8 @@ même série tombent à moins de 1 ms les uns des autres.
 
 ```sh
 # 1. Son activé (~50 %), les deux clients connectés au même appel
-voix-terminal                       # client A : parle (colle l'invitation)
-voix-terminal 1.0                   # client B : écoute (un seuil de 1.0 n'envoie jamais rien)
+sight-terminal                       # client A : parle (colle l'invitation)
+sight-terminal 1.0                   # client B : écoute (un seuil de 1.0 n'envoie jamais rien)
 
 # 2. Mesure
 cargo run --release --example latence
@@ -106,7 +106,7 @@ Le même montage marche sous Windows.
 <details>
 <summary><b>Conditions exactes de chaque test</b></summary>
 
-- **voix** : réglages par défaut (seuil -40 dB). L'appli de bureau et la version terminal donnent les
+- **sight** : réglages par défaut (seuil -40 dB). L'appli de bureau et la version terminal donnent les
   mêmes chiffres (66,7 à 70 ms en local) : l'interface n'est pas sur le chemin de la voix.
 - **Discord** : l'appli de bureau parle, le navigateur écoute (micro coupé). Suppression de bruit
   désactivée et seuil manuel au minimum, sinon les bips sont effacés ou ignorés. Le reste par défaut :
@@ -116,7 +116,7 @@ Le même montage marche sous Windows.
   au même serveur, seul l'onglet actif capte le micro. Avec les réglages par défaut (détection de voix,
   anti-bruit, gain automatique), seul le premier bip passait, en 149 à 163 ms. Mesuré ensuite en
   transmission continue sans anti-bruit : même trajet, seul ce qui est envoyé change. Pour le mesurer
-  via Internet, il faudrait héberger le serveur TeamSpeak sur le même VPS que voix.
+  via Internet, il faudrait héberger le serveur TeamSpeak sur le même VPS que sight.
 
 </details>
 

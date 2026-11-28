@@ -1,4 +1,4 @@
-package app.voix;
+package app.sight;
 
 import android.annotation.SuppressLint;
 import android.content.Context;
@@ -24,8 +24,8 @@ import java.nio.ByteOrder;
 /**
  * The shared screen: a virtual display copying it, at most maxW×maxH turned the screen's way
  * (and turned again when the phone is: a landscape game after a portrait start), each image to
- * Voix.screenFrame; and, from Android 10 on, the sound of the other apps (not voix: the call's
- * voices would go back to the others) to Voix.screenSound.
+ * Sight.screenFrame; and, from Android 10 on, the sound of the other apps (not sight: the call's
+ * voices would go back to the others) to Sight.screenSound.
  */
 final class ScreenFeed {
     private final HandlerThread thread = new HandlerThread("écran");
@@ -60,7 +60,7 @@ final class ScreenFeed {
                 if (!stopped) onEnd.run();
             }
         }, handler);
-        display = mp.createVirtualDisplay("voix", size[0], size[1], size[2], DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.getSurface(), null, handler);
+        display = mp.createVirtualDisplay("sight", size[0], size[1], size[2], DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR, reader.getSurface(), null, handler);
         turned = new DisplayManager.DisplayListener() {
             @Override
             public void onDisplayChanged(int id) {
@@ -105,7 +105,7 @@ final class ScreenFeed {
             if (img == null) return;
             try {
                 Image.Plane p = img.getPlanes()[0];
-                Voix.screenFrame(p.getBuffer(), img.getWidth(), img.getHeight(), p.getRowStride());
+                Sight.screenFrame(p.getBuffer(), img.getWidth(), img.getHeight(), p.getRowStride());
             } finally {
                 img.close();
             }
@@ -137,7 +137,7 @@ final class ScreenFeed {
             while (!stopped) {
                 buf.clear();
                 int n = sound.read(buf, frame, AudioRecord.READ_BLOCKING);
-                if (n > 0) Voix.screenSound(buf, n);
+                if (n > 0) Sight.screenSound(buf, n);
             }
         }, "son de l'écran");
         soundThread.start();

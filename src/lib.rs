@@ -46,7 +46,7 @@ pub const CHAT_SYNC: u8 = 8;
 pub const CHAT_MAX: usize = 1400;
 /// This build's version, sent to the server with each keepalive: the release tag, else
 /// `git describe` (set by build.rs).
-pub const VERSION: &str = env!("VOIX_VERSION");
+pub const VERSION: &str = env!("SIGHT_VERSION");
 /// HELLO is padded so the server never answers with more bytes than it got (no UDP amplification).
 pub const HELLO_LEN: usize = 64;
 pub const RATE: u32 = 48_000;
@@ -69,6 +69,7 @@ pub fn random<const N: usize>() -> [u8; N] {
 /// (auth, voice)
 pub fn derive(secret: &Key) -> (Key, Key) {
     (
+        // "voix": the app's former name. Part of the protocol: changing it splits the calls.
         blake3::derive_key("voix 2026 auth", secret),
         // "2": packets carry a copy of the previous frame since v0.6. Another key, so an older
         // client drops them (silence) instead of decoding them as noise.
@@ -348,7 +349,7 @@ pub fn serve(
                         .ok()
                         .and_then(clean_name)
                         .unwrap_or_else(|| "Quelqu'un".into());
-                    // Name before the address: voix-invite greps the line ending in an invite.
+                    // Name before the address: sight-invite greps the line ending in an invite.
                     println!("+ {name} {from} ({} connectés)", members.len() + 1);
                     let back = away.remove(&name).is_some() || members.values().any(|o| o.name == name);
                     if !back {

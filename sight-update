@@ -1,0 +1,38 @@
+#!/bin/sh
+# Met le serveur à jour : récupère le code, recompile, remplace le programme, puis redémarre
+# et affiche la nouvelle invitation (l'ancienne ne marche plus, les joueurs reviennent avec
+# celle-ci). À lancer depuis le dossier cloné, en utilisateur normal : ./sight-update
+# Un serveur installé du temps où l'appli s'appelait « voix » passe à « sight » au passage,
+# webhook Discord compris.
+set -eu
+cd "$(dirname "$0")"
+
+# Le code d'abord, puis la version à jour de ce script prend la suite.
+if [ "${1:-}" != --pulled ]; then
+  git pull --ff-only
+  exec sh ./sight-update --pulled
+fi
+
+[ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env"
+cargo build --release --bin serveur --no-default-features
+sudo install -m 755 target/release/serveur /usr/local/bin/sight-serveur
+sudo install -m 755 sight-invite /usr/local/bin/
+
+# L'ancien service « voix » devient « sight » : même réglages, VOIX_WEBHOOK devient SIGHT_WEBHOOK.
+units=/etc/systemd/system
+if [ -f $units/voix.service ] && [ ! -f $units/sight.service ]; then
+  sudo sh -c "sed 's/voix-serveur/sight-serveur/; s/vocal voix/vocal sight/' $units/voix.service > $units/sight.service"
+  if [ -d $units/voix.service.d ]; then
+    sudo mkdir -p $units/sight.service.d
+    for f in $units/voix.service.d/*.conf; do
+      sudo sh -c "sed 's/VOIX_/SIGHT_/g' '$f' > $units/sight.service.d/$(basename "$f")"
+    done
+  fi
+  sudo systemctl disable --now voix
+  sudo rm -rf $units/voix.service $units/voix.service.d /usr/local/bin/voix-serveur /usr/local/bin/voix-invite
+  sudo systemctl daemon-reload
+  sudo systemctl enable sight
+  echo "Service voix renommé en sight."
+fi
+
+sudo sight-invite

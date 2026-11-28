@@ -1,4 +1,4 @@
-package app.voix;
+package app.sight;
 
 import android.Manifest;
 import android.animation.ObjectAnimator;
@@ -65,7 +65,7 @@ public class MainActivity extends Activity {
     /** Who is in the call: in the app, and floating over other apps (overlay, while away). */
     private LinearLayout people, overlay;
     private CompoundButton overlayOn, denoise, unecho;
-    /** Voix.people() as shown, to rebuild the rows only when it changes. */
+    /** Sight.people() as shown, to rebuild the rows only when it changes. */
     private String shownPeople = "";
     private boolean inFront;
     private Button paste, join;
@@ -118,7 +118,7 @@ public class MainActivity extends Activity {
     private boolean ourCallMode;
     /** Volumes set, in %, by player name (saved as "volumes"): set again at every call. */
     private final Map<String, Integer> volumes = new HashMap<>();
-    /** Voix.versionWarning() as last shown. */
+    /** Sight.versionWarning() as last shown. */
     private String shownWarning = "";
     /** The call's chat: its messages as shown (how many), the field to write one. */
     private LinearLayout chat;
@@ -129,18 +129,18 @@ public class MainActivity extends Activity {
     private final Runnable poll = new Runnable() {
         @Override
         public void run() {
-            if (Voix.lost()) {
+            if (Sight.lost()) {
                 hangUp();
                 setStatus("Le serveur ne répond plus (nouvelle invitation ?)", R.color.hangup);
                 return;
             }
-            if (!Voix.inCall()) { // hung up from the notification
+            if (!Sight.inCall()) { // hung up from the notification
                 hangUp();
                 return;
             }
             checkPhoneCall();
-            showOff(Voix.muted(), Voix.deafened());
-            String now = Voix.people();
+            showOff(Sight.muted(), Sight.deafened());
+            String now = Sight.people();
             if (!now.equals(shownPeople)) {
                 shownPeople = now;
                 showPeople(people, now, false);
@@ -148,29 +148,29 @@ public class MainActivity extends Activity {
             }
             syncOverlay();
             showSending();
-            showVideos(Voix.videos());
+            showVideos(Sight.videos());
             String problem = CallService.takeProblem();
             if (problem != null) setStatus(problem, R.color.hangup);
-            String said = Voix.chat(chatShown);
+            String said = Sight.chat(chatShown);
             if (!said.isEmpty()) {
                 for (String line : said.split("\n")) showChat(line);
             }
-            String warning = Voix.versionWarning();
+            String warning = Sight.versionWarning();
             if (!warning.equals(shownWarning)) {
                 shownWarning = warning;
                 setStatus(warning, R.color.hangup); // "" once everyone has the same version
             }
             recovered(true);
             recovered(false);
-            boolean talking = Voix.talking();
-            meter.show(Voix.level(), threshold(), talking);
+            boolean talking = Sight.talking();
+            meter.show(Sight.level(), threshold(), talking);
             setIfChanged(state, muted ? "✕ micro coupé" : talking ? "● voix envoyée" : "○ silence");
             state.setTextColor(getColor(muted ? R.color.hangup : talking ? R.color.voice : R.color.muted));
             // The server's count: someone unexpected shows up there.
-            int others = Voix.players() - 1;
+            int others = Sight.players() - 1;
             setIfChanged(summary, others <= 0 ? "Personne d’autre pour l’instant"
                     : others == 1 ? "1 autre personne dans l’appel" : others + " autres personnes dans l’appel");
-            if (Voix.reconnecting()) showCallState("Reconnexion…", R.color.idle);
+            if (Sight.reconnecting()) showCallState("Reconnexion…", R.color.idle);
             else showCallState("En appel", R.color.voice);
             ui.postDelayed(this, 50);
         }
@@ -206,7 +206,7 @@ public class MainActivity extends Activity {
     protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         setContentView(R.layout.main);
-        Voix.init(getApplicationContext());
+        Sight.init(getApplicationContext());
         // First: the switches below read their saved state from it.
         audio = getSystemService(AudioManager.class);
         prefs = getPreferences(MODE_PRIVATE);
@@ -267,7 +267,7 @@ public class MainActivity extends Activity {
             @Override
             public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
                 prefs.edit().putInt("threshold", p).apply();
-                if (connected) Voix.setThreshold(threshold());
+                if (connected) Sight.setThreshold(threshold());
                 else meter.idle(threshold());
             }
 
@@ -329,13 +329,13 @@ public class MainActivity extends Activity {
             } else requestPermissions(new String[] {Manifest.permission.RECORD_AUDIO}, 1);
         });
         mute.setOnClickListener(v -> {
-            Voix.setMuted(!Voix.muted());
+            Sight.setMuted(!Sight.muted());
             CallService.refresh(this);
-            showOff(Voix.muted(), Voix.deafened());
+            showOff(Sight.muted(), Sight.deafened());
         });
         deafen.setOnClickListener(v -> {
-            Voix.setDeafened(!Voix.deafened());
-            showOff(Voix.muted(), Voix.deafened());
+            Sight.setDeafened(!Sight.deafened());
+            showOff(Sight.muted(), Sight.deafened());
         });
         chat = findViewById(R.id.chat);
         chatText = findViewById(R.id.chat_text);
@@ -413,7 +413,7 @@ public class MainActivity extends Activity {
 
     /** The call moved a dead stream (e.g. a USB headset that crashed) to another device: show it. */
     private void recovered(boolean input) {
-        int id = Voix.recover(input);
+        int id = Sight.recover(input);
         if (id == -2) return;
         if (input) mic = id;
         else out = id; // before the selection, so its listener does not rebuild the stream again
@@ -431,7 +431,7 @@ public class MainActivity extends Activity {
         else out = id;
         if (!connected) return;
         route(true);
-        String err = input ? Voix.setMic(id) : Voix.setOutput(outputId());
+        String err = input ? Sight.setMic(id) : Sight.setOutput(outputId());
         if (!err.isEmpty()) Toast.makeText(this, err, Toast.LENGTH_LONG).show();
     }
 
@@ -479,7 +479,7 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * The video grid from Voix.videos(): tiles made or removed when videos start or stop, a
+     * The video grid from Sight.videos(): tiles made or removed when videos start or stop, a
      * picture copied only when its version changed.
      */
     private void showVideos(String list) {
@@ -504,7 +504,7 @@ public class MainActivity extends Activity {
                 t.image.setImageBitmap(t.bitmap);
                 if (e.getKey().equals(fullKey)) fullImage.setImageBitmap(t.bitmap);
             }
-            if (!Voix.videoCopy(version, t.pixels)) continue;
+            if (!Sight.videoCopy(version, t.pixels)) continue;
             t.pixels.rewind();
             t.bitmap.copyPixelsFromBuffer(t.pixels);
             t.version = version;
@@ -694,11 +694,11 @@ public class MainActivity extends Activity {
     private void sendChat() {
         String text = chatText.getText().toString().trim();
         if (text.isEmpty() || !connected) return;
-        Voix.sendChat(text);
+        Sight.sendChat(text);
         chatText.setText("");
     }
 
-    /** One line of Voix.chat(): '1' if ours, the name ("" for a note from voix), a tab, the text. */
+    /** One line of Sight.chat(): '1' if ours, the name ("" for a note from sight), a tab, the text. */
     private void showChat(String line) {
         chatShown++;
         int tab = line.indexOf('\t');
@@ -732,14 +732,14 @@ public class MainActivity extends Activity {
         if (now == phoneCall) return;
         phoneCall = now;
         if (now) {
-            mutedBefore = Voix.muted();
-            deafenedBefore = Voix.deafened();
-            Voix.setMuted(true);
-            Voix.setDeafened(true);
+            mutedBefore = Sight.muted();
+            deafenedBefore = Sight.deafened();
+            Sight.setMuted(true);
+            Sight.setDeafened(true);
             setStatus("Appel téléphonique : micro et son coupés jusqu’à la fin de l’appel.", R.color.muted);
         } else {
-            Voix.setMuted(mutedBefore);
-            Voix.setDeafened(deafenedBefore);
+            Sight.setMuted(mutedBefore);
+            Sight.setDeafened(deafenedBefore);
             refreshDevices(); // the call may have closed or moved our streams
             setStatus("", R.color.muted);
         }
@@ -777,13 +777,13 @@ public class MainActivity extends Activity {
         // once the player went back to the game during a slow connection.
         CallService.start(this);
         new Thread(() -> {
-            String err = Voix.start(inv, who, t, m, oid);
+            String err = Sight.start(inv, who, t, m, oid);
             ui.post(() -> {
                 join.setEnabled(true);
                 join.setAlpha(1f);
                 join.setText("Rejoindre");
                 if (isDestroyed()) {
-                    Voix.stop();
+                    Sight.stop();
                     CallService.stop(this);
                 } else if (!err.isEmpty()) {
                     CallService.stop(this);
@@ -795,13 +795,13 @@ public class MainActivity extends Activity {
                 } else {
                     connected = true;
                     // The slider or the device lists may have changed while connecting.
-                    Voix.setThreshold(threshold());
-                    for (Map.Entry<String, Integer> v : volumes.entrySet()) Voix.setVolume(v.getKey(), v.getValue() / 100f);
+                    Sight.setThreshold(threshold());
+                    for (Map.Entry<String, Integer> v : volumes.entrySet()) Sight.setVolume(v.getKey(), v.getValue() / 100f);
                     applyProcessing();
                     if (mic != m) use(true, mic, true);
                     if (out != o) use(false, out, true);
                     CallService.refresh(this); // its buttons, now that the call is up
-                    // The screen stays on while voix is in front: a call (a video) without touching it.
+                    // The screen stays on while sight is in front: a call (a video) without touching it.
                     getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                     joinBox.setVisibility(View.GONE);
                     callBox.setVisibility(View.VISIBLE);
@@ -812,7 +812,7 @@ public class MainActivity extends Activity {
     }
 
     private void hangUp() {
-        Voix.stop();
+        Sight.stop();
         phoneCall = false;
         shownWarning = "";
         route(false);
@@ -856,7 +856,7 @@ public class MainActivity extends Activity {
         ui.removeCallbacks(settled);
         audio.unregisterAudioDeviceCallback(devicesChanged);
         if (connected) { // closing the app hangs up
-            Voix.stop();
+            Sight.stop();
             CallService.stop(this);
             connected = false;
             syncOverlay();
@@ -939,8 +939,8 @@ public class MainActivity extends Activity {
     /** Saves the mic processing switches and applies them to the call (no call: nothing to do). */
     private void applyProcessing() {
         prefs.edit().putBoolean("denoise", denoise.isChecked()).putBoolean("unecho", unecho.isChecked()).apply();
-        Voix.setNoiseReduction(denoise.isChecked());
-        Voix.setEchoCancellation(unecho.isChecked());
+        Sight.setNoiseReduction(denoise.isChecked());
+        Sight.setEchoCancellation(unecho.isChecked());
     }
 
     /** Shows mic muted / sound off on the buttons, only on change (polled every 50 ms). */
@@ -959,7 +959,7 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * One row per player (see Voix.people): their initial in a disc, ringed in green while they
+     * One row per player (see Sight.people): their initial in a disc, ringed in green while they
      * talk, their name, red icons when muted or deaf. `small`: the overlay's rows.
      */
     private void showPeople(LinearLayout box, String list, boolean small) {
@@ -1058,7 +1058,7 @@ public class MainActivity extends Activity {
             public void onProgressChanged(SeekBar s, int p, boolean fromUser) {
                 if (p == 100) volumes.remove(who);
                 else volumes.put(who, p);
-                Voix.setVolume(who, p / 100f);
+                Sight.setVolume(who, p / 100f);
                 saveVolumes();
                 dialog.setTitle("Volume " + of(who) + " : " + p + " %");
             }

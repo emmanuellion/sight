@@ -1,12 +1,12 @@
-# voix
+# sight
 
 **Le chat vocal privé pour jouer en ligne : rapide, chiffré, sur invitation.**
 
-voix relie les joueurs directement entre eux quand c'est possible, et passe par votre propre serveur
+sight relie les joueurs directement entre eux quand c'est possible, et passe par votre propre serveur
 sinon. La voix est chiffrée de bout en bout : même le serveur ne peut pas l'écouter. Pas de compte,
 pas d'entreprise entre vous : une invitation suffit.
 
-| | voix | Discord |
+| | sight | Discord |
 |---|---|---|
 | Latence (bouche → oreille, via Internet) | **≈ 100 ms** | 225 ms |
 | Chiffrement de bout en bout | ✅ | ✅ |
@@ -27,9 +27,9 @@ Tout est sur la page [**Releases**](../../releases/latest).
 
 | Plateforme | Appli (fenêtre) | Version terminal (minimale) |
 |---|---|---|
-| Windows | `voix.exe` | `voix-terminal.exe` |
-| macOS 12.3+ (Apple Silicon et Intel) | `voix.dmg` | `voix-terminal.dmg` |
-| Android 8+ | `voix.apk` | — |
+| Windows | `sight.exe` | `sight-terminal.exe` |
+| macOS 12.3+ (Apple Silicon et Intel) | `sight.dmg` | `sight-terminal.dmg` |
+| Android 8+ | `sight.apk` | — |
 
 L'appli et la version terminal sont **aussi rapides l'une que l'autre** : la voix passe par le même
 code. L'appli est simplement plus confortable.
@@ -64,7 +64,7 @@ quelqu'un dans l'appel n'a pas la même version que vous, et dit laquelle.
 <details>
 <summary><b>Android</b></summary>
 
-1. Télécharger `voix.apk` sur le téléphone et l'ouvrir. Autoriser l'installation depuis le
+1. Télécharger `sight.apk` sur le téléphone et l'ouvrir. Autoriser l'installation depuis le
    navigateur si Android le demande.
 2. Une nouvelle version s'installe par-dessus l'ancienne. Seule exception : pour passer d'une
    version d'avant la v0.9 à la v0.9, **désinstaller d'abord l'ancienne** (elles étaient signées
@@ -84,7 +84,7 @@ cargo run --release --bin client   # demande l'invitation
 
 ---
 
-## Utiliser voix
+## Utiliser sight
 
 ### L'appli (PC, Mac, Android)
 
@@ -92,7 +92,7 @@ cargo run --release --bin client   # demande l'invitation
 2. Écrire **ton nom** : c'est lui que les autres voient. Il est obligatoire.
 3. **Rejoindre**.
 4. Choisir le micro et la sortie dans les listes, même pendant l'appel. Si l'un d'eux lâche
-   (casque débranché, pilote planté), voix passe tout seul sur celui du système, sinon sur le
+   (casque débranché, pilote planté), sight passe tout seul sur celui du système, sinon sur le
    suivant qui marche, et l'affiche. Partout, y compris dans la version terminal.
 
 Pendant l'appel, la liste des joueurs s'affiche : l'initiale de celui qui parle est entourée de
@@ -121,7 +121,7 @@ propose aussi l'**Écouteur du téléphone**, à porter à l'oreille. Sur Androi
 Bluetooth passe en mode « appel » (micro et son ensemble, mono et de moindre qualité, comme au
 téléphone), pris dès qu'il se connecte, même en cours d'appel ; son micro apparaît aussi dans la
 liste. Débrancher ou éteindre un casque en cours d'appel repasse le micro et la sortie sur
-**Automatique**. Pendant un appel téléphonique, voix coupe le micro et le son, puis les remet comme
+**Automatique**. Pendant un appel téléphonique, sight coupe le micro et le son, puis les remet comme
 avant à la fin. L'écran ne se met pas en veille tant que l'appli est affichée pendant un appel.
 
 **Chat** : pendant l'appel, on peut aussi s'écrire (à droite sur PC et Mac, sous l'appel sur
@@ -136,7 +136,7 @@ vous compris.
 Android, toucher le joueur ouvre un curseur. Retenu d'un appel à l'autre, par nom.
 
 Sur Android, **Automatique** suit le casque branché. L'appel continue écran éteint ou dans une autre
-appli : la notification « Appel voix en cours » permet de couper le micro ou de raccrocher. Fermer
+appli : la notification « Appel sight en cours » permet de couper le micro ou de raccrocher. Fermer
 l'appli raccroche.
 
 ### Caméra et partage d'écran
@@ -181,14 +181,14 @@ où le nom de celui qui parle s'allume en vert.
 - **PC et Mac** : affiché pendant les appels, sauf si vous coupez **Overlay en jeu** dans la
   partie Audio (choix retenu). Il ne prend jamais le clavier ni la souris au jeu : les clics le
   traversent. **Opacité du fond de l'overlay** (`−`/`+`, de 0 à 100 %) règle sa transparence.
-- **Android** : activer **Overlay en jeu** dans la partie Audio, puis autoriser voix
+- **Android** : activer **Overlay en jeu** dans la partie Audio, puis autoriser sight
   dans le réglage qu'Android ouvre. La liste flotte au-dessus du jeu dès que vous quittez l'appli, et
   laisse passer les touches.
 
 > [!NOTE]
 > Sur PC, un jeu en **plein écran exclusif** passe par-dessus toutes les fenêtres, l'overlay compris :
 > choisir le mode **fenêtré sans bordure** (« borderless ») du jeu. Discord, lui, dessine dans le jeu
-> en y injectant du code, ce que voix ne fait pas (et que certains anti-triche refusent).
+> en y injectant du code, ce que sight ne fait pas (et que certains anti-triche refusent).
 
 ### La version terminal
 
@@ -198,8 +198,8 @@ où le nom de celui qui parle s'allume en vert.
   (« ● voix envoyée »), le nombre de connectés et le nom de ceux qui parlent (« ◆ Léa »).
 - Pendant l'appel, puis Entrée : `m` change de micro, `s` de sortie, `c` coupe ou rétablit le micro,
   `a` coupe ou rétablit le son, `b` la réduction de bruit, `e` l'annulation d'écho.
-- Seuil personnalisé : `voix-terminal 0.02` (défaut `0.01`).
-- L'invitation se colle au lancement, ou passe par la variable `VOIX_INVITE`. Jamais en argument :
+- Seuil personnalisé : `sight-terminal 0.02` (défaut `0.01`).
+- L'invitation se colle au lancement, ou passe par la variable `SIGHT_INVITE`. Jamais en argument :
   la ligne de commande est visible de tous les utilisateurs de la machine et reste dans l'historique.
 
 > [!TIP]
@@ -214,7 +214,7 @@ où le nom de celui qui parle s'allume en vert.
 - **Chiffrement de bout en bout** (ChaCha20-Poly1305). Le serveur relaie la voix sans pouvoir la lire.
 - **Qui est là ?** Le nombre de connectés est toujours affiché : une personne en trop se voit tout
   de suite.
-- **Exclure quelqu'un** : `sudo voix-invite` sur le serveur. Tout le monde est coupé, y compris en
+- **Exclure quelqu'un** : `sudo sight-invite` sur le serveur. Tout le monde est coupé, y compris en
   liaison directe, et revient avec la nouvelle invitation.
 
 > [!WARNING]
@@ -233,44 +233,44 @@ curl https://sh.rustup.rs -sSf | sh -s -- -y && . ~/.cargo/env
 # 2. Code (dépôt privé : `gh auth login` ou un token GitHub)
 git clone https://github.com/emmanuellion/sight.git && cd sight
 cargo build --release --bin serveur --no-default-features
-sudo cp target/release/serveur /usr/local/bin/voix-serveur
+sudo cp target/release/serveur /usr/local/bin/sight-serveur
 
 # 3. Service qui redémarre tout seul (remplacer IP_DU_VPS)
-sudo tee /etc/systemd/system/voix.service >/dev/null <<'UNIT'
+sudo tee /etc/systemd/system/sight.service >/dev/null <<'UNIT'
 [Unit]
-Description=Serveur vocal voix
+Description=Serveur vocal sight
 After=network-online.target
 
 [Service]
-ExecStart=/usr/local/bin/voix-serveur IP_DU_VPS:4000
+ExecStart=/usr/local/bin/sight-serveur IP_DU_VPS:4000
 DynamicUser=yes
 Restart=always
 
 [Install]
 WantedBy=multi-user.target
 UNIT
-sudo systemctl enable --now voix
+sudo systemctl enable --now sight
 
 # 4. Ouvrir le port UDP (et dans le pare-feu de l'hébergeur s'il en a un)
 sudo ufw allow 4000/udp
 
 # 5. Créer une invitation
-sudo install -m 755 voix-invite /usr/local/bin/
-sudo voix-invite
+sudo install -m 755 sight-invite /usr/local/bin/
+sudo sight-invite
 
 # 6. (Facultatif) Annoncer sur Discord chaque joueur qui rejoint ou quitte. Un joueur revenu
 #    dans les 5 min (connexion coupée, appli relancée), reconnu à son nom, n'est pas annoncé :
 #    son départ ne l'est qu'après 5 min d'absence. Ajouter dans [Service]
-#    Environment=VOIX_WEBHOOK=https://discord.com/api/webhooks/…
+#    Environment=SIGHT_WEBHOOK=https://discord.com/api/webhooks/…
 sudo apt install -y curl
-sudo systemctl edit voix && sudo systemctl restart voix
+sudo systemctl edit sight && sudo systemctl restart sight
 ```
 
 | Commande | Effet |
 |---|---|
-| `sudo voix-invite` | Nouvelle invitation. L'ancienne ne marche plus, les joueurs reviennent avec la nouvelle. |
-| Redémarrage du VPS | Crée aussi une nouvelle invitation : `sudo voix-invite` pour la voir. |
-| Mise à jour | `git pull && cargo build --release --bin serveur --no-default-features`, puis `sudo systemctl stop voix` (Linux refuse d'écraser un programme en marche), recopier le binaire et `sudo voix-invite`. |
+| `sudo sight-invite` | Nouvelle invitation. L'ancienne ne marche plus, les joueurs reviennent avec la nouvelle. |
+| Redémarrage du VPS | Crée aussi une nouvelle invitation : `sudo sight-invite` pour la voir. |
+| `./sight-update` (dans le dossier cloné) | Mise à jour : récupère le code, recompile, remplace le serveur et affiche la nouvelle invitation. Un serveur installé sous l'ancien nom « voix » passe à « sight » au passage, webhook compris. La première fois depuis « voix » : `git pull && ./sight-update`. |
 
 ---
 
@@ -304,8 +304,8 @@ SDK Android, NDK et JDK 17+ installés, puis :
 ```sh
 rustup target add aarch64-linux-android x86_64-linux-android
 cargo install cargo-ndk
-cargo ndk -P 26 -t arm64-v8a -t x86_64 --link-libcxx-shared -o android/src/main/jniLibs build --release -p voix-android
-cd android && ./gradlew assembleDebug   # → build/outputs/apk/debug/voix-debug.apk
+cargo ndk -P 26 -t arm64-v8a -t x86_64 --link-libcxx-shared -o android/src/main/jniLibs build --release -p sight-android
+cd android && ./gradlew assembleDebug   # → build/outputs/apk/debug/sight-debug.apk
 ```
 
 </details>
@@ -328,7 +328,7 @@ cd android && ./gradlew assembleDebug   # → build/outputs/apk/debug/voix-debug
   serveur, le client rejoint l'appel tout seul avec la même invitation. Une coupure d'une dizaine
   de secondes ne fait donc pas raccrocher (l'appli affiche « Reconnexion… »). Une invitation révoquée, elle, échoue et l'appel se termine.
 - Les paquets de voix rejoués (enregistrés puis renvoyés par un tiers) sont ignorés pendant l'appel.
-  Changer d'invitation (`sudo voix-invite`) rend aussi inutilisables les appels enregistrés avant.
+  Changer d'invitation (`sudo sight-invite`) rend aussi inutilisables les appels enregistrés avant.
 - Chaque paquet contient aussi une copie du précédent : un paquet perdu (Wi-Fi qui hoquette) est
   rejoué tel quel depuis le suivant, au lieu d'être remplacé par un son inventé qui rend la voix
   robotique. Discord et Meet font pareil.

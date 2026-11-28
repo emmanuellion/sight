@@ -3,13 +3,13 @@
 <plist version="1.0">
 <dict>
     <key>CFBundleName</key>
-    <string>voix-terminal</string>
+    <string>sight-terminal</string>
     <key>CFBundleIdentifier</key>
-    <string>app.voix.terminal</string>
+    <string>app.sight.terminal</string>
     <key>CFBundleExecutable</key>
-    <string>voix-terminal</string>
+    <string>sight-terminal</string>
     <key>CFBundleIconFile</key>
-    <string>voix</string>
+    <string>sight</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>

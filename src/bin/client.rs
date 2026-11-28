@@ -5,7 +5,7 @@ use std::{
     sync::mpsc::{Receiver, channel},
     time::Duration,
 };
-use voix::{Session, clean_name, level_pos, parse_invite};
+use sight::{Session, clean_name, level_pos, parse_invite};
 
 fn main() {
     // One reader owns stdin, so commands typed during the call and prompts never race.
@@ -30,7 +30,7 @@ fn run(lines: &Receiver<String>) -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().collect();
     // Never an argument: the command line is visible to every user of the machine (ps, Task
     // Manager) and stays in the shell's history. The invite is the call's key.
-    let invite = match std::env::var("VOIX_INVITE").ok().filter(|s| !s.is_empty()) {
+    let invite = match std::env::var("SIGHT_INVITE").ok().filter(|s| !s.is_empty()) {
         Some(s) => s,
         None => {
             print!("Colle l'invitation puis appuie sur Entrée : ");
