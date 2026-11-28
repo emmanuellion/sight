@@ -104,6 +104,10 @@ struct Sight {
     draft: String,
     draft_focus: FocusHandle,
     chat_scroll: ScrollHandle,
+    /// The chat shown beside the call (setting saved), and how many messages were there when
+    /// it last showed: the others count as unread on its button.
+    chat_open: bool,
+    chat_seen: usize,
     /// The settings unfolded in the sidebar.
     settings_open: bool,
     /// The switch clicked last, and when: its thumb slides then, not when the settings unfold.
@@ -164,6 +168,8 @@ impl Sight {
             draft: String::new(),
             draft_focus: cx.focus_handle(),
             chat_scroll: ScrollHandle::new(),
+            chat_open: saved.get(13).is_none_or(|s| s != "0"),
+            chat_seen: 0,
             settings_open: true,
             switched: None,
             connecting: false,
@@ -191,6 +197,9 @@ impl Sight {
             if !new.is_empty() {
                 self.chat.extend(new);
                 self.chat_scroll.scroll_to_bottom();
+                if self.chat_open {
+                    self.chat_seen = self.chat.len();
+                }
             }
             let switched = [true, false].map(|input| s.recover(input).map(|d| (input, d)));
             for (input, dev) in switched.into_iter().flatten() {
@@ -270,6 +279,7 @@ impl Sight {
                 .map(|(name, v)| format!("{name}\t{v}"))
                 .collect::<Vec<_>>()
                 .join("\t"),
+            (self.chat_open as u8).to_string(),
         ]);
     }
 
@@ -368,21 +378,27 @@ impl Sight {
             )
             .child(
                 div()
-                    .id("chat")
                     .flex_1()
                     .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .track_scroll(&self.chat_scroll)
-                    .px_4()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .when(self.chat.is_empty(), |d| {
-                        d.child(div().text_sm().text_color(rgb(IDLE)).child(
-                            "Les messages restent tant que quelqu'un est dans l'appel.",
-                        ))
-                    })
-                    .children(lines),
+                    .relative()
+                    .child(
+                        div()
+                            .id("chat")
+                            .size_full()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.chat_scroll)
+                            .px_4()
+                            .flex()
+                            .flex_col()
+                            .gap_3()
+                            .when(self.chat.is_empty(), |d| {
+                                d.child(div().text_sm().text_color(rgb(IDLE)).child(
+                                    "Les messages restent tant que quelqu'un est dans l'appel.",
+                                ))
+                            })
+                            .children(lines),
+                    )
+                    .children(scrollbar(&self.chat_scroll)),
             )
             .child(
                 div()
@@ -473,9 +489,11 @@ impl Sight {
         let people = s.people();
         let feed = s.video_feed();
         let stage = (self.stage).get_or_insert_with(|| cx.new(|cx| Stage::new(feed, cx)));
+        let beside = if self.chat_open { CHAT_W } else { 0. };
         stage.update(cx, |stage, _| {
             stage.people = people;
             stage.mine = mine;
+            stage.beside = beside;
         });
     }
 
@@ -711,6 +729,7 @@ impl Sight {
         self.share_panel = None;
         self.session = None;
         self.chat.clear(); // kept only during the call
+        self.chat_seen = 0;
         self.draft.clear();
         self.level = 0.0;
         self.status = (String::new(), MUTED);
@@ -1106,6 +1125,19 @@ impl Sight {
                                 cx.notify();
                             })),
                     )
+                    .child({
+                        let unread = self.chat.len() - self.chat_seen;
+                        control("chat", "chat", "Chat", on(self.chat_open))
+                            .relative()
+                            .when(!self.chat_open && unread > 0, |d| d.child(badge(unread)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.chat_open = !this.chat_open;
+                                this.chat_seen = this.chat.len();
+                                this.chat_scroll.scroll_to_bottom();
+                                this.save();
+                                cx.notify();
+                            }))
+                    })
                     .child(
                         // Set apart from the others: a missed click on Écran must not hang up.
                         control("hang-up", "hang-up", "Raccrocher", HANGUP).ml_4().on_click(
@@ -1320,6 +1352,7 @@ impl gpui::AssetSource for Assets {
         }
         let svg = icons!(
             "mic",
+            "chat",
             "mic-off",
             "headphones",
             "headphones-off",
@@ -1372,6 +1405,48 @@ fn small_button(id: impl Into<gpui::ElementId>, text: &'static str) -> gpui::Sta
 
 /// A round call button with its label below. `bg`: red while its thing is off (and for hanging
 /// up), green while we send video, grey otherwise.
+/// Where a scrolled list is, as a thin bar along its right edge: its length is the share shown,
+/// its place the place in the list. None while it all fits. From the last frame's layout.
+fn scrollbar(scroll: &ScrollHandle) -> Option<gpui::Div> {
+    let view = f32::from(scroll.bounds().size.height);
+    let max = f32::from(scroll.max_offset().height);
+    if max < 1. || view < 1. {
+        return None;
+    }
+    let thumb = (view * view / (view + max)).max(24.);
+    let top = (-f32::from(scroll.offset().y) / max).clamp(0., 1.) * (view - thumb);
+    Some(
+        div()
+            .absolute()
+            .right(px(3.))
+            .top(px(top))
+            .w(px(4.))
+            .h(px(thumb))
+            .rounded_full()
+            .bg(rgb(HOVER)),
+    )
+}
+
+/// Unread messages, over the Chat button while the chat is hidden.
+fn badge(count: usize) -> gpui::Div {
+    div()
+        .absolute()
+        .top(px(-4.))
+        .right(px(10.))
+        .min_w(px(20.))
+        .h(px(20.))
+        .px_1()
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(rgb(VOICE))
+        .text_color(rgb(BG))
+        .text_xs()
+        .font_weight(FontWeight::BOLD)
+        .child(if count > 99 { "99+".to_string() } else { count.to_string() })
+}
+
 fn control(
     id: &'static str,
     icon_name: &'static str,
@@ -1647,7 +1722,7 @@ impl Render for Sight {
             .font_family(".SystemUIFont")
             .child(sidebar)
             .child(main)
-            .when(self.session.is_some(), |d| d.child(self.chat_view(window, cx)))
+            .when(self.session.is_some() && self.chat_open, |d| d.child(self.chat_view(window, cx)))
     }
 }
 
@@ -1834,7 +1909,7 @@ fn typed(k: &gpui::Keystroke) -> Option<&str> {
 
 /// Settings file, one per line: invite, threshold (dB), mic id, output id, name, overlay on,
 /// noise reduction on, echo cancellation on, screen sharing size (index of SIZES), frame rate,
-/// sound on, the overlay's background opacity (%), and the players' volumes.
+/// sound on, the overlay's background opacity (%), the players' volumes, chat shown.
 fn config_path() -> Option<PathBuf> {
     let env = |k| std::env::var_os(k).map(PathBuf::from);
     let base = if cfg!(windows) {

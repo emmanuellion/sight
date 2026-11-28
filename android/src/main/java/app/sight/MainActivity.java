@@ -124,6 +124,13 @@ public class MainActivity extends Activity {
     private LinearLayout chat;
     private int chatShown;
     private EditText chatText;
+    /** The chat shown or hidden (saved as "chat_open"), its box and button; messages read so far. */
+    private boolean chatOpen;
+    private int chatSeen;
+    private View chatBox, chatEmpty;
+    private android.widget.ScrollView chatScroll;
+    private ImageButton chatToggle;
+    private TextView chatLabel;
     private final Handler ui = new Handler(Looper.getMainLooper());
 
     private final Runnable poll = new Runnable() {
@@ -154,6 +161,9 @@ public class MainActivity extends Activity {
             String said = Sight.chat(chatShown);
             if (!said.isEmpty()) {
                 for (String line : said.split("\n")) showChat(line);
+                // The newest at the bottom, in view (scrollTo: the field being typed in keeps the focus).
+                chatScroll.post(() -> chatScroll.scrollTo(0, chat.getHeight()));
+                showChatButton();
             }
             String warning = Sight.versionWarning();
             if (!warning.equals(shownWarning)) {
@@ -339,6 +349,33 @@ public class MainActivity extends Activity {
         });
         chat = findViewById(R.id.chat);
         chatText = findViewById(R.id.chat_text);
+        chatBox = findViewById(R.id.chat_box);
+        chatEmpty = findViewById(R.id.chat_empty);
+        chatScroll = findViewById(R.id.chat_scroll);
+        chatToggle = findViewById(R.id.chat_toggle);
+        chatLabel = findViewById(R.id.chat_label);
+        Button update = findViewById(R.id.update);
+        Updater.check(Sight.version(), (tag, apk) -> {
+            update.setText("Mettre à jour (" + tag + ")");
+            update.setVisibility(View.VISIBLE);
+            update.setOnClickListener(v -> {
+                update.setText("Téléchargement…");
+                update.setEnabled(false);
+                Updater.install(this, apk, problem -> {
+                    setStatus(problem, R.color.hangup);
+                    update.setText("Mettre à jour (" + tag + ")");
+                    update.setEnabled(true);
+                });
+            });
+        });
+        chatOpen = prefs.getBoolean("chat_open", true);
+        showChatButton();
+        chatToggle.setOnClickListener(v -> {
+            chatOpen = !chatOpen;
+            prefs.edit().putBoolean("chat_open", chatOpen).apply();
+            showChatButton();
+            if (chatOpen) chatScroll.post(() -> chatScroll.scrollTo(0, chat.getHeight()));
+        });
         findViewById(R.id.chat_send).setOnClickListener(v -> sendChat());
         chatText.setOnEditorActionListener((v, action, e) -> {
             sendChat();
@@ -443,6 +480,26 @@ public class MainActivity extends Activity {
             else if (!granted) setStatus("Sans accès à la caméra, impossible de la montrer.", R.color.hangup);
         } else if (granted) connect();
         else setStatus("Sans accès au micro, impossible de parler.", R.color.hangup);
+    }
+
+    /** Android's installer answering Updater.install: it asks the player, or tells what failed. */
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        if (!Updater.INSTALLED.equals(intent.getAction())) return;
+        int status = intent.getIntExtra(android.content.pm.PackageInstaller.EXTRA_STATUS, -1);
+        if (status == android.content.pm.PackageInstaller.STATUS_PENDING_USER_ACTION) {
+            Intent confirm = Build.VERSION.SDK_INT >= 33
+                    ? intent.getParcelableExtra(Intent.EXTRA_INTENT, Intent.class)
+                    : intent.getParcelableExtra(Intent.EXTRA_INTENT);
+            if (confirm != null) startActivity(confirm);
+        } else if (status != android.content.pm.PackageInstaller.STATUS_SUCCESS) {
+            String why = intent.getStringExtra(android.content.pm.PackageInstaller.EXTRA_STATUS_MESSAGE);
+            setStatus("Mise à jour non installée" + (why == null ? "." : " : " + why), R.color.hangup);
+            Button update = findViewById(R.id.update);
+            update.setEnabled(true);
+            update.setText("Mettre à jour");
+        }
     }
 
     @Override
@@ -698,9 +755,25 @@ public class MainActivity extends Activity {
         chatText.setText("");
     }
 
+    /**
+     * The chat box shown or not, and its button: green while shown; hidden, the number of
+     * messages that came since ("Chat · 3").
+     */
+    private void showChatButton() {
+        if (chatOpen) chatSeen = chatShown;
+        chatBox.setVisibility(chatOpen ? View.VISIBLE : View.GONE);
+        chatToggle.setBackgroundTintList(ColorStateList.valueOf(getColor(chatOpen ? R.color.voice : R.color.surface)));
+        chatToggle.setImageTintList(ColorStateList.valueOf(getColor(chatOpen ? R.color.bg : R.color.text)));
+        chatToggle.setContentDescription(chatOpen ? "Masquer le chat" : "Afficher le chat");
+        int unread = chatShown - chatSeen;
+        chatLabel.setText(unread > 0 ? "Chat · " + unread : "Chat");
+        chatLabel.setTextColor(getColor(unread > 0 ? R.color.voice : R.color.muted));
+    }
+
     /** One line of Sight.chat(): '1' if ours, the name ("" for a note from sight), a tab, the text. */
     private void showChat(String line) {
         chatShown++;
+        chatEmpty.setVisibility(View.GONE);
         int tab = line.indexOf('\t');
         if (tab < 1) return;
         boolean me = line.charAt(0) == '1';
@@ -821,8 +894,11 @@ public class MainActivity extends Activity {
         getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         shownPeople = "";
         people.removeAllViews();
-        chat.removeAllViews(); // the chat lasts the call
+        chat.removeViews(1, chat.getChildCount() - 1); // the chat lasts the call (chatEmpty stays)
+        chatEmpty.setVisibility(View.VISIBLE);
         chatShown = 0;
+        chatSeen = 0;
+        showChatButton();
         chatText.setText("");
         syncOverlay();
         showOff(false, false);

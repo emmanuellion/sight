@@ -236,6 +236,12 @@ pub extern "system" fn Java_app_sight_Sight_versionWarning<'l>(
     java_string(env, session(|s| s.version_warning()).flatten().unwrap_or_default())
 }
 
+/// This build's version (sight::VERSION): the release tag, e.g. "v0.11.1".
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sight_Sight_version<'l>(env: EnvUnowned<'l>, _: JClass<'l>) -> JString<'l> {
+    java_string(env, sight::VERSION.to_string())
+}
+
 fn java_string(mut env: EnvUnowned<'_>, text: String) -> JString<'_> {
     env.with_env(|env| -> Result<_, jni::errors::Error> { JString::from_str(env, text) })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()

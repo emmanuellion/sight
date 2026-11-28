@@ -61,6 +61,9 @@ final class Sight {
     /** Who in the call has another version than ours, as a sentence; "" when all agree. */
     static native String versionWarning();
 
+    /** This build's version: the release tag ("v0.11.1"), else what git describes. */
+    static native String version();
+
     /** Sends a message to the call's chat: it shows in chat() once the server has it. */
     static native void sendChat(String text);
 

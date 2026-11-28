@@ -66,9 +66,10 @@ quelqu'un dans l'appel n'a pas la même version que vous, et dit laquelle.
 
 1. Télécharger `sight.apk` sur le téléphone et l'ouvrir. Autoriser l'installation depuis le
    navigateur si Android le demande.
-2. Une nouvelle version s'installe par-dessus l'ancienne. Seule exception : pour passer d'une
-   version d'avant la v0.9 à la v0.9, **désinstaller d'abord l'ancienne** (elles étaient signées
-   avec une clé différente à chaque fois).
+2. Ensuite l'appli propose elle-même les nouvelles versions : un bouton **Mettre à jour** apparaît
+   avant d'entrer dans un appel. La première fois, Android demande d'autoriser sight à installer
+   des applis. Seule exception : depuis une version d'avant la v0.11 (appelée « voix », ou signée
+   avec l'ancienne clé), **désinstaller d'abord l'ancienne**, puis installer `sight.apk` à la main.
 
 </details>
 
@@ -127,7 +128,8 @@ avant à la fin. L'écran ne se met pas en veille tant que l'appli est affichée
 **Chat** : pendant l'appel, on peut aussi s'écrire (à droite sur PC et Mac, sous l'appel sur
 Android ; dans la version terminal, tout texte qui n'est pas une commande). Chiffré comme la voix,
 le serveur le garde sans pouvoir le lire, et le montre à ceux qui arrivent, tant que quelqu'un est
-dans l'appel : quand le dernier part, il est effacé. Il faut un serveur à jour.
+dans l'appel : quand le dernier part, il est effacé. Il faut un serveur à jour. Le bouton **Chat**
+l'affiche ou le masque (retenu) ; masqué, il compte les messages arrivés depuis.
 
 Un son de deux notes quand quelqu'un rejoint l'appel (montantes) ou le quitte (descendantes),
 vous compris.

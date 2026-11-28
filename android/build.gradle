@@ -10,8 +10,12 @@ android {
         applicationId = 'app.sight'
         minSdk = 26 // AAudio
         targetSdk = 36
-        versionCode = 1
-        versionName = '1.0'
+        // From the release tag (SIGHT_VERSION, as for the Rust side): v0.11.1 is 1101. Android
+        // installs an update only over a lower one.
+        def tag = System.getenv('SIGHT_VERSION') ?: ''
+        def v = tag =~ /^v(\d+)\.(\d+)\.(\d+)/
+        versionCode = v.find() ? v.group(1).toInteger() * 10000 + v.group(2).toInteger() * 100 + v.group(3).toInteger() : 1
+        versionName = tag ?: 'dev'
     }
     // The key every APK is signed with, never in the repo: whoever holds it can sign an update
     // that installs over sight. ~/.android/sight.keystore and its password in ~/.android/sight.pass,
