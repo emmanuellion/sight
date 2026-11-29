@@ -330,14 +330,17 @@ impl Sight {
                 .border_1()
                 .border_color(rgb(VOICE))
                 .child(
+                    // min_w 0: the text wraps instead of pushing the button out of the card.
                     div()
                         .flex_1()
+                        .min_w(px(0.))
                         .text_sm()
                         .child(format!("Version {tag} disponible"))
                         .child(div().text_xs().text_color(rgb(MUTED)).child("Téléchargée pendant l'appel, puis sight redémarre.")),
                 )
                 .child(
                     small_button("update", label)
+                        .flex_none()
                         .on_click(cx.listener(|this, _, _, cx| this.install_update(cx))),
                 ),
         )
