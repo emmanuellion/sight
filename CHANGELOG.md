@@ -3,6 +3,10 @@
 Chaque version de sight, de la plus récente à la plus ancienne. Ce fichier se met à jour
 tout seul à chaque nouvelle version (`release/changelog.sh`, lancé par la CI).
 
+## v0.14.1 · 2026-11-29
+
+- PC et Mac : le bouton Installer d'une nouvelle version ne sort plus de son cadre quand la barre latérale est étroite
+
 ## v0.14.0 · 2026-11-29
 
 - Écran de quelqu'un en version légère (Économe) ou plus reçu du tout, pour soi seul, et proposition d'alléger les vidéos quand la connexion ne suit plus
