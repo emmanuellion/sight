@@ -12,7 +12,7 @@ use gpui::{
 };
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     f32::consts::TAU,
     path::PathBuf,
     sync::atomic::{AtomicBool, Ordering::Relaxed},
@@ -30,6 +30,8 @@ use sight::{
 #[unsafe(export_name = "_swift_FORCE_LOAD_$_swiftCompatibility56")]
 pub static SWIFT_COMPATIBILITY_56: u8 = 0;
 
+mod chat;
+mod update;
 mod video;
 use video::{FPS, SIZES, Sending, SharePanel, Stage, choice, share_quality};
 use sight::video::{Kind, Quality};
@@ -46,6 +48,8 @@ const MUTED: u32 = 0x8B959E;
 const VOICE: u32 = 0x4CD6A8;
 const IDLE: u32 = 0x56616B;
 const HANGUP: u32 = 0xE5534B;
+/// A fair connection, between VOICE (good) and HANGUP (poor).
+const WARN: u32 = 0xF0B03C;
 
 /// The colours above are the dark theme's. With the system in light mode, each one draws as
 /// its light counterpart (the main window reads the mode at each draw).
@@ -67,6 +71,7 @@ fn themed(c: u32) -> u32 {
         VOICE => 0x0B8A66,
         IDLE => 0x8E98A1,
         HANGUP => 0xD63B33,
+        WARN => 0xB7791F,
         c => c,
     }
 }
@@ -84,7 +89,7 @@ const RADIUS: f32 = 8.;
 const TILE_RADIUS: f32 = 12.;
 /// The main window's layout: the sidebar's width, the stage's margin, the call buttons' height.
 const SIDEBAR_W: f32 = 320.;
-const CHAT_W: f32 = 280.;
+const CHAT_W: f32 = 320.;
 const STAGE_PAD: f32 = 20.;
 const CONTROLS_H: f32 = 116.;
 
@@ -147,6 +152,21 @@ struct Sight {
     /// there when it last showed: the others count as unread on its button.
     chat_panel: Panel,
     chat_seen: usize,
+    /// The chat's `chat_version` last taken.
+    chat_version: u64,
+    /// The message being answered (number, author, its start), the one whose reactions are
+    /// offered, others' images fetched to show them, our failed sends dismissed.
+    replying: Option<(u32, String, String)>,
+    picking: Option<u32>,
+    /// Every emoji, open on a message; the last used, first offered (saved); images pasted.
+    picker: Option<chat::Picker>,
+    recent_emojis: Vec<String>,
+    pasted: u32,
+    previews: HashMap<[u8; 8], PathBuf>,
+    dismissed: HashSet<[u8; 8]>,
+    /// A newer release, once checked, and whether it is being installed.
+    update: Option<String>,
+    updating: bool,
     /// The sidebar: the call's players and the settings (shown or not: setting saved).
     side_panel: Panel,
     /// Light, dark or as the system (setting saved).
@@ -211,6 +231,18 @@ impl Sight {
             chat_scroll: ScrollHandle::new(),
             chat_panel: Panel::new(saved.get(13).is_none_or(|s| s != "0"), CHAT_W),
             chat_seen: 0,
+            chat_version: 0,
+            replying: None,
+            picking: None,
+            picker: None,
+            // Saved newest first: used again oldest first, they come back in the same order.
+            recent_emojis: (saved.get(16).map(String::as_str).unwrap_or("").split_whitespace().rev())
+                .fold(sight::REACTIONS.map(String::from).to_vec(), |r, e| sight::used_emoji(&r, e)),
+            pasted: 0,
+            previews: HashMap::new(),
+            dismissed: HashSet::new(),
+            update: None,
+            updating: false,
             side_panel: Panel::new(saved.get(15).is_none_or(|s| s != "0"), SIDEBAR_W),
             theme: match saved.get(14).map(String::as_str) {
                 Some("1") => Theme::Light,
@@ -224,7 +256,68 @@ impl Sight {
             _tick: tick,
         };
         app.refresh_devices();
+        update::clean();
+        let _ = std::fs::remove_dir_all(chat::preview_dir());
+        cx.spawn(async move |this, cx| {
+            let found = cx.background_executor().spawn(async { update::check() }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.update = found;
+                cx.notify();
+            });
+        })
+        .detach();
         app
+    }
+
+    /// Downloads the new version while the call goes on, then hangs up and starts it.
+    fn install_update(&mut self, cx: &mut Context<Self>) {
+        let Some(tag) = self.update.clone().filter(|_| !self.updating) else { return };
+        self.updating = true;
+        cx.spawn(async move |this, cx| {
+            let staged = cx.background_executor().spawn(async move { update::prepare(&tag) }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.updating = false;
+                // The others hear us leave, then the new version starts.
+                let failed = staged.and_then(|s| {
+                    this.hang_up();
+                    update::swap(s)
+                });
+                if let Err(e) = failed {
+                    this.status = (format!("Mise à jour impossible : {e}"), HANGUP);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// In the sidebar while a newer version is out.
+    fn update_view(&self, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let tag = self.update.as_ref()?;
+        let label = if self.updating { "Installation…" } else { "Installer" };
+        Some(
+            div()
+                .mt_4()
+                .p_3()
+                .flex()
+                .items_center()
+                .gap_2()
+                .rounded(px(RADIUS))
+                .bg(rgb(SURFACE))
+                .border_1()
+                .border_color(rgb(VOICE))
+                .child(
+                    div()
+                        .flex_1()
+                        .text_sm()
+                        .child(format!("Version {tag} disponible"))
+                        .child(div().text_xs().text_color(rgb(MUTED)).child("Téléchargée pendant l'appel, puis sight redémarre.")),
+                )
+                .child(
+                    small_button("update", label)
+                        .on_click(cx.listener(|this, _, _, cx| this.install_update(cx))),
+                ),
+        )
     }
 
     fn tick(&mut self, cx: &mut Context<Self>) {
@@ -239,14 +332,14 @@ impl Sight {
             );
         } else {
             self.level = level_pos(s.take_level()).max(self.level * 0.85); // jumps up, falls back smoothly
-            let new = s.chat(self.chat.len());
-            if !new.is_empty() {
-                self.chat.extend(new);
-                self.chat_scroll.scroll_to_bottom();
-                if self.chat_panel.open {
-                    self.chat_seen = self.chat.len();
-                }
+            let version = s.chat_version();
+            if version != self.chat_version {
+                self.chat_version = version;
+                let s = self.session.take().unwrap();
+                self.chat_changed(&s);
+                self.session = Some(s);
             }
+            let Some(s) = &mut self.session else { return };
             let switched = [true, false].map(|input| s.recover(input).map(|d| (input, d)));
             for (input, dev) in switched.into_iter().flatten() {
                 self.recovered(input, dev);
@@ -328,6 +421,7 @@ impl Sight {
             (self.chat_panel.open as u8).to_string(),
             (self.theme as u8).to_string(),
             (self.side_panel.open as u8).to_string(),
+            self.recent_emojis.join(" "),
         ]);
     }
 
@@ -355,127 +449,6 @@ impl Sight {
                 .extend(text.chars().filter(|c| !c.is_control()).take(room));
         }
         self.save();
-    }
-
-    /// The chat field, typed like the name field. Enter sends, Ctrl/Cmd+V pastes.
-    fn type_chat(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
-        let k = &ev.keystroke;
-        let text = match k.key.as_str() {
-            "backspace" => {
-                self.draft.pop();
-                return;
-            }
-            "enter" => {
-                if let Some(s) = &self.session {
-                    s.send_chat(&self.draft);
-                }
-                self.draft.clear();
-                return;
-            }
-            "v" if k.modifiers.control || k.modifiers.platform => {
-                (cx.read_from_clipboard()).and_then(|c| c.text()).unwrap_or_default()
-            }
-            _ if k.modifiers.control || k.modifiers.platform => return,
-            _ => typed(k).unwrap_or_default().to_string(),
-        };
-        for c in text.chars().filter(|c| !c.is_control()) {
-            if self.draft.len() + c.len_utf8() > CHAT_TEXT {
-                break;
-            }
-            self.draft.push(c);
-        }
-    }
-
-    /// Beside the call: the messages, oldest first, and the field to write one.
-    fn chat_view(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let editing = self.draft_focus.is_focused(window);
-        // shortcut: the last 200 lines only (the server keeps up to 2000, all rebuilt at every
-        // frame otherwise); a virtual list (gpui::list) if older ones must be scrolled back to.
-        let lines = self.chat[self.chat.len().saturating_sub(200)..].iter().map(|l| {
-            let who = match (l.name.as_str(), l.me) {
-                ("", _) => None,
-                (_, true) => Some(div().text_color(rgb(VOICE)).child("Toi")),
-                (name, false) => Some(div().text_color(rgb(MUTED)).child(name.to_string())),
-            };
-            div()
-                .flex()
-                .flex_col()
-                .text_sm()
-                .when_some(who, |d, who| d.child(who.text_xs().font_weight(FontWeight::SEMIBOLD)))
-                .child(
-                    div()
-                        .text_color(rgb(if l.name.is_empty() { HANGUP } else { TEXT }))
-                        .child(l.text.clone()),
-                )
-        });
-        div()
-            .w(px(CHAT_W))
-            .flex_none()
-            .h_full()
-            .flex()
-            .flex_col()
-            .bg(rgb(SIDEBAR))
-            .border_l_1()
-            .border_color(rgb(LINE))
-            .child(
-                div()
-                    .px_4()
-                    .pt_4()
-                    .pb_2()
-                    .text_sm()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child("Chat de l'appel"),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .relative()
-                    .child(
-                        div()
-                            .id("chat")
-                            .size_full()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.chat_scroll)
-                            .px_4()
-                            .flex()
-                            .flex_col()
-                            .gap_3()
-                            .when(self.chat.is_empty(), |d| {
-                                d.child(div().text_sm().text_color(rgb(IDLE)).child(
-                                    "Les messages restent tant que quelqu'un est dans l'appel.",
-                                ))
-                            })
-                            .children(lines),
-                    )
-                    .children(scrollbar(&self.chat_scroll)),
-            )
-            .child(
-                div()
-                    .id("draft")
-                    .track_focus(&self.draft_focus)
-                    .m_3()
-                    .min_h(px(40.))
-                    .px_3()
-                    .py_2()
-                    .rounded(px(RADIUS))
-                    .bg(rgb(SURFACE))
-                    .border_1()
-                    .border_color(rgb(if editing { VOICE } else { SURFACE }))
-                    .cursor_text()
-                    .text_sm()
-                    .text_color(rgb(if self.draft.is_empty() && !editing { IDLE } else { TEXT }))
-                    .child(match (self.draft.as_str(), editing) {
-                        (d, true) => format!("{d}|"),
-                        ("", false) => "Écrire un message…".to_string(),
-                        (d, false) => d.to_string(),
-                    })
-                    .on_click(cx.listener(|this, _, window, _| window.focus(&this.draft_focus)))
-                    .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
-                        this.type_chat(ev, cx);
-                        cx.notify();
-                    })),
-            )
     }
 
     /// Starts or stops our camera.
@@ -780,6 +753,11 @@ impl Sight {
         self.session = None;
         self.chat.clear(); // kept only during the call
         self.chat_seen = 0;
+        self.chat_version = 0;
+        (self.replying, self.picking, self.picker) = (None, None, None);
+        self.previews.clear();
+        self.dismissed.clear();
+        let _ = std::fs::remove_dir_all(chat::preview_dir());
         self.draft.clear();
         self.level = 0.0;
         self.status = (String::new(), MUTED);
@@ -1077,14 +1055,10 @@ impl Sight {
                     .rounded(px(RADIUS))
                     .hover(|d| d.bg(rgb(SURFACE)))
                     .child(div().flex_1().min_w(px(0.)).child(person_row(p, 32.)))
-                    .child(
-                        // Ping, direct or through the server, voice lost: red when it hurts.
-                        div()
-                            .flex_none()
-                            .text_xs()
-                            .text_color(rgb(if p.poor() { HANGUP } else { MUTED }))
-                            .child(p.quality()),
-                    )
+                    .when_some(p.ping, |d, ms| {
+                        d.child(div().flex_none().text_xs().text_color(rgb(MUTED)).child(format!("{ms} ms")))
+                    })
+                    .child(signal(("signal", i), p))
                     .when(!p.me && !p.name.is_empty(), |d| {
                         d.child(volume_control(i, p, cx))
                     })
@@ -1209,9 +1183,10 @@ impl Sight {
     /// pointing where the chat will go. A tooltip names it (no label under it).
     fn chat_toggle(&self, cx: &mut Context<Self>) -> impl IntoElement {
         // The others' messages: ours, or a note from sight, are not news.
-        let unread = (self.chat[self.chat_seen..].iter())
-            .filter(|l| !l.me && !l.name.is_empty())
-            .count();
+        let news = || (self.chat[self.chat_seen.min(self.chat.len())..].iter()).filter(|l| !l.me && !l.name.is_empty());
+        let unread = news().count();
+        // Named in one of them: "@", in red.
+        let mentioned = news().any(|l| l.mention);
         let open = self.chat_panel.open;
         let (name, tip) = match open {
             true => ("panel-right-close", "Masquer le chat"),
@@ -1220,7 +1195,7 @@ impl Sight {
         let edge = div().absolute().right(px(STAGE_PAD)).top_0().bottom_0().flex().items_center();
         edge.child(
             panel_button("chat-toggle", name, tip)
-                .when(!open && unread > 0, |d| d.child(badge(unread)))
+                .when(!open && unread > 0, |d| d.child(badge(unread, mentioned)))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.chat_panel.toggle();
                     this.chat_seen = this.chat.len();
@@ -1463,7 +1438,13 @@ impl gpui::AssetSource for Assets {
             "chevron-up",
             "check",
             "video",
-            "screen-share"
+            "screen-share",
+            "paperclip",
+            "reply",
+            "smile-plus",
+            "download",
+            "x",
+            "file"
         );
         Ok(Some(Cow::Borrowed(svg)))
     }
@@ -1592,7 +1573,7 @@ fn panel_button(
         .hover(|s| s.bg(rgb(SURFACE)))
         .active(|s| s.opacity(0.8))
         .child(icon(icon_name, 22., MUTED))
-        .tooltip(move |_, cx| cx.new(|_| Tip(tip)).into())
+        .tooltip(move |_, cx| cx.new(|_| Tip(tip.into())).into())
 }
 
 /// A critically damped spring of PANEL_RESPONSE: its distance to the target and its speed
@@ -1622,7 +1603,7 @@ fn spring_settles_without_overshoot_and_keeps_its_speed() {
 }
 
 /// A tooltip: one line of text.
-struct Tip(&'static str);
+struct Tip(SharedString);
 
 impl Render for Tip {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
@@ -1635,12 +1616,12 @@ impl Render for Tip {
             .border_color(rgb(LINE))
             .text_xs()
             .text_color(rgb(TEXT))
-            .child(self.0)
+            .child(self.0.clone())
     }
 }
 
 /// Unread messages, over the chat's button while the chat is hidden.
-fn badge(count: usize) -> gpui::Div {
+fn badge(count: usize, mentioned: bool) -> gpui::Div {
     div()
         .absolute()
         .top(px(-6.))
@@ -1652,11 +1633,15 @@ fn badge(count: usize) -> gpui::Div {
         .flex()
         .items_center()
         .justify_center()
-        .bg(rgb(VOICE))
+        .bg(rgb(if mentioned { HANGUP } else { VOICE }))
         .text_color(rgb(BG))
         .text_xs()
         .font_weight(FontWeight::BOLD)
-        .child(if count > 99 { "99+".to_string() } else { count.to_string() })
+        .child(match count {
+            _ if mentioned => "@".to_string(),
+            100.. => "99+".to_string(),
+            n => n.to_string(),
+        })
 }
 
 /// A round call button with its label below. `bg`: red while its thing is off (and for hanging
@@ -1850,6 +1835,34 @@ fn stepper(
 }
 
 /// One player: initial (ringed while talking), name, red icons when muted or deaf.
+/// A connection as signal bars: 3 green, 2 orange, 1 red, grey while it is measured. Its
+/// details (ping, direct or through the server, voice lost) on hover.
+fn signal(id: impl Into<gpui::ElementId>, p: &Person) -> gpui::Stateful<gpui::Div> {
+    let bars = p.bars();
+    let color = match bars {
+        Some(3) => VOICE,
+        Some(2) => WARN,
+        Some(_) => HANGUP,
+        None => IDLE,
+    };
+    let tip = SharedString::from(match p.quality() {
+        q if q.is_empty() => "Connexion : mesure en cours".to_string(),
+        q => q,
+    });
+    div()
+        .id(id)
+        .flex_none()
+        .h(px(12.))
+        .flex()
+        .items_end()
+        .gap(px(2.))
+        .children((1..=3u8).map(|b| {
+            let lit = bars.is_some_and(|n| b <= n);
+            div().w(px(3.)).h(px(4. * b as f32)).rounded(px(1.)).bg(rgb(if lit { color } else { LINE }))
+        }))
+        .tooltip(move |_, cx| cx.new(|_| Tip(tip.clone())).into())
+}
+
 fn person_row(p: &Person, size: f32) -> impl IntoElement {
     let name = if p.name.is_empty() { "…" } else { &p.name };
     div()
@@ -1908,6 +1921,7 @@ impl Render for Sight {
             .flex()
             .flex_col()
             .child(self.header())
+            .children(self.update_view(cx))
             .when_some(self.session.as_ref(), |d, s| d.child(self.people_view(s, cx)))
             .child(self.settings_view(cx));
         let main = match (&self.session, &self.stage) {

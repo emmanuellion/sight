@@ -289,6 +289,9 @@ impl Render for Stage {
                         .bg(rgba(BG << 8 | 0xCC))
                         .text_xs()
                         .child(div().truncate().child(t.label.clone()))
+                        .when_some(t.person.as_ref().filter(|p| !p.me), |d, p| {
+                            d.child(super::signal(("tile-signal", i), p))
+                        })
                         .when(muted, |d| d.child(icon("mic-off", 12., HANGUP)))
                         .when(deaf, |d| d.child(icon("headphones-off", 12., HANGUP))),
                 )

@@ -11,6 +11,7 @@ import android.app.NotificationManager;
 import android.app.PendingIntent;
 import android.content.ClipData;
 import android.content.ClipboardManager;
+import android.content.ActivityNotFoundException;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.PackageManager;
@@ -19,6 +20,8 @@ import android.content.res.Configuration;
 import android.graphics.PixelFormat;
 import android.graphics.Rect;
 import android.graphics.Typeface;
+import android.graphics.BitmapFactory;
+import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.InsetDrawable;
 import android.media.AudioDeviceCallback;
 import android.media.AudioDeviceInfo;
@@ -28,11 +31,20 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.ParcelFileDescriptor;
+import android.provider.DocumentsContract;
+import android.provider.OpenableColumns;
 import android.provider.Settings;
+import android.database.Cursor;
+import android.text.Editable;
+import android.text.TextWatcher;
+import android.webkit.MimeTypeMap;
 import android.text.SpannableStringBuilder;
 import android.text.TextUtils;
 import android.text.method.TransformationMethod;
 import android.text.style.ForegroundColorSpan;
+import android.text.style.StyleSpan;
+import android.util.LruCache;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
@@ -50,6 +62,9 @@ import android.widget.CompoundButton;
 import android.widget.EditText;
 import android.widget.ImageButton;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
+import android.widget.PopupWindow;
+import android.widget.ProgressBar;
 import android.widget.RadioGroup;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
@@ -59,10 +74,20 @@ import android.widget.TextView;
 import android.widget.Toast;
 import android.graphics.Bitmap;
 import android.media.projection.MediaProjectionManager;
-import java.nio.ByteBuffer;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.Map;
 import java.util.List;
 
@@ -92,7 +117,7 @@ public class MainActivity extends Activity {
     private android.window.OnBackInvokedCallback backCloses;
     /** Camera and screen sharing on, as the buttons show. */
     private boolean cameraShown, screenShown;
-    private static final int ASK_CAMERA = 2, ASK_SCREEN = 3;
+    private static final int ASK_CAMERA = 2, ASK_SCREEN = 3, PICK_FILES = 4, SAVE_FILE = 5, SAVE_IMAGE = 6;
 
     /** One video of the grid: its picture as a Bitmap, refreshed when its version changes. */
     private static final class Tile {
@@ -101,6 +126,9 @@ public class MainActivity extends Activity {
         String label;
         Bitmap bitmap;
         long version;
+        /** The sender's connection, on the label; null on ours. */
+        SignalBars bars;
+        String name;
     }
     private TextView muteLabel, deafenLabel, summary, stateText;
     /** Before the call (invite, name, join) and during it (players, call buttons). */
@@ -121,17 +149,85 @@ public class MainActivity extends Activity {
     private boolean phoneCall, mutedBefore, deafenedBefore;
     /** We put the phone in call mode ourselves (see route()): not someone else's call. */
     private boolean ourCallMode;
+    /** Polls in a row our mic gave pure zeros; it is silenced for another app (checkPhoneCall). */
+    private int silentPolls;
+    private boolean silenced;
     /** Volumes set, in %, by player name (saved as "volumes"): set again at every call. */
     private final Map<String, Integer> volumes = new HashMap<>();
     /** Sight.versionWarning() as last shown. */
     private String shownWarning = "";
-    /** The call's chat: its messages as shown (how many), the field to write one. */
+    /**
+     * The call's chat: its lines as drawn (Sight.chat fields, one child of `chat` each after
+     * chatEmpty), at which chatVersion, whether its history was all in then; the field to write one.
+     */
     private LinearLayout chat;
-    private int chatShown;
+    private List<String[]> chatLines = new ArrayList<>();
+    private long chatVersion = -1;
+    private boolean chatSynced;
     private EditText chatText;
-    /** The others' messages come while the chat was closed (its badge), the author of the last one. */
+    /** The others' messages come while the chat was closed (its badge); one of them names us. */
     private int chatUnread;
-    private String chatLast = "";
+    private boolean chatMention;
+    /** The message answered by the next one sent (its index), -1 for none; its banner. */
+    private int replyTo = -1;
+    private View replyBar;
+    private TextView replyText;
+    /** Names matching the "@…" being typed. */
+    private HorizontalScrollView mentionBar;
+    private LinearLayout mentionList;
+    /** The reactions offered first until others are used (sight::REACTIONS). */
+    private static final String[] EMOJIS = {"👍", "❤️", "😂", "😮", "😢", "🎉"};
+    /** Sight.emojis() read once: each emoji, its words to search (searchable, " " before each), where groups start. */
+    private static List<String> emojiList, emojiWords, groupNames;
+    private static List<Integer> groupStarts;
+    private static final java.util.regex.Pattern MARKS = java.util.regex.Pattern.compile("\\p{M}+");
+    /** Sight.transfers() as last read, by file id; one still going (polled until none). */
+    private String shownTransfers = "";
+    private final Map<String, String[]> transfers = new HashMap<>();
+    private boolean transferring;
+    /** Our files being sent, a row each above the field; the failed ones crossed out. */
+    private LinearLayout uploads;
+    private final Map<String, View> uploadRows = new HashMap<>();
+    private final Set<String> dismissed = new HashSet<>();
+    /** By file id: where the player saved it, the Uri of ours (picked), the others' images fetched to show. */
+    private final Map<String, Uri> saved = new HashMap<>(), picked = new HashMap<>();
+    private final Map<String, File> previews = new HashMap<>();
+    /** Thumbnails by file id, and those being decoded (off the UI thread, in `decoder`). */
+    private final LruCache<String, Bitmap> thumbs = new LruCache<String, Bitmap>((int) (Runtime.getRuntime().maxMemory() / 8)) {
+        @Override
+        protected int sizeOf(String id, Bitmap b) {
+            return b.getByteCount();
+        }
+    };
+    private final Set<String> decoding = new HashSet<>();
+    private final ExecutorService work = Executors.newSingleThreadExecutor();
+    /** Images decoded and copied apart from `work`: a slow cloud file being sent must not hold them up. */
+    private final ExecutorService decoder = Executors.newSingleThreadExecutor();
+    /** The file cards drawn in the chat, by id: brought up to date as transfers move. */
+    private final Map<String, FileCard> cards = new HashMap<>();
+    /** The file a "save as" (CREATE_DOCUMENT) is for. */
+    private String savingId;
+    /** An image of the chat full screen, its file id. */
+    private View imageFull;
+    private ImageView imageFullImage;
+    private String imageId, imageName;
+    private android.window.OnBackInvokedCallback backClosesImage;
+    /** Others' images up to this size are fetched on their own to show them (as on the desktop app). */
+    private static final long PREVIEW_MAX = 25L << 20;
+    /** Only the newest of them: a long chat full of photos would start as many downloads. */
+    private static final int PREVIEW_NEWEST = 10;
+    private Set<String> autoPreview = new HashSet<>();
+
+    /** A file in a chat bubble: thumbnail (images), name, size, state, what can be done. */
+    private static final class FileCard {
+        String id, name;
+        long size;
+        boolean me;
+        ImageView thumb;
+        TextView detail, action;
+        ImageButton cancel;
+        ProgressBar progress;
+    }
     private View chatEmpty;
     private android.widget.ScrollView chatScroll;
     private ImageButton chatToggle;
@@ -145,7 +241,7 @@ public class MainActivity extends Activity {
     /** Back closes the open sheet (Android 13+, as backCloses for the full screen video). */
     private android.window.OnBackInvokedCallback backClosesSheet;
     /** Coming in decelerates, leaving accelerates and is shorter. */
-    private static final PathInterpolator EASE_OUT = new PathInterpolator(0.22f, 1f, 0.36f, 1f);
+    static final PathInterpolator EASE_OUT = new PathInterpolator(0.22f, 1f, 0.36f, 1f);
     private static final PathInterpolator EASE_IN = new PathInterpolator(0.55f, 0f, 1f, 0.45f);
     private final Handler ui = new Handler(Looper.getMainLooper());
 
@@ -161,34 +257,29 @@ public class MainActivity extends Activity {
                 hangUp();
                 return;
             }
-            checkPhoneCall();
+            float level = Sight.level(); // taken: read once per poll
+            checkPhoneCall(level);
             showOff(Sight.muted(), Sight.deafened());
             String now = Sight.people();
             if (!now.equals(shownPeople)) {
                 shownPeople = now;
                 showPeople(people, now, false);
                 if (overlay != null) showPeople(overlay, now, true);
+                showTileBars();
             }
             syncOverlay();
             showSending();
-            showVideos(Sight.videos());
+            if (inFront) showVideos(Sight.videos()); // not seen: not copied (onResume's next poll catches up)
             String problem = CallService.takeProblem();
             if (problem != null) setStatus(problem, R.color.hangup);
-            String said = Sight.chat(chatShown);
-            if (!said.isEmpty()) {
-                List<String> theirs = new ArrayList<>();
-                for (String line : said.split("\n")) {
-                    showChat(line);
-                    // The others' messages only: not ours, not sight's notes ("" as name).
-                    int tab = line.indexOf('\t');
-                    if (tab > 1 && line.charAt(0) != '1') theirs.add(line.substring(1, tab) + " : " + line.substring(tab + 1));
-                }
-                notifyChat(theirs);
-                if (sheet != chatSheet) chatUnread += theirs.size(); // ours, or sight's notes, are not news
-                // The newest at the bottom, in view (scrollTo: the field being typed in keeps the focus).
-                chatScroll.post(() -> chatScroll.scrollTo(0, chat.getHeight()));
-                showChatButton();
+            // Synced first: a line read after it turned true is not taken for history.
+            boolean synced = Sight.chatSynced();
+            long version = Sight.chatVersion();
+            if (version != chatVersion || synced != chatSynced) { // an older server: synced turns true on its own
+                chatVersion = version;
+                showChat(synced, Sight.chat(0));
             }
+            if (sheet == chatSheet || transferring) showTransfers(Sight.transfers());
             String warning = Sight.versionWarning();
             if (!warning.equals(shownWarning)) {
                 shownWarning = warning;
@@ -197,7 +288,7 @@ public class MainActivity extends Activity {
             recovered(true);
             recovered(false);
             boolean talking = Sight.talking();
-            meter.show(Sight.level(), threshold(), talking);
+            meter.show(level, threshold(), talking);
             setIfChanged(state, muted ? "✕ micro coupé" : talking ? "● voix envoyée" : "○ silence");
             state.setTextColor(getColor(muted ? R.color.hangup : talking ? R.color.voice : R.color.muted));
             // The server's count: someone unexpected shows up there.
@@ -237,8 +328,8 @@ public class MainActivity extends Activity {
     }
 
     @Override
-    protected void onCreate(Bundle saved) {
-        super.onCreate(saved);
+    protected void onCreate(Bundle savedState) {
+        super.onCreate(savedState);
         setContentView(R.layout.main);
         Sight.init(getApplicationContext());
         // First: the switches below read their saved state from it.
@@ -381,6 +472,39 @@ public class MainActivity extends Activity {
         chatScroll = findViewById(R.id.chat_scroll);
         chatToggle = findViewById(R.id.chat_toggle);
         chatBadge = findViewById(R.id.chat_badge);
+        replyBar = findViewById(R.id.chat_reply);
+        replyText = findViewById(R.id.chat_reply_text);
+        mentionBar = findViewById(R.id.chat_mentions);
+        mentionList = findViewById(R.id.chat_mention_list);
+        uploads = findViewById(R.id.chat_uploads);
+        imageFull = findViewById(R.id.image_full);
+        imageFullImage = findViewById(R.id.image_full_image);
+        imageFull.setOnClickListener(v -> closeImage());
+        findViewById(R.id.image_full_close).setOnClickListener(v -> closeImage());
+        findViewById(R.id.image_full_save).setOnClickListener(v -> askSave(imageId, imageName, SAVE_IMAGE));
+        findViewById(R.id.chat_reply_cancel).setOnClickListener(v -> reply(null));
+        findViewById(R.id.chat_attach).setOnClickListener(v -> {
+            if (!connected) return;
+            startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                    .setType("*/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true), PICK_FILES);
+        });
+        chatText.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence t, int start, int count, int after) {}
+
+            @Override
+            public void onTextChanged(CharSequence t, int start, int before, int count) {}
+
+            @Override
+            public void afterTextChanged(Editable e) {
+                showMentions();
+            }
+        });
+        deletePreviews(); // left by a call the app did not live to hang up
+        // The keyboard, a reply banner, names or uploads take room from the messages: the bottom stays put.
+        chatScroll.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            if (b - t < ob - ot) chatScroll.scrollBy(0, (ob - ot) - (b - t));
+        });
         Button update = findViewById(R.id.update);
         Updater.check(Sight.version(), (tag, apk) -> {
             update.setText("Mettre à jour (" + tag + ")");
@@ -396,6 +520,11 @@ public class MainActivity extends Activity {
             });
         });
         chatToggle.setOnClickListener(v -> openSheet(chatSheet));
+        for (View s : new View[] {chatSheet, settingsSheet}) {
+            ((Sheet) s).scrim = scrim;
+            ((Sheet) s).close = this::closeSheet;
+        }
+        if (Build.VERSION.SDK_INT >= 31) receiveContent();
         findViewById(R.id.settings).setOnClickListener(v -> openSheet(settingsSheet));
         findViewById(R.id.chat_close).setOnClickListener(v -> closeSheet());
         findViewById(R.id.settings_close).setOnClickListener(v -> closeSheet());
@@ -543,6 +672,20 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onActivityResult(int code, int result, Intent data) {
+        Uri uri = data == null ? null : data.getData();
+        if (code == PICK_FILES) {
+            if (result == RESULT_OK && data != null && connected) sendFiles(data);
+            return;
+        }
+        if (code == SAVE_FILE || code == SAVE_IMAGE) {
+            if (result != RESULT_OK || uri == null || savingId == null || !connected) return;
+            if (code == SAVE_IMAGE) copyImage(savingId, uri);
+            else {
+                saved.put(savingId, uri);
+                fetchInto(savingId, uri);
+            }
+            return;
+        }
         if (code != ASK_SCREEN || result != RESULT_OK || data == null || !connected) return;
         int size = shareSize.getCheckedRadioButtonId();
         int fps = shareFps.getCheckedRadioButtonId() == R.id.fps_15 ? 15 : shareFps.getCheckedRadioButtonId() == R.id.fps_60 ? 60 : 30;
@@ -555,7 +698,8 @@ public class MainActivity extends Activity {
     @Override
     @SuppressWarnings("deprecation") // Android 12 and older; 13+ uses backCloses
     public void onBackPressed() {
-        if (sheet != null) closeSheet();
+        if (imageId != null) closeImage();
+        else if (sheet != null) closeSheet();
         else if (fullKey != null) closeFull();
         else super.onBackPressed();
     }
@@ -634,11 +778,21 @@ public class MainActivity extends Activity {
                 label.setText(t.label);
                 label.setTextColor(getColor(R.color.text));
                 label.setTextSize(12);
-                label.setBackgroundResource(R.drawable.overlay_panel);
-                label.setPadding(dp(8), dp(2), dp(8), dp(2));
+                LinearLayout panel = new LinearLayout(this);
+                panel.setGravity(Gravity.CENTER_VERTICAL);
+                panel.setBackgroundResource(R.drawable.overlay_panel);
+                panel.setPadding(dp(8), dp(2), dp(8), dp(2));
+                panel.addView(label);
+                if (!me) {
+                    t.name = f[5];
+                    t.bars = new SignalBars(this);
+                    LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(dp(12), dp(10));
+                    bp.setMarginStart(dp(6));
+                    panel.addView(t.bars, bp);
+                }
                 FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.START);
                 lp.setMargins(dp(6), 0, 0, dp(6));
-                box.addView(label, lp);
+                box.addView(panel, lp);
                 box.setContentDescription(t.label);
                 if (me && cam) {
                     // Our camera: flip it between the selfie one and the back one.
@@ -671,6 +825,21 @@ public class MainActivity extends Activity {
             if (row.getChildCount() > 0) tp.setMarginStart(dp(8));
             row.addView(t.root, tp);
             tiles.put(e.getKey(), t);
+        }
+        showTileBars();
+    }
+
+    /** The others' tiles show their connection's bars, from Sight.people (hidden if not found). */
+    private void showTileBars() {
+        for (Tile t : tiles.values()) {
+            if (t.bars == null) continue;
+            int bars = -1;
+            for (String l : shownPeople.split("\n")) {
+                int tab = l.indexOf('\t');
+                if (tab > 5 && l.substring(tab + 1).equals(t.name)) bars = l.charAt(5) - '0';
+            }
+            t.bars.setVisibility(bars < 0 ? View.GONE : View.VISIBLE);
+            t.bars.set(Math.max(bars, 0));
         }
     }
 
@@ -790,8 +959,10 @@ public class MainActivity extends Activity {
     private void sendChat() {
         String text = chatText.getText().toString().trim();
         if (text.isEmpty() || !connected) return;
-        Sight.sendChat(text);
+        if (replyTo >= 0) Sight.sendReply(replyTo, text);
+        else Sight.sendChat(text);
         chatText.setText("");
+        reply(null);
     }
 
     /**
@@ -815,9 +986,10 @@ public class MainActivity extends Activity {
             backClosesSheet = this::closeSheet;
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, backClosesSheet);
         }
+        ((Sheet) s).open = true;
         if (s == chatSheet) {
             showChatButton();
-            chatScroll.post(() -> chatScroll.scrollTo(0, chat.getHeight()));
+            scrollDown();
         }
     }
 
@@ -826,6 +998,7 @@ public class MainActivity extends Activity {
         View s = sheet;
         if (s == null) return;
         sheet = null;
+        ((Sheet) s).open = false;
         getSystemService(InputMethodManager.class).hideSoftInputFromWindow(s.getWindowToken(), 0);
         s.animate().translationY(s.getHeight()).setDuration(220).setInterpolator(EASE_IN)
                 .withEndAction(() -> s.setVisibility(View.INVISIBLE)).start();
@@ -838,16 +1011,24 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * The chat's button: a green badge counts the messages that came while the chat was closed.
+     * The chat's button: a green badge counts the messages that came while the chat was closed
+     * (a red "@" when one is for us).
      * It pops in (a short overshoot) when the first one comes.
      */
     private void showChatButton() {
-        if (sheet == chatSheet) chatUnread = 0;
+        if (sheet == chatSheet) {
+            chatUnread = 0;
+            chatMention = false;
+        }
         int unread = chatUnread;
         boolean was = chatBadge.getVisibility() == View.VISIBLE;
-        chatBadge.setText(unread > 99 ? "99+" : String.valueOf(unread));
+        // Named (or answered): a red "@" rather than the count.
+        chatBadge.setText(chatMention ? "@" : unread > 99 ? "99+" : String.valueOf(unread));
+        chatBadge.setBackgroundTintList(ColorStateList.valueOf(getColor(chatMention ? R.color.hangup : R.color.voice)));
+        chatBadge.setTextColor(getColor(chatMention ? R.color.text : R.color.bg));
         chatBadge.setVisibility(unread > 0 ? View.VISIBLE : View.GONE);
-        chatToggle.setContentDescription(unread > 0 ? "Ouvrir le chat, " + unread + " message(s) non lu(s)" : "Ouvrir le chat");
+        chatToggle.setContentDescription(unread == 0 ? "Ouvrir le chat"
+                : "Ouvrir le chat, " + unread + " message(s) non lu(s)" + (chatMention ? ", dont un pour toi" : ""));
         if (unread > 0 && !was) {
             chatBadge.setScaleX(0);
             chatBadge.setScaleY(0);
@@ -888,63 +1069,1086 @@ public class MainActivity extends Activity {
     }
 
     /**
-     * One line of Sight.chat(): '1' if ours, the name ("" for a note from sight), a tab, the text.
-     * A bubble: ours green on the right, the others' grey on the left under their name (once
-     * for messages in a row); a note from sight centered in red.
+     * Sight.chat(0), all of it: the new lines appended, an older one drawn again when it changed
+     * (a reaction). Lines are never removed during a call: those past the ones drawn before are
+     * news, unless they are the history sent as we joined (before `synced`).
      */
-    private void showChat(String line) {
-        chatShown++;
-        chatEmpty.setVisibility(View.GONE);
-        int tab = line.indexOf('\t');
-        if (tab < 1) return;
-        boolean me = line.charAt(0) == '1';
-        String who = line.substring(1, tab), text = line.substring(tab + 1);
-        String author = me ? "\u0001" : who; // ours never mixed with someone named like us
-        boolean sameAuthor = author.equals(chatLast);
-        chatLast = author;
-        TextView bubble = new TextView(this);
-        bubble.setText(text);
-        bubble.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
-        bubble.setTextIsSelectable(true);
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        if (who.isEmpty()) {
-            bubble.setTextColor(getColor(R.color.hangup));
-            bubble.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
-            bubble.setGravity(Gravity.CENTER);
-            lp.width = LinearLayout.LayoutParams.MATCH_PARENT;
-            lp.topMargin = dp(10);
-            chat.addView(bubble, lp);
-            return;
+    private void showChat(boolean synced, String all) {
+        List<String[]> lines = new ArrayList<>();
+        if (!all.isEmpty()) {
+            for (String l : all.split("\n")) {
+                String[] f = l.split("\t", -1);
+                if (f.length >= 8) lines.add(f);
+            }
         }
+        // Synced since the last draw too: the lines that came before it turned true are history.
+        boolean history = !synced || !chatSynced;
+        List<String> theirs = new ArrayList<>();
+        for (String[] f : lines.subList(Math.min(chatLines.size(), lines.size()), lines.size())) {
+            if (history || f[0].equals("1") || f[1].isEmpty()) continue; // ours, or sight's notes, are not news
+            theirs.add(notice(f, lines));
+            if (sheet != chatSheet) {
+                chatUnread++;
+                chatMention |= f[4].equals("1");
+            }
+        }
+        boolean news = lines.size() > chatLines.size(), bottom = !chatScroll.canScrollVertically(1);
+        // History comes in batches, each one's images the newest so far: none fetched before it is all in.
+        autoPreview = new HashSet<>();
+        for (int i = lines.size() - 1; synced && i >= 0 && autoPreview.size() < PREVIEW_NEWEST; i--) {
+            String[] f = lines.get(i), file = f[6].split("\u001f", 3);
+            if (!f[0].equals("1") && file.length == 3 && image(file[2]) && Long.parseLong(file[1]) <= PREVIEW_MAX) autoPreview.add(file[0]);
+        }
+        if (lines.size() < chatLines.size()) { // never during a call; drawn again then
+            chat.removeViews(1, chat.getChildCount() - 1); // chatEmpty stays
+            cards.clear();
+            chatLines = new ArrayList<>();
+        }
+        for (int i = 0; i < lines.size(); i++) {
+            boolean drawn = i < chatLines.size();
+            if (drawn && Arrays.equals(chatLines.get(i), lines.get(i))) continue;
+            if (drawn) chat.removeViewAt(i + 1); // its file card, if any, is replaced in `cards` by the new one
+            chat.addView(message(lines.get(i), i == 0 ? "" : author(lines.get(i - 1))), i + 1,
+                    new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        }
+        chatLines = lines;
+        chatEmpty.setVisibility(lines.isEmpty() ? View.VISIBLE : View.GONE);
+        if (synced && !chatSynced) fetchNewest();
+        chatSynced = synced;
+        notifyChat(theirs);
+        if (news || bottom) scrollDown();
+        showChatButton();
+    }
+
+    /** The newest message in view (scrollTo: the field being typed in keeps the focus). */
+    private void scrollDown() {
+        chatScroll.post(() -> chatScroll.scrollTo(0, chat.getHeight()));
+    }
+
+    /** The history in: the newest images drawn so far fetched to show them (fileCard held them back). */
+    private void fetchNewest() {
+        for (String id : autoPreview) {
+            FileCard c = cards.get(id);
+            if (c == null || previews.containsKey(id)) continue;
+            preview(id, c.name);
+            refreshCard(c);
+        }
+    }
+
+    /** Who wrote line f, as messages in a row are grouped: ours never mixed with someone named like us. */
+    private static String author(String[] f) {
+        return f[1].isEmpty() ? "" : f[0].equals("1") ? "\u0001" : f[1];
+    }
+
+    /** Someone's message as notified: "Léa : salut", "Léa t’a mentionné : @Tom salut". */
+    private static String notice(String[] f, List<String[]> lines) {
+        if (!f[4].equals("1")) return f[1] + " : " + f[2];
+        boolean answersUs = false;
+        if (!f[5].isEmpty()) {
+            String to = f[5].split("\u001f", 2)[0];
+            for (String[] l : lines) answersUs |= l[3].equals(to) && l[0].equals("1");
+        }
+        return f[1] + (answersUs ? " t’a répondu : " : " t’a mentionné : ") + f[2];
+    }
+
+    /**
+     * One message: ours green on the right, the others' grey on the left under their name (once
+     * for messages in a row; a tap on it writes "@name"), the names it mentions in bold. In the
+     * bubble what it answers, its text, its file; under it its reactions. A long press reacts
+     * or answers. A note from sight centered in red. `last`: who wrote the line before (author).
+     */
+    private View message(String[] f, String last) {
+        LinearLayout line = new LinearLayout(this); // the line's views, together to be replaced
+        line.setOrientation(LinearLayout.VERTICAL);
+        boolean me = f[0].equals("1");
+        String who = f[1], text = f[2];
+        int index = Integer.parseInt(f[3]);
+        int wrap = LinearLayout.LayoutParams.WRAP_CONTENT, inner = getResources().getDisplayMetrics().widthPixels * 3 / 4 - dp(28);
+        if (who.isEmpty()) {
+            TextView note = new TextView(this);
+            note.setText(text);
+            note.setTextColor(getColor(R.color.hangup));
+            note.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            note.setGravity(Gravity.CENTER);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, wrap);
+            lp.topMargin = dp(10);
+            line.addView(note, lp);
+            return line;
+        }
+        boolean sameAuthor = author(f).equals(last);
         if (!me && !sameAuthor) {
             TextView name = new TextView(this);
             name.setText(who);
             name.setTextColor(getColor(R.color.muted));
             name.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
-            LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-            nlp.topMargin = dp(12);
-            nlp.setMarginStart(dp(12));
-            chat.addView(name, nlp);
+            name.setPadding(dp(12), dp(8), dp(12), dp(2)); // a bigger target than the text
+            name.setContentDescription(who + ", touche pour le mentionner");
+            name.setOnClickListener(v -> mention(who));
+            LinearLayout.LayoutParams nlp = new LinearLayout.LayoutParams(wrap, wrap);
+            nlp.topMargin = dp(4);
+            line.addView(name, nlp);
         }
-        bubble.setBackgroundResource(R.drawable.bubble);
-        bubble.setBackgroundTintList(ColorStateList.valueOf(getColor(me ? R.color.voice : R.color.line)));
-        bubble.setTextColor(getColor(me ? R.color.bg : R.color.text));
+        int fg = getColor(me ? R.color.bg : R.color.text);
+        LinearLayout bubble = new LinearLayout(this);
+        bubble.setOrientation(LinearLayout.VERTICAL);
+        GradientDrawable bg = new GradientDrawable();
+        bg.setCornerRadius(dp(18));
+        bg.setColor(getColor(me ? R.color.voice : R.color.line));
+        bubble.setBackground(bg);
         bubble.setPadding(dp(14), dp(8), dp(14), dp(8));
-        bubble.setMaxWidth(getResources().getDisplayMetrics().widthPixels * 3 / 4);
+        if (!f[5].isEmpty()) {
+            // What it answers: its author in bold over its start, on a darker inset.
+            String[] r = f[5].split("\u001f", 3);
+            TextView q = new TextView(this);
+            SpannableStringBuilder qs = new SpannableStringBuilder();
+            if (r.length == 3) {
+                qs.append(r[1], new StyleSpan(Typeface.BOLD), 0);
+                qs.append("\n").append(r[2]);
+            }
+            q.setText(qs);
+            q.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+            q.setTextColor(me ? fg : getColor(R.color.muted));
+            q.setMaxLines(3);
+            q.setEllipsize(TextUtils.TruncateAt.END);
+            q.setMaxWidth(inner);
+            GradientDrawable qb = new GradientDrawable();
+            qb.setCornerRadius(dp(10));
+            qb.setColor(me ? 0x1F000000 : getColor(R.color.surface));
+            q.setBackground(qb);
+            q.setPadding(dp(10), dp(6), dp(10), dp(6));
+            LinearLayout.LayoutParams l = new LinearLayout.LayoutParams(wrap, wrap);
+            l.topMargin = dp(2);
+            l.bottomMargin = dp(6);
+            bubble.addView(q, l);
+        }
+        String[] file = f[6].isEmpty() ? null : f[6].split("\u001f", 3);
+        if (file != null && file.length < 3) file = null;
+        if (file == null || !text.equals("📎 " + file[2])) { // a file's message is its name: the card has it
+            TextView t = new TextView(this);
+            t.setText(withMentions(text, me));
+            t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+            t.setTextColor(fg);
+            t.setMaxWidth(inner);
+            // Not the default MATCH_PARENT: the bubble would squeeze it to the quote's width.
+            bubble.addView(t, new LinearLayout.LayoutParams(wrap, wrap));
+        }
+        if (file != null) bubble.addView(fileCard(file[0], Long.parseLong(file[1]), file[2], me, inner), new LinearLayout.LayoutParams(wrap, wrap));
+        if (index >= 0) {
+            bubble.setOnLongClickListener(v -> {
+                showActions(v, f);
+                return true;
+            });
+        }
+        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(wrap, wrap);
         lp.gravity = me ? Gravity.END : Gravity.START;
-        lp.topMargin = dp(sameAuthor ? 3 : me ? 12 : 4);
-        chat.addView(bubble, lp);
+        lp.topMargin = dp(sameAuthor ? 3 : me ? 12 : 2);
+        line.addView(bubble, lp);
+        if (!f[7].isEmpty()) {
+            // shortcut: one row, chips past the width are cut; wrap them if calls use more than ~6 emojis.
+            LinearLayout row = new LinearLayout(this);
+            for (String[] e : reactions(f)) {
+                boolean mine = e[2].equals("1");
+                TextView chip = new TextView(this);
+                chip.setText(e[0] + " " + e[1]);
+                chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 13);
+                chip.setTextColor(getColor(R.color.text));
+                chip.setGravity(Gravity.CENTER);
+                chip.setMinHeight(dp(32));
+                GradientDrawable cb = new GradientDrawable();
+                cb.setCornerRadius(dp(16));
+                cb.setColor(getColor(R.color.bg));
+                cb.setStroke(dp(mine ? 2 : 1), getColor(mine ? R.color.voice : R.color.line));
+                chip.setBackground(cb);
+                chip.setPadding(dp(10), 0, dp(10), 0);
+                chip.setContentDescription(e[0] + " de " + e[3] + (mine ? ", touche pour le retirer" : ", touche pour l’ajouter"));
+                chip.setOnClickListener(v -> react(f, e[0]));
+                chip.setOnLongClickListener(v -> { // who reacted
+                    Toast.makeText(this, e[0] + " " + e[3], Toast.LENGTH_SHORT).show();
+                    return true;
+                });
+                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(wrap, wrap);
+                clp.setMarginEnd(dp(4));
+                row.addView(chip, clp);
+            }
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(wrap, wrap);
+            rlp.gravity = lp.gravity;
+            rlp.topMargin = dp(4);
+            line.addView(row, rlp);
+        }
+        return line;
+    }
+
+    /** Line f's reactions: emoji, count, '1' if ours, names. */
+    private static List<String[]> reactions(String[] f) {
+        List<String[]> list = new ArrayList<>();
+        for (String r : f[7].split("\u001e")) {
+            String[] e = r.split("\u001f", -1);
+            if (e.length >= 4) list.add(e);
+        }
+        return list;
+    }
+
+    /**
+     * "@Léa", "@tous" (anyone in the call, any case, as sight's mentions) in bold, and green in the
+     * others' bubbles (ours are green already).
+     */
+    private CharSequence withMentions(String text, boolean me) {
+        SpannableStringBuilder s = new SpannableStringBuilder(text);
+        if (text.indexOf('@') < 0) return s;
+        List<String> names = new ArrayList<>();
+        names.add("tous");
+        for (String l : shownPeople.split("\n")) {
+            int tab = l.indexOf('\t');
+            if (tab > 5 && tab + 1 < l.length()) names.add(l.substring(tab + 1));
+        }
+        names.sort((a, b) -> b.length() - a.length()); // "@Jean Paul" before "@Jean"
+        for (int i = text.indexOf('@'); i >= 0; i = text.indexOf('@', i + 1)) {
+            if (i > 0 && Character.isLetterOrDigit(text.charAt(i - 1))) continue; // an address
+            for (String n : names) {
+                int end = i + 1 + n.length();
+                if (end > text.length() || !text.regionMatches(true, i + 1, n, 0, n.length())) continue;
+                if (end < text.length() && Character.isLetterOrDigit(text.charAt(end))) continue; // @Léanne
+                s.setSpan(new StyleSpan(Typeface.BOLD), i, end, 0);
+                if (!me) s.setSpan(new ForegroundColorSpan(getColor(R.color.voice)), i, end, 0);
+                break;
+            }
+        }
+        return s;
+    }
+
+    /**
+     * A long press on a message: one of the 6 recent emojis under it (again: taken back), any other
+     * (+), answer it, copy it.
+     */
+    private void showActions(View bubble, String[] f) {
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(6), dp(6), dp(6), dp(6));
+        PopupWindow popup = new PopupWindow(box, ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, true);
+        LinearLayout emojis = new LinearLayout(this);
+        for (String e : recents()) {
+            TextView t = new TextView(this);
+            t.setText(e);
+            t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 24);
+            t.setGravity(Gravity.CENTER);
+            t.setBackgroundResource(ripple());
+            t.setContentDescription("Réagir " + e);
+            t.setOnClickListener(v -> {
+                react(f, e);
+                popup.dismiss();
+            });
+            emojis.addView(t, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        }
+        ImageButton plus = new ImageButton(this);
+        plus.setImageResource(R.drawable.ic_smile_plus);
+        plus.setImageTintList(ColorStateList.valueOf(getColor(R.color.muted)));
+        plus.setBackgroundResource(ripple());
+        plus.setContentDescription("Réagir avec un autre emoji");
+        plus.setOnClickListener(v -> {
+            popup.dismiss();
+            pickEmoji(f);
+        });
+        emojis.addView(plus, new LinearLayout.LayoutParams(dp(48), dp(48)));
+        box.addView(emojis);
+        LinearLayout more = new LinearLayout(this);
+        for (String a : new String[] {"Répondre", "Copier"}) {
+            TextView t = new TextView(this);
+            t.setText(a);
+            t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+            t.setTextColor(getColor(R.color.text));
+            t.setGravity(Gravity.CENTER);
+            t.setBackgroundResource(ripple());
+            t.setOnClickListener(v -> {
+                popup.dismiss();
+                if (a.equals("Répondre")) reply(f);
+                else getSystemService(ClipboardManager.class).setPrimaryClip(ClipData.newPlainText("message", f[2]));
+            });
+            more.addView(t, new LinearLayout.LayoutParams(0, dp(44), 1));
+        }
+        box.addView(more, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        popup.setBackgroundDrawable(getDrawable(R.drawable.field));
+        popup.setElevation(dp(8));
+        popup.showAsDropDown(bubble, 0, dp(4), f[0].equals("1") ? Gravity.END : Gravity.START);
+    }
+
+    /** Puts `emoji` under message `f` (the same again: taken back); a used one goes first in the recents. */
+    private void react(String[] f, String emoji) {
+        Sight.react(Integer.parseInt(f[3]), emoji);
+        for (String[] e : reactions(f)) if (e[0].equals(emoji) && e[2].equals("1")) return; // taken back: not a use
+        // As sight::used_emoji: it first, then the recents, topped up with the defaults, 6 long.
+        List<String> list = new ArrayList<>();
+        list.add(emoji);
+        for (String e : recents()) if (list.size() < EMOJIS.length && !list.contains(e)) list.add(e);
+        prefs.edit().putString("reactions", String.join("\t", list)).apply();
+    }
+
+    /** The 6 reactions offered first: the last used first, then the defaults. */
+    private List<String> recents() {
+        List<String> list = new ArrayList<>();
+        for (String e : prefs.getString("reactions", "").split("\t")) {
+            if (!e.isEmpty() && list.size() < EMOJIS.length && !list.contains(e)) list.add(e);
+        }
+        for (String e : EMOJIS) if (list.size() < EMOJIS.length && !list.contains(e)) list.add(e);
+        return list;
+    }
+
+    /** Lowercase, without accents nor ligatures: "coeur" finds "cœur". */
+    static String searchable(String s) {
+        String l = s.toLowerCase(Locale.ROOT).replace("œ", "oe").replace("æ", "ae");
+        return MARKS.matcher(java.text.Normalizer.normalize(l, java.text.Normalizer.Form.NFD)).replaceAll("");
+    }
+
+    private static void loadEmojis() {
+        if (emojiList != null) return;
+        List<String> list = new ArrayList<>(), words = new ArrayList<>(), names = new ArrayList<>();
+        List<Integer> starts = new ArrayList<>();
+        for (String line : Sight.emojis().split("\n")) {
+            int tab = line.indexOf('\t');
+            if (tab < 0) { // "#Group"; "#️⃣\t…" is an emoji
+                if (line.startsWith("#")) {
+                    starts.add(list.size());
+                    names.add(line.substring(1));
+                }
+                continue;
+            }
+            list.add(line.substring(0, tab));
+            words.add(" " + searchable(line.substring(tab + 1)));
+        }
+        emojiWords = words;
+        groupNames = names;
+        groupStarts = starts;
+        emojiList = list;
+    }
+
+    /**
+     * Any emoji to react with, from the bottom: a search on their names (French or English), a
+     * tab per group to jump to it, the grid.
+     */
+    private void pickEmoji(String[] f) {
+        loadEmojis();
+        android.app.Dialog dialog = new android.app.Dialog(this);
+        dialog.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE);
+        int match = ViewGroup.LayoutParams.MATCH_PARENT, wrap = ViewGroup.LayoutParams.WRAP_CONTENT;
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(dp(12), dp(16), dp(12), 0);
+        EditText search = new EditText(this);
+        search.setHint("Rechercher un emoji");
+        search.setSingleLine(true);
+        search.setImeOptions(EditorInfo.IME_ACTION_SEARCH);
+        search.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15);
+        search.setTextColor(getColor(R.color.text));
+        search.setHintTextColor(getColor(R.color.idle));
+        search.setBackgroundResource(R.drawable.pill);
+        search.setBackgroundTintList(ColorStateList.valueOf(getColor(R.color.line)));
+        search.setPadding(dp(18), 0, dp(18), 0);
+        box.addView(search, new LinearLayout.LayoutParams(match, dp(44)));
+        HorizontalScrollView tabScroll = new HorizontalScrollView(this);
+        tabScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout tabs = new LinearLayout(this);
+        tabScroll.addView(tabs);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(match, wrap);
+        slp.topMargin = dp(8);
+        box.addView(tabScroll, slp);
+        android.widget.GridView grid = new android.widget.GridView(this);
+        grid.setNumColumns(8);
+        grid.setStretchMode(android.widget.GridView.STRETCH_COLUMN_WIDTH);
+        grid.setSelector(ripple());
+        grid.setClipToPadding(false);
+        grid.setPadding(0, 0, 0, dp(16)); // none on top: a row hidden there would count as the first in view
+        grid.setAdapter(new ArrayAdapter<String>(this, 0, new ArrayList<>(emojiList)) {
+            @Override
+            public View getView(int pos, View old, ViewGroup parent) {
+                TextView t = (TextView) old;
+                if (t == null) {
+                    t = new TextView(MainActivity.this);
+                    t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 26);
+                    t.setGravity(Gravity.CENTER);
+                    t.setLayoutParams(new android.widget.AbsListView.LayoutParams(match, dp(48)));
+                }
+                t.setText(getItem(pos));
+                return t;
+            }
+        });
+        TextView none = new TextView(this);
+        none.setText("Aucun emoji trouvé");
+        none.setTextColor(getColor(R.color.idle));
+        none.setGravity(Gravity.CENTER);
+        FrameLayout gridBox = new FrameLayout(this);
+        gridBox.addView(grid, new FrameLayout.LayoutParams(match, match));
+        gridBox.addView(none, new FrameLayout.LayoutParams(match, dp(96)));
+        grid.setEmptyView(none);
+        box.addView(gridBox, new LinearLayout.LayoutParams(match, 0, 1));
+        ArrayAdapter<String> adapter = (ArrayAdapter<String>) grid.getAdapter();
+        for (int g = 0; g < groupStarts.size(); g++) {
+            int start = groupStarts.get(g);
+            TextView t = new TextView(this);
+            t.setText(emojiList.get(start));
+            t.setTextSize(TypedValue.COMPLEX_UNIT_SP, 20);
+            t.setGravity(Gravity.CENTER);
+            t.setBackgroundResource(R.drawable.pill);
+            t.setBackgroundTintList(ColorStateList.valueOf(getColor(android.R.color.transparent)));
+            t.setContentDescription(groupNames.get(g));
+            t.setOnClickListener(v -> grid.setSelection(start));
+            tabs.addView(t, new LinearLayout.LayoutParams(dp(48), dp(40)));
+        }
+        // The group in view: its tab lit.
+        grid.setOnScrollListener(new android.widget.AbsListView.OnScrollListener() {
+            @Override
+            public void onScrollStateChanged(android.widget.AbsListView v, int state) {}
+
+            @Override
+            public void onScroll(android.widget.AbsListView v, int first, int count, int total) {
+                int g = 0, top = first + 7; // the top row's last: a group starting mid-row is the one in view
+                while (g + 1 < groupStarts.size() && groupStarts.get(g + 1) <= top) g++;
+                for (int i = 0; i < tabs.getChildCount(); i++) {
+                    tabs.getChildAt(i).setBackgroundTintList(ColorStateList.valueOf(getColor(i == g ? R.color.line : android.R.color.transparent)));
+                }
+            }
+        });
+        search.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence t, int start, int count, int after) {}
+
+            @Override
+            public void onTextChanged(CharSequence t, int start, int before, int count) {}
+
+            @Override
+            public void afterTextChanged(Editable e) {
+                String[] typed = searchable(e.toString()).trim().split("\\s+");
+                boolean all = typed[0].isEmpty();
+                adapter.setNotifyOnChange(false);
+                adapter.clear();
+                if (all) adapter.addAll(emojiList);
+                else {
+                    for (int i = 0; i < emojiList.size(); i++) {
+                        boolean found = true;
+                        for (String w : typed) found &= emojiWords.get(i).contains(" " + w); // a word's start
+                        if (found) adapter.add(emojiList.get(i));
+                    }
+                }
+                adapter.notifyDataSetChanged();
+                grid.setSelection(0);
+                tabScroll.setVisibility(all ? View.VISIBLE : View.GONE); // groups mean nothing in results
+            }
+        });
+        grid.setOnItemClickListener((parent, v, pos, row) -> {
+            react(f, adapter.getItem(pos));
+            dialog.dismiss();
+        });
+        dialog.setContentView(box);
+        android.view.Window w = dialog.getWindow();
+        w.setBackgroundDrawableResource(R.drawable.sheet);
+        w.setGravity(Gravity.BOTTOM);
+        w.setLayout(match, getResources().getDisplayMetrics().heightPixels * 3 / 5);
+        w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE | WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN);
+        dialog.show();
+    }
+
+    /** The next message sent answers `f` (null: none), shown above the field until then. */
+    private void reply(String[] f) {
+        replyTo = f == null ? -1 : Integer.parseInt(f[3]);
+        replyBar.setVisibility(f == null ? View.GONE : View.VISIBLE);
+        if (f == null) return;
+        replyText.setText("Réponse " + (f[0].equals("1") ? "à ton message" : "à " + f[1]) + " · " + f[2]);
+        chatText.requestFocus();
+        getSystemService(InputMethodManager.class).showSoftInput(chatText, 0);
+    }
+
+    /** Writes "@name " where the cursor is: that message will name them (a sound, a highlight). */
+    private void mention(String name) {
+        Editable t = chatText.getText();
+        int at = Math.max(chatText.getSelectionStart(), 0);
+        boolean glued = at > 0 && Character.isLetterOrDigit(t.charAt(at - 1));
+        t.insert(at, (glued ? " @" : "@") + name + " ");
+        chatText.requestFocus();
+    }
+
+    /** The '@' starting the word before the cursor, -1 if none. */
+    private int mentionStart() {
+        int cur = chatText.getSelectionStart();
+        CharSequence t = chatText.getText();
+        for (int i = cur - 1; i >= 0; i--) {
+            char c = t.charAt(i);
+            if (c == '@') return i == 0 || !Character.isLetterOrDigit(t.charAt(i - 1)) ? i : -1;
+            if (Character.isWhitespace(c)) return -1;
+        }
+        return -1;
+    }
+
+    /** While "@xx" is typed: the others whose name starts with it, and "tous"; a tap completes it. */
+    private void showMentions() {
+        mentionList.removeAllViews();
+        int at = mentionStart(), cur = chatText.getSelectionStart();
+        if (at >= 0 && connected) {
+            String typed = chatText.getText().subSequence(at + 1, cur).toString().toLowerCase(Locale.ROOT);
+            List<String> names = new ArrayList<>();
+            for (String l : shownPeople.split("\n")) {
+                int tab = l.indexOf('\t');
+                String n = tab > 5 ? l.substring(tab + 1) : "";
+                if (l.length() > 3 && l.charAt(3) == '0' && !n.isEmpty() && !names.contains(n)) names.add(n);
+            }
+            names.add("tous");
+            for (String n : names) {
+                if (!n.toLowerCase(Locale.ROOT).startsWith(typed)) continue;
+                TextView chip = new TextView(this);
+                chip.setText("@" + n);
+                chip.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+                chip.setTextColor(getColor(R.color.text));
+                chip.setGravity(Gravity.CENTER);
+                chip.setBackgroundResource(R.drawable.pill);
+                chip.setBackgroundTintList(ColorStateList.valueOf(getColor(R.color.line)));
+                chip.setPadding(dp(14), 0, dp(14), 0);
+                chip.setOnClickListener(v -> chatText.getText().replace(at, cur, "@" + n + " "));
+                LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, dp(36));
+                clp.setMarginEnd(dp(6));
+                mentionList.addView(chip, clp);
+            }
+        }
+        mentionBar.setVisibility(mentionList.getChildCount() > 0 ? View.VISIBLE : View.GONE);
+    }
+
+    /**
+     * A file in its message: thumbnail for images (ours from the picked Uri, the others' fetched
+     * on their own up to PREVIEW_MAX, the newest only), name, size, and Télécharger / Afficher /
+     * progress and ✕ / Ouvrir.
+     */
+    private View fileCard(String id, long size, String name, boolean me, int width) {
+        FileCard c = new FileCard();
+        c.id = id;
+        c.name = name;
+        c.size = size;
+        c.me = me;
+        int fg = getColor(me ? R.color.bg : R.color.text), wrap = ViewGroup.LayoutParams.WRAP_CONTENT;
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+        c.thumb = new ImageView(this);
+        c.thumb.setAdjustViewBounds(true);
+        c.thumb.setMaxHeight(dp(260));
+        c.thumb.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        c.thumb.setContentDescription("Image " + name + ", touche pour l’agrandir");
+        c.thumb.setOnClickListener(v -> openImage(id, name));
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(width, wrap);
+        tlp.topMargin = dp(4);
+        tlp.bottomMargin = dp(6);
+        box.addView(c.thumb, tlp);
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(R.drawable.ic_file);
+        icon.setImageTintList(ColorStateList.valueOf(fg));
+        icon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        row.addView(icon, new LinearLayout.LayoutParams(dp(22), dp(22)));
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        TextView n = new TextView(this);
+        n.setText(name);
+        n.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        n.setTypeface(Typeface.DEFAULT_BOLD);
+        n.setTextColor(fg);
+        n.setSingleLine(true);
+        n.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        texts.addView(n);
+        c.detail = new TextView(this);
+        c.detail.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        texts.addView(c.detail);
+        LinearLayout.LayoutParams xlp = new LinearLayout.LayoutParams(0, wrap, 1);
+        xlp.setMarginStart(dp(10));
+        row.addView(texts, xlp);
+        c.action = new TextView(this);
+        c.action.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        c.action.setTypeface(Typeface.DEFAULT_BOLD);
+        c.action.setTextColor(getColor(me ? R.color.bg : R.color.voice));
+        c.action.setGravity(Gravity.CENTER);
+        c.action.setPadding(dp(10), 0, dp(4), 0);
+        row.addView(c.action, new LinearLayout.LayoutParams(wrap, dp(40)));
+        c.cancel = new ImageButton(this);
+        c.cancel.setImageResource(R.drawable.ic_close);
+        c.cancel.setImageTintList(ColorStateList.valueOf(fg));
+        c.cancel.setBackgroundResource(ripple());
+        c.cancel.setContentDescription("Arrêter le téléchargement");
+        c.cancel.setOnClickListener(v -> {
+            Sight.cancelFile(id);
+            dropUnfinished(Arrays.asList(id));
+        });
+        row.addView(c.cancel, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        box.addView(row, new LinearLayout.LayoutParams(width, wrap));
+        c.progress = progressBar();
+        LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(width, dp(4));
+        plp.topMargin = dp(4);
+        box.addView(c.progress, plp);
+        cards.put(id, c);
+        if (image(name)) {
+            String[] t = transfers.get(id);
+            // Decoded again if the cache let it go (a reaction redraws its message).
+            if (me ? picked.containsKey(id) : previews.containsKey(id) && t != null && t[4].equals("ok") && !saved.containsKey(id)) decodeThumb(id);
+            else if (!me && autoPreview.contains(id) && !previews.containsKey(id)) preview(id, name);
+        }
+        refreshCard(c);
+        return box;
+    }
+
+    /** A card as its transfer (Sight.transfers) and its thumbnail stand now. */
+    private void refreshCard(FileCard c) {
+        String[] t = transfers.get(c.id);
+        String end = t == null ? null : t[4];
+        boolean going = "".equals(end), done = "ok".equals(end), failed = end != null && !going && !done;
+        Bitmap b = thumbs.get(c.id);
+        if (b != null) c.thumb.setImageBitmap(b);
+        boolean shown = c.thumb.getDrawable() != null; // kept when the cache let it go
+        c.thumb.setVisibility(shown ? View.VISIBLE : View.GONE);
+        String detail = size(c.size);
+        if (going) {
+            long all = Math.max(1, Long.parseLong(t[3])), part = Long.parseLong(t[2]);
+            detail += " · " + part * 100 / all + " %";
+            c.progress.setProgress((int) (part * 1000 / all));
+        } else if (failed) detail = end;
+        else if (done && saved.containsKey(c.id)) detail += " · enregistré";
+        c.detail.setText(detail);
+        c.detail.setTextColor(getColor(failed ? R.color.hangup : c.me ? R.color.bg : R.color.muted));
+        c.progress.setVisibility(going ? View.VISIBLE : View.GONE);
+        c.cancel.setVisibility(going ? View.VISIBLE : View.GONE);
+        String act = going ? null
+                : failed ? "Réessayer"
+                : (c.me ? picked.containsKey(c.id) : done && saved.containsKey(c.id)) ? "Ouvrir"
+                // An image coming as a thumbnail: a tap on it does the rest.
+                : shown || decoding.contains(c.id) || (previews.containsKey(c.id) && !done) ? null
+                // An older image (not fetched on its own): shown on a tap.
+                : !c.me && image(c.name) && c.size <= PREVIEW_MAX && !previews.containsKey(c.id) ? "Afficher"
+                : "Télécharger";
+        c.action.setVisibility(act == null ? View.GONE : View.VISIBLE);
+        c.action.setText(act);
+        c.action.setOnClickListener(v -> {
+            if ("Ouvrir".equals(act)) open(c.me ? picked.get(c.id) : saved.get(c.id), c.name);
+            else if ("Réessayer".equals(act) && saved.containsKey(c.id)) fetchInto(c.id, saved.get(c.id));
+            else if ("Réessayer".equals(act) && previews.containsKey(c.id)) preview(c.id, c.name);
+            else if ("Afficher".equals(act)) {
+                preview(c.id, c.name);
+                refreshCard(c);
+            } else askSave(c.id, c.name, SAVE_FILE);
+        });
+    }
+
+    private ProgressBar progressBar() {
+        ProgressBar p = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
+        p.setMax(1000);
+        p.setProgressTintList(ColorStateList.valueOf(getColor(R.color.voice)));
+        p.setProgressBackgroundTintList(ColorStateList.valueOf(getColor(R.color.idle)));
+        return p;
+    }
+
+    /** Asks where to save the file (Android's picker), then onActivityResult does it. */
+    private void askSave(String id, String name, int code) {
+        if (id == null) return;
+        savingId = id;
+        startActivityForResult(new Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+                .setType(mime(name)).putExtra(Intent.EXTRA_TITLE, name), code);
+    }
+
+    /** Fetches file `id` into `uri` (picked to save it): progress on its card. */
+    private void fetchInto(String id, Uri uri) {
+        transferring = true;
+        work.execute(() -> { // a cloud provider may take its time opening it
+            String err;
+            try {
+                ParcelFileDescriptor p = getContentResolver().openFileDescriptor(uri, "rw");
+                err = p == null ? "fichier introuvable" : Sight.fetchFile(id, p.detachFd());
+            } catch (IOException | RuntimeException e) {
+                err = String.valueOf(e.getMessage());
+            }
+            String said = err;
+            if (!said.isEmpty()) ui.post(() -> {
+                Toast.makeText(this, "Téléchargement impossible : " + said, Toast.LENGTH_LONG).show();
+                if (connected) dropUnfinished(Arrays.asList(id));
+            });
+        });
+    }
+
+    /**
+     * The documents of our downloads `ids` (saved) that did not end "ok" deleted: the picker
+     * created them, the download sized them, all zeros. Not after a network failure (Réessayer
+     * writes there again): at ✕, at hang-up, when it could not start.
+     */
+    private void dropUnfinished(java.util.Collection<String> ids) {
+        Set<String> ok = new HashSet<>();
+        for (String line : Sight.transfers().split("\n")) {
+            String[] t = line.split("\t", -1);
+            if (t.length >= 6 && t[4].equals("ok")) ok.add(t[0]);
+        }
+        // Also as last polled: hung up from the notification, Sight.transfers() is "" already.
+        for (String[] t : transfers.values()) if (t[4].equals("ok")) ok.add(t[0]);
+        for (String id : ids) {
+            if (ok.contains(id) || !saved.containsKey(id)) continue;
+            Uri u = saved.remove(id);
+            work.execute(() -> {
+                try {
+                    DocumentsContract.deleteDocument(getContentResolver(), u);
+                } catch (Exception ignored) { // gone already, or a provider that cannot delete
+                }
+            });
+        }
+    }
+
+    /** Fetches someone's image into the cache (deleted at hang-up) to show it. */
+    private void preview(String id, String name) {
+        File f = new File(new File(getCacheDir(), "apercus"), id); // not the name: it may pass 255 bytes
+        previews.put(id, f);
+        try {
+            f.getParentFile().mkdirs();
+            int fd = ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_WRITE | ParcelFileDescriptor.MODE_CREATE
+                    | ParcelFileDescriptor.MODE_TRUNCATE).detachFd();
+            if (!Sight.fetchFile(id, fd).isEmpty()) previews.remove(id);
+        } catch (IOException e) {
+            previews.remove(id); // the card offers Télécharger instead
+        }
+        transferring = true;
+    }
+
+    /** The file's thumbnail, decoded off the UI thread (none when it is not an image after all). */
+    private void decodeThumb(String id) {
+        if (thumbs.get(id) != null || !decoding.add(id)) return;
+        Uri u = picked.get(id);
+        File f = previews.get(id);
+        int max = getResources().getDisplayMetrics().widthPixels * 3 / 4;
+        decoder.execute(() -> {
+            Bitmap b = decode(u, f, max);
+            ui.post(() -> {
+                if (!decoding.remove(id)) return; // hung up meanwhile
+                if (b != null) thumbs.put(id, b);
+                FileCard c = cards.get(id);
+                if (c == null) return;
+                boolean bottom = !chatScroll.canScrollVertically(1);
+                refreshCard(c);
+                if (bottom) scrollDown();
+            });
+        });
+    }
+
+    /** An image at most `max` px on its longest side (inSampleSize: never all of a photo). */
+    private Bitmap decode(Uri u, File f, int max) {
+        try {
+            BitmapFactory.Options o = new BitmapFactory.Options();
+            o.inJustDecodeBounds = true;
+            try (InputStream in = open(u, f)) {
+                BitmapFactory.decodeStream(in, null, o);
+            }
+            if (o.outWidth <= 0 || o.outHeight <= 0) return null;
+            o.inSampleSize = 1;
+            while (Math.max(o.outWidth, o.outHeight) / o.inSampleSize > max) o.inSampleSize *= 2;
+            o.inJustDecodeBounds = false;
+            try (InputStream in = open(u, f)) {
+                return BitmapFactory.decodeStream(in, null, o);
+            }
+        } catch (IOException | RuntimeException | OutOfMemoryError e) {
+            return null;
+        }
+    }
+
+    /** One of our files (its picked Uri), else someone's image fetched in the cache. */
+    private InputStream open(Uri u, File f) throws IOException {
+        return u != null ? getContentResolver().openInputStream(u) : new FileInputStream(f);
+    }
+
+    /** An image full screen, first its thumbnail, then sharper once decoded at the screen's size. */
+    private void openImage(String id, String name) {
+        imageId = id;
+        imageName = name;
+        imageFullImage.setImageBitmap(thumbs.get(id));
+        imageFull.setVisibility(View.VISIBLE);
+        Uri u = picked.get(id);
+        File f = previews.get(id);
+        int max = Math.max(getResources().getDisplayMetrics().widthPixels, getResources().getDisplayMetrics().heightPixels);
+        decoder.execute(() -> {
+            Bitmap b = decode(u, f, max);
+            ui.post(() -> {
+                if (b != null && id.equals(imageId)) imageFullImage.setImageBitmap(b);
+            });
+        });
+        if (Build.VERSION.SDK_INT >= 33 && backClosesImage == null) {
+            backClosesImage = this::closeImage;
+            getOnBackInvokedDispatcher().registerOnBackInvokedCallback(android.window.OnBackInvokedDispatcher.PRIORITY_DEFAULT, backClosesImage);
+        }
+    }
+
+    private void closeImage() {
+        imageId = null;
+        imageFull.setVisibility(View.GONE);
+        imageFullImage.setImageBitmap(null);
+        if (Build.VERSION.SDK_INT >= 33 && backClosesImage != null) {
+            getOnBackInvokedDispatcher().unregisterOnBackInvokedCallback(backClosesImage);
+            backClosesImage = null;
+        }
+    }
+
+    /** "Enregistrer" on an image shown full screen: a copy of the one we have, to where it was asked. */
+    private void copyImage(String id, Uri to) {
+        Uri u = picked.get(id);
+        File f = previews.get(id);
+        decoder.execute(() -> {
+            String done = "Image enregistrée";
+            try (InputStream in = open(u, f); OutputStream out = getContentResolver().openOutputStream(to)) {
+                byte[] buf = new byte[1 << 16];
+                for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+            } catch (IOException | RuntimeException e) {
+                done = "Enregistrement impossible : " + e.getMessage();
+            }
+            String said = done;
+            ui.post(() -> Toast.makeText(this, said, Toast.LENGTH_LONG).show());
+        });
+    }
+
+    /** Opens a file with the app Android picks for it. */
+    private void open(Uri uri, String name) {
+        if (uri == null) return;
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW).setDataAndType(uri, mime(name)).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION));
+        } catch (ActivityNotFoundException | SecurityException e) {
+            Toast.makeText(this, "Aucune appli pour ouvrir ce fichier.", Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** The files picked with the paperclip, sent one by one (Rust refuses those over 1 GB). */
+    private void sendFiles(Intent data) {
+        List<Uri> uris = new ArrayList<>();
+        ClipData clip = data.getClipData();
+        if (clip != null) {
+            for (int i = 0; i < clip.getItemCount(); i++) uris.add(clip.getItemAt(i).getUri());
+        } else if (data.getData() != null) uris.add(data.getData());
+        for (Uri u : uris) sendFile(u);
+    }
+
+    /**
+     * One file to share (picked, pasted, dropped or from the keyboard).
+     * shortcut: a pasted or dropped Uri may stop being readable later (its grant is temporary):
+     * its thumbnail is decoded at once, Ouvrir may fail; copy it into the cache if that matters.
+     */
+    private void sendFile(Uri u) {
+        // Off the UI thread: a file only in the cloud (Drive) is downloaded whole to be opened.
+        // On `work`, one at a time: the new transfer below is surely this one.
+        work.execute(() -> {
+            String name = displayName(u);
+            Set<String> before = new HashSet<>();
+            for (String line : Sight.transfers().split("\n")) before.add(line.split("\t", 2)[0]);
+            String err;
+            try {
+                ParcelFileDescriptor p = getContentResolver().openFileDescriptor(u, "r");
+                err = p == null ? "fichier illisible" : Sight.sendFile(p.detachFd(), name);
+            } catch (IOException | RuntimeException e) {
+                err = String.valueOf(e.getMessage());
+            }
+            // Its id only shows in transfers(): the new one of ours. Kept for its thumbnail and Ouvrir.
+            List<String> ids = new ArrayList<>();
+            if (err.isEmpty()) {
+                for (String line : Sight.transfers().split("\n")) {
+                    String[] t = line.split("\t", -1);
+                    if (t.length >= 6 && t[1].equals("1") && !before.contains(t[0])) ids.add(t[0]);
+                }
+            }
+            String said = err;
+            ui.post(() -> {
+                if (!said.isEmpty()) {
+                    Toast.makeText(this, name + " : " + said, Toast.LENGTH_LONG).show();
+                    return;
+                }
+                if (!connected) return; // hung up meanwhile
+                for (String id : ids) {
+                    picked.put(id, u);
+                    FileCard c = cards.get(id); // its message may already be drawn
+                    if (c == null) continue;
+                    if (image(c.name)) decodeThumb(id);
+                    refreshCard(c);
+                }
+                transferring = true;
+            });
+        });
+    }
+
+    /**
+     * Android 12+: images and files pasted, dropped on the field or put in by the keyboard (GIFs,
+     * stickers) are shared as files, text goes in the field as usual. Dropped anywhere on the chat too.
+     */
+    @android.annotation.TargetApi(31)
+    private void receiveContent() {
+        // What keyboards may offer ("*/*" is refused); pastes and drops reach the listener whatever their type.
+        chatText.setOnReceiveContentListener(new String[] {"image/*", "video/*", "audio/*", "application/*"}, (v, payload) -> {
+            // ContentInfo.partition is hidden in the SDK: split by hand, the text goes back.
+            ClipData clip = payload.getClip(), text = null;
+            for (int i = 0; i < clip.getItemCount(); i++) {
+                ClipData.Item item = clip.getItemAt(i);
+                // A link (https…) is text: the field writes it out (coerceToText).
+                String scheme = item.getUri() == null ? null : item.getUri().getScheme();
+                if (!"content".equals(scheme) && !"file".equals(scheme)) {
+                    if (text == null) text = new ClipData(clip.getDescription(), item);
+                    else text.addItem(item);
+                } else if (!connected) Toast.makeText(this, "Rejoins d’abord l’appel.", Toast.LENGTH_SHORT).show();
+                else sendFile(item.getUri());
+            }
+            return text == null ? null : new android.view.ContentInfo.Builder(payload).setClip(text).build();
+        });
+        chatSheet.setOnDragListener((v, e) -> {
+            if (e.getAction() != android.view.DragEvent.ACTION_DROP) return true; // any drag may end here
+            requestDragAndDropPermissions(e); // released with the activity; the fds are taken at once
+            chatText.performReceiveContent(new android.view.ContentInfo.Builder(e.getClipData(), android.view.ContentInfo.SOURCE_DRAG_AND_DROP).build());
+            return true;
+        });
+    }
+
+    private String displayName(Uri u) {
+        try (Cursor c = getContentResolver().query(u, new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst() && c.getString(0) != null) return c.getString(0);
+        } catch (RuntimeException ignored) {
+        }
+        // Keyboard content often has no name: one from its type, for the thumbnail and the others.
+        String type = null;
+        try {
+            type = getContentResolver().getType(u);
+        } catch (RuntimeException ignored) {
+        }
+        String ext = type == null ? null : MimeTypeMap.getSingleton().getExtensionFromMimeType(type);
+        boolean img = type != null && type.startsWith("image/");
+        return (img ? "image" : "fichier") + (ext != null ? "." + ext : img ? ".png" : "");
+    }
+
+    /** Sight.transfers(): the cards and our uploads' rows brought up to date, only on change. */
+    private void showTransfers(String all) {
+        if (all.equals(shownTransfers)) return;
+        shownTransfers = all;
+        Map<String, String[]> before = new HashMap<>(transfers);
+        transfers.clear();
+        transferring = false;
+        for (String line : all.isEmpty() ? new String[0] : all.split("\n")) {
+            String[] t = line.split("\t", -1);
+            if (t.length < 6) continue;
+            transfers.put(t[0], t);
+            String[] was = before.get(t[0]);
+            if (t[4].isEmpty()) transferring = true;
+            // Just done (not at every change: the cache would decode again what it let go).
+            // Saved elsewhere instead (a retry): the cache file is not the one written.
+            else if (t[4].equals("ok") && (was == null || !was[4].equals("ok")) && previews.containsKey(t[0]) && !saved.containsKey(t[0])) decodeThumb(t[0]);
+        }
+        for (FileCard c : cards.values()) refreshCard(c);
+        showUploads();
+    }
+
+    /** Ours being sent, above the field: progress and ✕, or why it failed and ✕ to dismiss. Updated in place. */
+    private void showUploads() {
+        Set<String> now = new HashSet<>();
+        for (String[] t : transfers.values()) {
+            if (!t[1].equals("1") || t[4].equals("ok") || dismissed.contains(t[0])) continue;
+            now.add(t[0]);
+            View row = uploadRows.get(t[0]);
+            if (row == null) {
+                row = uploadRow(t[0], t[5]);
+                uploadRows.put(t[0], row);
+                uploads.addView(row);
+            }
+            View[] v = (View[]) row.getTag();
+            boolean going = t[4].isEmpty();
+            long all = Math.max(1, Long.parseLong(t[3])), done = Long.parseLong(t[2]);
+            TextView status = (TextView) v[0];
+            status.setText(going ? "Envoi · " + done * 100 / all + " %" : t[4]);
+            status.setTextColor(getColor(going ? R.color.muted : R.color.hangup));
+            ((ProgressBar) v[1]).setProgress((int) (done * 1000 / all));
+            v[1].setVisibility(going ? View.VISIBLE : View.GONE);
+            v[2].setContentDescription(going ? "Arrêter l’envoi" : "Retirer");
+        }
+        for (String id : new ArrayList<>(uploadRows.keySet())) if (!now.contains(id)) uploads.removeView(uploadRows.remove(id));
+        boolean bottom = !chatScroll.canScrollVertically(1);
+        uploads.setVisibility(uploadRows.isEmpty() ? View.GONE : View.VISIBLE);
+        // The rows take room from the messages: the newest stays in view.
+        if (bottom) scrollDown();
+    }
+
+    private View uploadRow(String id, String name) {
+        int wrap = ViewGroup.LayoutParams.WRAP_CONTENT;
+        LinearLayout row = new LinearLayout(this);
+        row.setOrientation(LinearLayout.VERTICAL);
+        row.setPadding(0, dp(6), 0, 0);
+        LinearLayout line = new LinearLayout(this);
+        line.setGravity(Gravity.CENTER_VERTICAL);
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(R.drawable.ic_file);
+        icon.setImageTintList(ColorStateList.valueOf(getColor(R.color.muted)));
+        line.addView(icon, new LinearLayout.LayoutParams(dp(20), dp(20)));
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        TextView n = new TextView(this);
+        n.setText(name);
+        n.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+        n.setTextColor(getColor(R.color.text));
+        n.setSingleLine(true);
+        n.setEllipsize(TextUtils.TruncateAt.MIDDLE);
+        texts.addView(n);
+        TextView status = new TextView(this);
+        status.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12);
+        texts.addView(status);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, wrap, 1);
+        tlp.setMarginStart(dp(10));
+        line.addView(texts, tlp);
+        ImageButton x = new ImageButton(this);
+        x.setImageResource(R.drawable.ic_close);
+        x.setImageTintList(ColorStateList.valueOf(getColor(R.color.muted)));
+        x.setBackgroundResource(ripple());
+        x.setOnClickListener(v -> {
+            Sight.cancelFile(id); // nothing if it already failed
+            dismissed.add(id);
+            uploads.removeView(uploadRows.remove(id));
+            uploads.setVisibility(uploadRows.isEmpty() ? View.GONE : View.VISIBLE);
+        });
+        line.addView(x, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        row.addView(line);
+        ProgressBar bar = progressBar();
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(4));
+        blp.topMargin = dp(2);
+        row.addView(bar, blp);
+        row.setTag(new View[] {status, bar, x});
+        return row;
+    }
+
+    /** The others' images fetched to show them: they last the call. */
+    private void deletePreviews() {
+        File[] files = new File(getCacheDir(), "apercus").listFiles();
+        if (files != null) for (File f : files) f.delete();
+    }
+
+    /** "2,3 Mo", as the desktop app writes it. */
+    static String size(long n) {
+        if (n < 1 << 10) return n + " o";
+        if (n < 1 << 20) return (n >> 10) + " Ko";
+        if (n < 1 << 30) return String.format(Locale.FRANCE, "%.1f Mo", n / (double) (1 << 20));
+        return String.format(Locale.FRANCE, "%.1f Go", n / (double) (1 << 30));
+    }
+
+    /** Images shown as thumbnails, as on the desktop app. */
+    private static boolean image(String name) {
+        String n = name.toLowerCase(Locale.ROOT);
+        for (String e : new String[] {".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"}) if (n.endsWith(e)) return true;
+        return false;
+    }
+
+    private static String mime(String name) {
+        int dot = name.lastIndexOf('.');
+        String m = dot < 0 ? null : MimeTypeMap.getSingleton().getMimeTypeFromExtension(name.substring(dot + 1).toLowerCase(Locale.ROOT));
+        return m == null ? "application/octet-stream" : m;
     }
 
     /**
      * A phone call takes the mic and the earpiece: the call's sound would play into it and the
      * streams come out of it dead or on the wrong device. So mic and sound go off while it lasts
      * (the others see "micro coupé"), then the streams are rebuilt and both are back as they were.
+     * Another app's call (WhatsApp, Meet) too: Android 11 and older by its call mode; 12+ the call
+     * mode is ours all call long (route), so by our mic silenced for it (Android gives it zeros).
      */
-    private void checkPhoneCall() {
+    private void checkPhoneCall(float level) {
+        if (level > 0) {
+            silentPolls = 0;
+            silenced = false;
+        } else if (++silentPolls % 20 == 0 && Build.VERSION.SDK_INT >= 29) {
+            silenced = captureSilenced(); // checked once a second of pure zeros
+        }
         int mode = audio.getMode();
         boolean now = mode == AudioManager.MODE_IN_CALL || mode == AudioManager.MODE_CALL_SCREENING
-                || (mode == AudioManager.MODE_IN_COMMUNICATION && !ourCallMode);
+                || (mode == AudioManager.MODE_IN_COMMUNICATION && !ourCallMode) || silenced;
         if (now == phoneCall) return;
         phoneCall = now;
         if (now) {
@@ -952,7 +2156,8 @@ public class MainActivity extends Activity {
             deafenedBefore = Sight.deafened();
             Sight.setMuted(true);
             Sight.setDeafened(true);
-            setStatus("Appel téléphonique : micro et son coupés jusqu’à la fin de l’appel.", R.color.muted);
+            setStatus(silenced ? "Le micro est pris par une autre appli (un appel ?) : micro et son coupés jusqu’à ce qu’elle le rende."
+                    : "Appel téléphonique : micro et son coupés jusqu’à la fin de l’appel.", R.color.muted);
         } else {
             Sight.setMuted(mutedBefore);
             Sight.setDeafened(deafenedBefore);
@@ -960,6 +2165,20 @@ public class MainActivity extends Activity {
             setStatus("", R.color.muted);
         }
         CallService.refresh(this);
+    }
+
+    /**
+     * A recording on the phone is silenced: ours, as our level is pure zeros (a mic never is).
+     * shortcut: the recordings of other apps are anonymous, so one of theirs that we silence
+     * counts if our mic gives zeros meanwhile; and with echo cancellation on, a silenced mic may
+     * not give pure zeros. Use our stream's session id if the native side ever exposes it.
+     */
+    @android.annotation.TargetApi(29)
+    private boolean captureSilenced() {
+        for (android.media.AudioRecordingConfiguration c : audio.getActiveRecordingConfigurations()) {
+            if (c.isClientSilenced()) return true;
+        }
+        return false;
     }
 
     /** Slider 0..60 = threshold -60..0 dB, as RMS. */
@@ -1029,8 +2248,11 @@ public class MainActivity extends Activity {
     }
 
     private void hangUp() {
+        dropUnfinished(new ArrayList<>(saved.keySet())); // before stop: transfers() goes with the call
         Sight.stop();
         phoneCall = false;
+        silenced = false;
+        silentPolls = 0;
         shownWarning = "";
         route(false);
         CallService.stop(this);
@@ -1040,9 +2262,29 @@ public class MainActivity extends Activity {
         people.removeAllViews();
         chat.removeViews(1, chat.getChildCount() - 1); // the chat lasts the call (chatEmpty stays)
         chatEmpty.setVisibility(View.VISIBLE);
-        chatShown = 0;
+        chatLines = new ArrayList<>();
+        chatVersion = -1;
+        chatSynced = false;
+        autoPreview = new HashSet<>();
         chatUnread = 0;
-        chatLast = "";
+        chatMention = false;
+        reply(null);
+        // Files too: what was fetched to show stays nowhere.
+        shownTransfers = "";
+        transfers.clear();
+        transferring = false;
+        uploads.removeAllViews();
+        uploads.setVisibility(View.GONE);
+        uploadRows.clear();
+        dismissed.clear();
+        saved.clear();
+        picked.clear();
+        previews.clear();
+        thumbs.evictAll();
+        decoding.clear();
+        cards.clear();
+        closeImage();
+        deletePreviews();
         clearChatNotification();
         if (sheet == chatSheet) closeSheet();
         showChatButton();
@@ -1080,11 +2322,15 @@ public class MainActivity extends Activity {
         ui.removeCallbacks(settled);
         audio.unregisterAudioDeviceCallback(devicesChanged);
         if (connected) { // closing the app hangs up
+            dropUnfinished(new ArrayList<>(saved.keySet()));
             Sight.stop();
             CallService.stop(this);
             connected = false;
             syncOverlay();
         }
+        work.shutdown(); // after dropUnfinished: what it queued still runs
+        decoder.shutdown();
+        clearChatNotification();
         route(false);
         super.onDestroy();
     }
@@ -1184,7 +2430,7 @@ public class MainActivity extends Activity {
 
     /**
      * One row per player (see Sight.people): their initial in a disc, ringed in green while they
-     * talk, their name, red icons when muted or deaf. `small`: the overlay's rows.
+     * talk, their name, their connection (bars), red icons when muted or deaf. `small`: the overlay's rows.
      */
     private void showPeople(LinearLayout box, String list, boolean small) {
         String[] lines = list.isEmpty() ? new String[0] : list.split("\n");
@@ -1193,7 +2439,7 @@ public class MainActivity extends Activity {
         StringBuilder rows = new StringBuilder();
         for (String l : lines) {
             int tab = l.indexOf('\t');
-            rows.append(l, 1, 4).append(tab > 5 ? 'q' : '-').append(l.substring(tab)).append('\n');
+            rows.append(l, 1, 4).append(tab > 6 ? 'q' : '-').append(l.substring(tab)).append('\n');
         }
         if (rows.toString().equals(box.getTag()) && box.getChildCount() == lines.length) {
             for (int i = 0; i < lines.length; i++) refreshRow((LinearLayout) box.getChildAt(i), lines[i], small);
@@ -1207,7 +2453,7 @@ public class MainActivity extends Activity {
             int tab = line.indexOf('\t');
             boolean named = tab + 1 < line.length();
             String who = named ? line.substring(tab + 1) : "…";
-            String quality = line.substring(5, tab);
+            String quality = line.substring(6, tab);
             LinearLayout row = new LinearLayout(this);
             row.setOrientation(LinearLayout.HORIZONTAL);
             row.setGravity(Gravity.CENTER_VERTICAL);
@@ -1241,14 +2487,19 @@ public class MainActivity extends Activity {
             lp.setMarginStart(dp(small ? 8 : 12));
             row.addView(label, lp);
 
-            // Ping, direct or through the server, voice lost: red when it hurts.
+            // Signal bars, and in small words the ping, direct or through the server, voice lost.
             if (!small && !quality.isEmpty()) {
                 TextView q = new TextView(this);
                 q.setText(quality);
-                q.setTextSize(12);
-                q.setTextColor(getColor(line.charAt(4) == '1' ? R.color.hangup : R.color.muted));
+                q.setTextSize(11);
+                q.setTextColor(getColor(line.charAt(4) == '1' ? R.color.hangup : R.color.idle));
                 q.setPaddingRelative(0, 0, dp(8), 0);
                 row.addView(q);
+                SignalBars bars = new SignalBars(this);
+                bars.set(line.charAt(5) - '0');
+                LinearLayout.LayoutParams bp = new LinearLayout.LayoutParams(dp(15), dp(13));
+                bp.setMarginEnd(dp(8));
+                row.addView(bars, bp);
             }
             int volume = volumes.getOrDefault(who, 100);
             if (!small && volume != 100) {
@@ -1278,10 +2529,11 @@ public class MainActivity extends Activity {
         Object volume = label.getTag();
         label.setContentDescription(label.getText() + (talking ? ", parle" : "") + (volume == null ? "" : (String) volume));
         int tab = line.indexOf('\t');
-        if (!small && tab > 5) {
+        if (!small && tab > 6) {
             TextView q = (TextView) row.getChildAt(2);
-            q.setText(line.substring(5, tab));
-            q.setTextColor(getColor(line.charAt(4) == '1' ? R.color.hangup : R.color.muted));
+            q.setText(line.substring(6, tab));
+            q.setTextColor(getColor(line.charAt(4) == '1' ? R.color.hangup : R.color.idle));
+            ((SignalBars) row.getChildAt(3)).set(line.charAt(5) - '0');
         }
     }
 
@@ -1385,6 +2637,13 @@ public class MainActivity extends Activity {
         super.onPause();
         inFront = false;
         syncOverlay();
+    }
+
+    /** The theme's borderless ripple, as a background resource. */
+    private int ripple() {
+        TypedValue v = new TypedValue();
+        getTheme().resolveAttribute(android.R.attr.selectableItemBackgroundBorderless, v, true);
+        return v.resourceId;
     }
 
     private int dp(int v) {

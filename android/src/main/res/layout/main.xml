@@ -457,7 +457,7 @@
 
 <!-- The call's chat, kept while someone is in the call: a sheet rising from the bottom, its
      messages above the field (the keyboard pushes both up). -->
-<LinearLayout
+<app.sight.Sheet
     android:id="@+id/chat_sheet"
     style="@style/Sheet">
 
@@ -502,6 +502,68 @@
         </LinearLayout>
     </ScrollView>
 
+    <!-- Our files being sent: name, progress, a cross to stop (or dismiss a failed one). -->
+    <LinearLayout
+        android:id="@+id/chat_uploads"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:paddingHorizontal="16dp"
+        android:visibility="gone" />
+
+    <!-- The message being answered, above the field until sent or crossed out. -->
+    <LinearLayout
+        android:id="@+id/chat_reply"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginHorizontal="16dp"
+        android:layout_marginTop="6dp"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:visibility="gone">
+
+        <View
+            android:layout_width="3dp"
+            android:layout_height="match_parent"
+            android:layout_marginEnd="10dp"
+            android:background="@color/voice" />
+
+        <TextView
+            android:id="@+id/chat_reply_text"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:ellipsize="end"
+            android:maxLines="2"
+            android:textColor="@color/muted"
+            android:textSize="13sp" />
+
+        <ImageButton
+            android:id="@+id/chat_reply_cancel"
+            style="@style/IconButton"
+            android:layout_width="40dp"
+            android:layout_height="40dp"
+            android:contentDescription="Ne plus répondre"
+            android:src="@drawable/ic_close" />
+    </LinearLayout>
+
+    <!-- Names matching the "@…" being typed: a tap completes it. -->
+    <HorizontalScrollView
+        android:id="@+id/chat_mentions"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="6dp"
+        android:paddingHorizontal="12dp"
+        android:scrollbars="none"
+        android:visibility="gone">
+
+        <LinearLayout
+            android:id="@+id/chat_mention_list"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal" />
+    </HorizontalScrollView>
+
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
@@ -510,24 +572,43 @@
         android:paddingHorizontal="12dp"
         android:paddingVertical="10dp">
 
-        <EditText
-            android:id="@+id/chat_text"
+        <!-- The field's pill holds the paperclip at its start: the text takes the rest. -->
+        <LinearLayout
             android:layout_width="0dp"
             android:layout_height="48dp"
             android:layout_marginEnd="8dp"
             android:layout_weight="1"
             android:background="@drawable/pill"
             android:backgroundTint="@color/line"
-            android:hint="Écrire un message…"
-            android:imeOptions="actionSend"
-            android:importantForAutofill="no"
-            android:inputType="textShortMessage|textCapSentences"
-            android:maxLength="500"
-            android:paddingHorizontal="18dp"
-            android:singleLine="true"
-            android:textColor="@color/text"
-            android:textColorHint="@color/idle"
-            android:textSize="15sp" />
+            android:gravity="center_vertical"
+            android:orientation="horizontal">
+
+            <ImageButton
+                android:id="@+id/chat_attach"
+                style="@style/IconButton"
+                android:layout_width="44dp"
+                android:layout_marginStart="2dp"
+                android:contentDescription="Envoyer des fichiers"
+                android:src="@drawable/ic_paperclip" />
+
+            <EditText
+                android:id="@+id/chat_text"
+                android:layout_width="0dp"
+                android:layout_height="match_parent"
+                android:layout_weight="1"
+                android:background="@null"
+                android:hint="Écrire un message…"
+                android:imeOptions="actionSend"
+                android:importantForAutofill="no"
+                android:inputType="textShortMessage|textCapSentences"
+                android:maxLength="500"
+                android:paddingStart="2dp"
+                android:paddingEnd="16dp"
+                android:singleLine="true"
+                android:textColor="@color/text"
+                android:textColorHint="@color/idle"
+                android:textSize="15sp" />
+        </LinearLayout>
 
         <ImageButton
             android:id="@+id/chat_send"
@@ -541,10 +622,10 @@
             android:stateListAnimator="@null"
             android:tint="@color/bg" />
     </LinearLayout>
-</LinearLayout>
+</app.sight.Sheet>
 
 <!-- The settings, before and during the call: a sheet too. Each says what it does and costs; saved. -->
-<LinearLayout
+<app.sight.Sheet
     android:id="@+id/settings_sheet"
     style="@style/Sheet">
 
@@ -703,7 +784,7 @@
         </LinearLayout>
     </LinearLayout>
     </ScrollView>
-</LinearLayout>
+</app.sight.Sheet>
 
 <!-- One video full screen (a tap on its tile); a tap closes it. -->
 <FrameLayout
@@ -733,5 +814,42 @@
         android:paddingVertical="4dp"
         android:textColor="@color/text"
         android:textSize="14sp" />
+</FrameLayout>
+
+<!-- An image of the chat in grand (a tap on its thumbnail); a tap closes it. -->
+<FrameLayout
+    android:id="@+id/image_full"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:background="#000000"
+    android:clickable="true"
+    android:elevation="16dp"
+    android:focusable="true"
+    android:visibility="gone">
+
+    <ImageView
+        android:id="@+id/image_full_image"
+        android:layout_width="match_parent"
+        android:layout_height="match_parent"
+        android:contentDescription="Image en grand"
+        android:scaleType="fitCenter" />
+
+    <ImageButton
+        android:id="@+id/image_full_close"
+        style="@style/IconButton"
+        android:layout_gravity="top|end"
+        android:layout_margin="8dp"
+        android:background="@drawable/circle"
+        android:backgroundTint="#99000000"
+        android:contentDescription="Fermer l’image"
+        android:src="@drawable/ic_close"
+        android:tint="@color/text" />
+
+    <Button
+        android:id="@+id/image_full_save"
+        style="@style/Small"
+        android:layout_gravity="bottom|center_horizontal"
+        android:layout_marginBottom="24dp"
+        android:text="Enregistrer" />
 </FrameLayout>
 </FrameLayout>

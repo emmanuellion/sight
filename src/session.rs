@@ -66,11 +66,23 @@ const DIRECT_SHOWN: Duration = Duration::from_secs(5);
 const LOSS_WINDOW: u32 = 100;
 /// A loss measure shows this long after it was made: they may have stopped talking.
 const LOSS_SHOWN: Duration = Duration::from_secs(10);
+/// Presence flag: "send me what goes through the server (video, screen sound) straight": the
+/// direct path from you is as good as the server's. Only in a call of two.
+const DIRECT: u8 = 8;
+/// Their packets came straight this recently: the direct path is up, what goes through the
+/// server can go straight instead.
+const DIRECT_ALIVE: Duration = Duration::from_secs(3);
+/// Packets sent both ways per measure of the two paths: half a second of talking. Silent, the
+/// presences (one every 2 s) make one in 20 s.
+const PATH_WINDOW: u32 = 50;
+const PATH_SILENT: (u32, Duration) = (10, Duration::from_secs(20));
 
 #[cfg(feature = "video")]
 mod video;
 #[cfg(feature = "video")]
 pub use video::{Video, VideoFeed, VideoOut};
+mod files;
+pub use files::{SharedFile, Transfer, safe_name};
 
 /// Another player, as last heard: their presence every 2 s, their voice as it comes.
 struct Member {
@@ -83,8 +95,12 @@ struct Member {
     deafened: bool,
     seen: Instant,
     spoke: Option<Instant>,
-    /// Their last packet that came straight from them, not through the server.
+    /// Their last packet that came straight from them, not through the server, and from where.
     direct: Option<Instant>,
+    addr: Option<SocketAddr>,
+    /// They asked for what goes through the server, straight (DIRECT in their presence).
+    wants_direct: bool,
+    paths: Paths,
     /// Their round trip to the server (ms), as they last told.
     ping: Option<u16>,
     loss: Loss,
@@ -100,6 +116,9 @@ impl Member {
             seen: now,
             spoke: None,
             direct: None,
+            addr: None,
+            wants_direct: false,
+            paths: Paths::new(now),
             ping: None,
             loss: Loss::default(),
         }
@@ -145,6 +164,58 @@ impl Loss {
     }
 }
 
+/// How their packets sent both ways (voice, presence) reach us by each path: the direct one is
+/// good while it loses no more than the server's and is not slower.
+struct Paths {
+    /// The last ones: number, first arrival, paths it came by (1 direct, 2 server). Voice in the
+    /// first 64, presence in the last 4.
+    recent: [(u32, Instant, u8); 68],
+    unique: u32,
+    /// Copies received by each path (direct, server), and how late each path's second copies
+    /// were in all (µs).
+    got: [u32; 2],
+    late: [u64; 2],
+    since: Instant,
+    /// The last measure's verdict; None before the first.
+    good: Option<bool>,
+}
+
+impl Paths {
+    fn new(now: Instant) -> Paths {
+        Paths { recent: [(0, now, 0); 68], unique: 0, got: [0; 2], late: [0; 2], since: now, good: None }
+    }
+
+    fn heard(&mut self, seq: u32, direct: bool, now: Instant) {
+        let path = if direct { 0 } else { 1 };
+        let slot = match seq & PRESENCE {
+            0 => seq as usize % 64,
+            _ => 64 + seq as usize % 4,
+        };
+        let r = &mut self.recent[slot];
+        if r.2 != 0 && r.0 == seq {
+            if r.2 & (1 << path) == 0 {
+                r.2 |= 1 << path;
+                self.got[path] += 1;
+                self.late[path] += now.duration_since(r.1).as_micros() as u64;
+            }
+            return;
+        }
+        *r = (seq, now, 1 << path);
+        self.unique += 1;
+        self.got[path] += 1;
+        let (few, slow) = PATH_SILENT;
+        if self.unique >= PATH_WINDOW || (self.unique >= few && self.since.elapsed() >= slow) {
+            let [d, s] = self.got.map(|g| g as i64);
+            let lost = |got: i64| (self.unique as i64 - got) * 100 / self.unique as i64;
+            // Mean lateness of the direct copies over the server's, per packet both brought.
+            let both = (d + s - self.unique as i64).max(1);
+            let slower_ms = (self.late[0] as i64 - self.late[1] as i64) / both / 1000;
+            self.good = Some(d > 0 && lost(d) <= lost(s) + 5 && slower_ms < 15);
+            (self.unique, self.got, self.late, self.since) = (0, [0; 2], [0; 2], now);
+        }
+    }
+}
+
 /// `base`, else "base (2)", "base (3)"…: the first that is not `taken`.
 fn unique(base: &str, taken: impl Fn(&str) -> bool) -> String {
     if base.is_empty() || !taken(base) {
@@ -159,11 +230,58 @@ pub const CHAT_TEXT: usize = 1000;
 const CHAT_GIVE_UP: Duration = Duration::from_secs(10);
 
 /// One chat message. An empty `name`: a note from sight itself (a message that could not go).
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct ChatLine {
     pub name: String,
     pub text: String,
     pub me: bool,
+    /// Its number in the call's chat, what answers and reactions point at; None for sight's notes.
+    pub index: Option<u32>,
+    /// The message it answers: its number, its author and its text as shown here.
+    pub reply: Option<(u32, String, String)>,
+    /// A file shared (`text` names it).
+    pub file: Option<SharedFile>,
+    pub reactions: Vec<Reaction>,
+    /// It names us (@name, or @tous) or answers one of ours: shown apart, with a sound.
+    pub mention: bool,
+}
+
+/// An emoji under a message, and who put it there.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Reaction {
+    pub emoji: String,
+    pub names: Vec<String>,
+    /// Ours among them: clicking it again takes it back.
+    pub mine: bool,
+}
+
+/// The chat's message body: "name\ntext", or with something more first, unseen by older
+/// clients: "\x1f" what "\x1f" name "\n" text. What: "r12" answers message 12, "f…" a shared
+/// file (SharedFile::meta). A reaction, "\x1fe12.👍\x1fname", has no text and no line break:
+/// older clients drop it.
+fn parse_body(body: &str) -> Option<(Option<&str>, &str, &str)> {
+    let Some(rest) = body.strip_prefix('\x1f') else {
+        let (name, text) = body.split_once('\n')?;
+        return Some((None, name, text));
+    };
+    let (meta, rest) = rest.split_once('\x1f')?;
+    let (name, text) = rest.split_once('\n').unwrap_or((rest, ""));
+    Some((Some(meta), name, text))
+}
+
+fn line_at(lines: &mut [ChatLine], index: u32) -> Option<&mut ChatLine> {
+    lines.iter_mut().rev().find(|l| l.index == Some(index))
+}
+
+/// `text` names `name` (@Léa, any case, not @Léanne nor an address) or everyone (@tous).
+fn mentions(text: &str, name: &str) -> bool {
+    let text = text.to_lowercase();
+    ["tous", &name.to_lowercase()].iter().any(|n| {
+        let at = format!("@{n}");
+        (text.match_indices(&at)).any(|(i, _)| {
+            !text[..i].ends_with(char::is_alphanumeric) && !text[i + at.len()..].starts_with(char::is_alphanumeric)
+        })
+    })
 }
 
 /// The call's chat as the server keeps it (see CHAT): only while someone is in the call.
@@ -176,7 +294,16 @@ struct Chat {
     have: u32,
     /// Ours the server has not answered yet: `[CHAT, message]`, the text, when it was written.
     pending: Vec<(Vec<u8>, String, Instant)>,
+    /// One more at every change, reactions included: the apps redraw then.
+    version: u64,
+    /// Reactions as they stand: (message, emoji, who). Sent again, a reaction is taken back.
+    reacted: std::collections::HashSet<(u32, String, [u8; 8])>,
+    /// The history is in (the server said so, see CHAT_SYNC): what comes next is news.
+    synced: bool,
 }
+
+/// An older server never says the history is in: taken as in after this long.
+const HISTORY_FOR: Duration = Duration::from_secs(10);
 
 /// One row of the participant list (and of the overlay).
 #[derive(Clone, Debug, PartialEq)]
@@ -216,7 +343,21 @@ impl Person {
 
     /// A connection worth a red: slow, or losing voice.
     pub fn poor(&self) -> bool {
-        self.ping.is_some_and(|p| p > 150) || self.loss.is_some_and(|l| l >= 5)
+        self.bars() == Some(1)
+    }
+
+    /// Their connection as signal bars: 3 good (green), 2 fair (orange), 1 poor (red); None
+    /// until known.
+    pub fn bars(&self) -> Option<u8> {
+        if self.ping.is_none() && self.loss.is_none() {
+            return None;
+        }
+        let (ping, loss) = (self.ping.unwrap_or(0), self.loss.unwrap_or(0));
+        Some(match () {
+            _ if ping > 150 || loss >= 5 => 1,
+            _ if ping > 80 || loss >= 2 => 2,
+            _ => 3,
+        })
     }
 }
 
@@ -239,8 +380,8 @@ struct Shared {
     started: Instant,
     /// Join and leave sounds waiting to be played, 48 kHz.
     chimes: Mutex<VecDeque<f32>>,
-    /// The leave [0] and join [1] sounds.
-    chime_sounds: [Vec<f32>; 2],
+    /// The leave [0], join [1] and mention [2] sounds.
+    chime_sounds: [Vec<f32>; 3],
     /// Volumes set by name (default 1): kept if they leave and come back during the call.
     /// Two players with the same name share theirs.
     volumes: Mutex<HashMap<String, f32>>,
@@ -279,6 +420,8 @@ struct Shared {
     /// Players whose version differs from ours, (name, version), as the server last said.
     versions: Mutex<Vec<(String, String)>>,
     chat: Mutex<Chat>,
+    /// Files sent and fetched during the call.
+    files: Mutex<files::Transfers>,
     /// Our round trip to the server in ms (keepalive to its answer); u32::MAX until measured.
     rtt: AtomicU32,
     /// Last failure of the mic [0] and output [1] streams (e.g. headset unplugged): that stream
@@ -305,7 +448,7 @@ impl Shared {
             gone: Mutex::default(),
             started: Instant::now(),
             chimes: Mutex::new(VecDeque::with_capacity(RATE as usize)),
-            chime_sounds: [false, true].map(chime_sound),
+            chime_sounds: [[880.0, 587.3], [587.3, 880.0], [1318.5, 1760.0]].map(chime_sound),
             volumes: Mutex::default(),
             seq: AtomicU32::new(0),
             level: AtomicU32::new(0),
@@ -328,6 +471,7 @@ impl Shared {
             video: Default::default(),
             versions: Mutex::default(),
             chat: Mutex::default(),
+            files: Mutex::default(),
             rtt: AtomicU32::new(u32::MAX),
         }
     }
@@ -590,32 +734,40 @@ impl Session {
     /// CHAT_TEXT bytes). It shows in `chat` once the server has it, sealed like the voice:
     /// the server keeps it for whoever joins until the call empties, without reading it.
     pub fn send_chat(&self, text: &str) {
-        let mut kept = String::new();
-        for c in text.trim().chars().filter(|c| !c.is_control()) {
-            if kept.len() + c.len_utf8() > CHAT_TEXT {
-                break;
-            }
-            kept.push(c);
-        }
-        let sh = &self.shared;
-        let seq = sh.relay_seq.fetch_add(1, Relaxed); // a nonce of its own, like video's
-        if kept.is_empty() || seq >= PRESENCE {
-            return;
-        }
-        let body = [sh.name.as_bytes(), b"\n", kept.as_bytes()].concat();
-        let mut pkt = vec![0; 1 + HEADER + body.len() + TAG];
-        pkt[0] = CHAT;
-        pkt[1 + HEADER..][..body.len()].copy_from_slice(&body);
-        seal_voice(&sh.cipher, sh.id, seq, &mut pkt[1..], body.len());
-        let _ = sh.sock.send_to(&pkt, sh.server);
-        let mut chat = sh.chat.lock().unwrap();
-        chat.pending.push((pkt, kept, Instant::now()));
+        self.shared.send_body(None, text);
     }
 
-    /// The chat from message `from` on (0: all of it). Grows only: keep the count shown.
+    /// Answers message `to` (ChatLine::index) with `text`.
+    pub fn send_reply(&self, to: u32, text: &str) {
+        if !text.trim().is_empty() {
+            self.shared.send_body(Some(&format!("r{to}")), text);
+        }
+    }
+
+    /// Puts `emoji` under message `to`, or takes it back if it is ours already.
+    pub fn react(&self, to: u32, emoji: &str) {
+        let emoji: String = emoji.chars().filter(|c| !c.is_control() && *c != '\x1f').collect();
+        if !emoji.is_empty() && emoji.len() <= 32 {
+            self.shared.send_body(Some(&format!("e{to}.{emoji}")), "");
+        }
+    }
+
+    /// The chat from message `from` on (0: all of it). Lines are only added, but reactions change
+    /// those shown: take it all again when `chat_version` changes.
     pub fn chat(&self, from: usize) -> Vec<ChatLine> {
         let chat = self.shared.chat.lock().unwrap();
         chat.lines.get(from..).unwrap_or_default().to_vec()
+    }
+
+    /// Changes with every message, reaction and note.
+    pub fn chat_version(&self) -> u64 {
+        self.shared.chat.lock().unwrap().version
+    }
+
+    /// The chat's history is in: what was there when we joined came, the next messages are
+    /// news (unread, notified). After 10 s at most with an older server.
+    pub fn chat_synced(&self) -> bool {
+        self.shared.chat.lock().unwrap().synced || self.shared.started.elapsed() > HISTORY_FOR
     }
 
     /// Everyone in the call: us first, then the others by name. A newcomer shows up with their
@@ -637,6 +789,56 @@ impl Session {
 }
 
 impl Shared {
+    /// A chat message to everyone (control characters removed, cut at CHAT_TEXT bytes), with
+    /// `meta` first if any (see `parse_body`); no text: a reaction. Sealed like the voice.
+    fn send_body(&self, meta: Option<&str>, text: &str) {
+        let mut kept = String::new();
+        for c in text.trim().chars().filter(|c| !c.is_control()) {
+            if kept.len() + c.len_utf8() > CHAT_TEXT {
+                break;
+            }
+            kept.push(c);
+        }
+        let seq = self.relay_seq.fetch_add(1, Relaxed); // a nonce of its own, like video's
+        if (kept.is_empty() && meta.is_none()) || seq >= PRESENCE {
+            return;
+        }
+        let body = match (meta, kept.is_empty()) {
+            (None, _) => format!("{}\n{kept}", self.name),
+            (Some(m), true) => format!("\x1f{m}\x1f{}", self.name),
+            (Some(m), false) => format!("\x1f{m}\x1f{}\n{kept}", self.name),
+        };
+        let mut pkt = vec![0; 1 + HEADER + body.len() + TAG];
+        pkt[0] = CHAT;
+        pkt[1 + HEADER..][..body.len()].copy_from_slice(body.as_bytes());
+        seal_voice(&self.cipher, self.id, seq, &mut pkt[1..], body.len());
+        let _ = self.sock.send_to(&pkt, self.server);
+        let note = if kept.is_empty() { "réaction".into() } else { kept };
+        self.chat.lock().unwrap().pending.push((pkt, note, Instant::now()));
+    }
+
+    /// Where what goes through the server goes instead, if anywhere: straight to the one other
+    /// player, when they asked for it (their path from us is good) and theirs reach us straight.
+    /// Only to the address the server gave: a replayed packet from a forged address changes nothing.
+    fn straight(&self) -> Option<SocketAddr> {
+        let members = self.members.lock().unwrap();
+        let peers = self.peers.lock().unwrap();
+        let mut all = members.values();
+        let (Some(m), None, [p]) = (all.next(), all.next(), &peers[..]) else { return None };
+        let alive = m.direct.is_some_and(|t| t.elapsed() < DIRECT_ALIVE);
+        (m.wants_direct && alive && m.addr == Some(*p)).then_some(*p)
+    }
+
+    /// We ask the one other player for their video straight: their packets reach us straight,
+    /// and (once measured) no worse than through the server.
+    fn want_direct(&self) -> bool {
+        let members = self.members.lock().unwrap();
+        let mut all = members.values();
+        let (Some(m), None) = (all.next(), all.next()) else { return false };
+        let alive = m.direct.is_some_and(|t| t.elapsed() < DIRECT_ALIVE);
+        alive && m.paths.good != Some(false)
+    }
+
     fn others(&self) -> Vec<Person> {
         // Members first, like mix() on the audio thread: the other order could deadlock with it.
         let members = self.members.lock().unwrap();
@@ -668,8 +870,11 @@ impl Shared {
     fn send_presence_flags(&self, sock: &UdpSocket, seq: u32, extra: u8) {
         let name = self.name.as_bytes(); // NAME_MAX characters, up to 4 bytes each
         let mut pkt = [0; HEADER + 1 + 4 * NAME_MAX + TAG];
-        pkt[HEADER] =
-            self.muted.load(Relaxed) as u8 | (self.deafened.load(Relaxed) as u8) << 1 | extra;
+        let direct = if self.want_direct() { DIRECT } else { 0 };
+        pkt[HEADER] = self.muted.load(Relaxed) as u8
+            | (self.deafened.load(Relaxed) as u8) << 1
+            | extra
+            | direct;
         pkt[HEADER + 1..][..name.len()].copy_from_slice(name);
         let len = seal_voice(&self.cipher, self.id, seq, &mut pkt, 1 + name.len());
         let _ = sock.send_to(&pkt[..len], self.server);
@@ -679,7 +884,8 @@ impl Shared {
     }
 
     /// Seals `payload` with the next relay sequence number and sends it to the server only: it
-    /// redistributes video and screen sound, so our upload carries them once.
+    /// redistributes video and screen sound, so our upload carries them once. In a call of two,
+    /// straight to the other when the direct path is good (see `straight`): no server's detour.
     fn send_relayed(&self, payload: &[u8]) {
         let seq = self.relay_seq.fetch_add(1, Relaxed);
         if seq >= PRESENCE {
@@ -688,7 +894,7 @@ impl Shared {
         let mut pkt = [0; 1500];
         pkt[HEADER..HEADER + payload.len()].copy_from_slice(payload);
         let len = seal_voice(&self.cipher, self.id, seq, &mut pkt, payload.len());
-        let _ = self.sock.send_to(&pkt[..len], self.server);
+        let _ = (self.sock).send_to(&pkt[..len], self.straight().unwrap_or(self.server));
     }
 
     /// A packet from another player, `direct` from them rather than through the server:
@@ -699,7 +905,7 @@ impl Shared {
         id: [u8; 8],
         seq: u32,
         payload: &'a [u8],
-        direct: bool,
+        direct: Option<SocketAddr>,
     ) -> Option<(Track, u32, &'a [u8])> {
         if self.gone.lock().unwrap().contains(&id) {
             return None; // hung up: packets still on the way must not bring them back
@@ -711,8 +917,12 @@ impl Shared {
         }
         let m = members.entry(id).or_insert_with(|| Member::new(now));
         m.seen = now;
-        if direct {
-            m.direct = Some(now);
+        if let Some(from) = direct {
+            (m.direct, m.addr) = (Some(now), Some(from));
+        }
+        // Sent both ways (voice, presence): a measure of each path.
+        if seq & PRESENCE != 0 || seq & VIDEO == 0 {
+            m.paths.heard(seq, direct.is_some(), now);
         }
         if seq & (PRESENCE | VIDEO) == 0 {
             m.spoke = Some(now);
@@ -742,6 +952,7 @@ impl Shared {
             }
             m.muted = flags & 1 != 0;
             m.deafened = flags & 2 != 0;
+            m.wants_direct = flags & DIRECT != 0;
             let raw = std::str::from_utf8(name)
                 .ok()
                 .and_then(clean_name)
@@ -762,7 +973,12 @@ impl Shared {
     /// Queues the join (`true`) or leave sound. Made once (see `chime_sound`): it is queued while
     /// the player list is locked, which the audio thread waits on.
     fn chime(&self, join: bool) {
-        let sound = &self.chime_sounds[join as usize];
+        self.play(join as usize);
+    }
+
+    /// 0 leave, 1 join, 2 mention.
+    fn play(&self, which: usize) {
+        let sound = &self.chime_sounds[which];
         let mut chimes = self.chimes.lock().unwrap();
         // A second at most waiting: a flood of new ids (a buggy or hostile client) stays quiet.
         if chimes.len() < RATE as usize {
@@ -792,19 +1008,13 @@ impl Shared {
         let epoch: [u8; 4] = head[1..5].try_into().unwrap();
         let index = u32::from_be_bytes(head[5..9].try_into().unwrap());
         let nonce = sealed.get(1..HEADER).map(<[u8]>::to_vec);
-        let line = open_voice(&self.cipher, sealed).and_then(|(id, _, body)| {
-            let (name, text) = std::str::from_utf8(body).ok()?.split_once('\n')?;
-            let me = id == self.id;
-            // As shown in the call ("Léa (2)"), else as sent: they may have left since.
+        let opened = open_voice(&self.cipher, sealed).and_then(|(id, _, body)| {
+            let body = std::str::from_utf8(body).ok()?.to_owned();
+            // As shown in the call ("Léa (2)"): they may have left since. Before the chat's lock.
             let shown = (self.members.lock().unwrap().get(&id))
                 .map(|m| m.name.clone())
                 .filter(|n| !n.is_empty());
-            let name = match me {
-                true => self.name.clone(),
-                false => (shown.or_else(|| clean_name(name))).unwrap_or_else(|| "Quelqu'un".into()),
-            };
-            let text = text.chars().filter(|c| !c.is_control()).collect();
-            Some(ChatLine { name, text, me })
+            Some((id, body, shown))
         });
         let mut chat = self.chat.lock().unwrap();
         if let Some(n) = nonce {
@@ -812,13 +1022,104 @@ impl Shared {
         }
         if epoch != chat.epoch {
             (chat.epoch, chat.have) = (epoch, 0); // the call emptied while we were away
+            // Its messages are numbered from 0 again: our reactions to the old ones would take
+            // back the first ones to the new.
+            chat.reacted.clear();
         }
         if index != chat.have {
             return false; // a copy, or one we missed something before: the next sync brings them in order
         }
         chat.have += 1;
-        chat.lines.extend(line); // one we cannot read still counts, or we would wait for it forever
+        // One we cannot read still counts, or we would wait for it forever.
+        let news = chat.synced || self.started.elapsed() > HISTORY_FOR;
+        if let Some((id, body, shown)) = opened
+            && self.chat_message(&mut chat, index, id, &body, shown)
+            && news
+        {
+            self.play(2);
+        }
+        chat.version += 1;
         (chat.have as usize).is_multiple_of(crate::CHAT_BATCH)
+    }
+
+    /// Message `index` of the chat, from player `id` (`shown`: their name in the call, if there):
+    /// a line, or a reaction to one. True if it names us.
+    fn chat_message(&self, chat: &mut Chat, index: u32, id: [u8; 8], body: &str, shown: Option<String>) -> bool {
+        let Some((meta, name, text)) = parse_body(body) else { return false };
+        let me = id == self.id;
+        let name = match me {
+            true => self.name.clone(),
+            false => (shown.or_else(|| clean_name(name))).unwrap_or_else(|| "Quelqu'un".into()),
+        };
+        let text: String = text.chars().filter(|c| !c.is_control()).collect();
+        let (what, rest) = meta.and_then(|m| m.split_at_checked(1)).unwrap_or(("", ""));
+        let mut line = ChatLine { name, text, me, index: Some(index), ..Default::default() };
+        match what {
+            "e" => {
+                let Some((to, emoji)) = rest.split_once('.') else { return false };
+                let Ok(to) = to.parse::<u32>() else { return false };
+                if emoji.is_empty() || emoji.len() > 32 || emoji.contains(char::is_control) {
+                    return false;
+                }
+                let key = (to, emoji.to_string(), id);
+                let take_back = !chat.reacted.insert(key.clone());
+                if take_back {
+                    chat.reacted.remove(&key);
+                }
+                let Some(target) = line_at(&mut chat.lines, to) else { return false };
+                let pos = target.reactions.iter().position(|r| r.emoji == emoji);
+                match (take_back, pos) {
+                    (true, Some(p)) => {
+                        let r = &mut target.reactions[p];
+                        if let Some(n) = r.names.iter().position(|n| *n == line.name) {
+                            r.names.remove(n);
+                        }
+                        r.mine &= !me;
+                        if r.names.is_empty() {
+                            target.reactions.remove(p);
+                        }
+                    }
+                    (true, None) => {}
+                    (false, Some(p)) => {
+                        target.reactions[p].names.push(line.name);
+                        target.reactions[p].mine |= me;
+                    }
+                    (false, None) => target.reactions.push(Reaction {
+                        emoji: emoji.into(),
+                        names: vec![line.name],
+                        mine: me,
+                    }),
+                }
+                return false;
+            }
+            "r" => {
+                if let Some(to) = rest.parse::<u32>().ok()
+                    && let Some(t) = line_at(&mut chat.lines, to)
+                {
+                    let excerpt: String = t.text.chars().take(80).collect();
+                    line.mention = t.me && !me;
+                    line.reply = Some((to, t.name.clone(), excerpt));
+                }
+            }
+            "f" => line.file = SharedFile::parse(rest),
+            _ => {}
+        }
+        line.mention |= !me && mentions(&line.text, &self.name);
+        let mention = line.mention;
+        chat.lines.push(line);
+        mention
+    }
+
+    /// `[CHAT_SYNC, epoch, count]` from the server: once we have its `count` messages, the
+    /// history is in.
+    fn chat_end(&self, pkt: &[u8]) {
+        let [_, e0, e1, e2, e3, c0, c1, c2, c3] = *pkt else { return };
+        let count = u32::from_be_bytes([c0, c1, c2, c3]);
+        let mut chat = self.chat.lock().unwrap();
+        if !chat.synced && (count == 0 || ([e0, e1, e2, e3] == chat.epoch && chat.have >= count)) {
+            chat.synced = true;
+            chat.version += 1; // the apps take what came as already seen, then the rest as news
+        }
     }
 
     /// Asks the server for the messages after those we have.
@@ -831,16 +1132,20 @@ impl Shared {
     fn chat_tick(&self, sock: &UdpSocket) {
         self.chat_sync(sock);
         let mut chat = self.chat.lock().unwrap();
-        let Chat { lines, pending, .. } = &mut *chat;
+        let Chat { lines, pending, version, .. } = &mut *chat;
+        let before = lines.len();
         pending.retain(|(pkt, text, at)| {
             if at.elapsed() < CHAT_GIVE_UP {
                 let _ = sock.send_to(pkt, self.server);
                 return true;
             }
             let text = format!("Message non envoyé (serveur pas à jour ?) : {text}");
-            lines.push(ChatLine { name: String::new(), text, me: true });
+            lines.push(ChatLine { text, me: true, ..Default::default() });
             false
         });
+        if lines.len() > before {
+            *version += 1;
+        }
     }
 
     /// Nothing from them for MEMBER_TIMEOUT: they left, their row goes. Their decoders stay
@@ -857,9 +1162,8 @@ impl Shared {
     }
 }
 
-/// The join (`true`) or leave sound: two notes, up when someone arrives, down when someone goes.
-fn chime_sound(join: bool) -> Vec<f32> {
-    let notes = if join { [587.3, 880.0] } else { [880.0, 587.3] }; // D5, A5
+/// Two notes: up when someone arrives (D5, A5), down when someone goes, high for a mention.
+fn chime_sound(notes: [f32; 2]) -> Vec<f32> {
     let note_len = (CHIME.as_secs_f32() / 2.0 * RATE as f32) as usize;
     (notes.iter())
         .flat_map(|&f| {
@@ -1015,6 +1319,14 @@ fn receive(rx: UdpSocket, sh: &Shared, auth: &Key, mix: &Speakers) {
             }
             continue;
         }
+        if from == sh.server && pkt.first() == Some(&CHAT_SYNC) {
+            sh.chat_end(pkt);
+            continue;
+        }
+        if from == sh.server && matches!(pkt.first(), Some(&(FILE_NEW | FILE_PUT | FILE_GET))) {
+            sh.file_heard(pkt);
+            continue;
+        }
         if from == sh.server && pkt.first() == Some(&VERSIONS) {
             if let Some(v) = parse_versions(auth, pkt) {
                 *sh.versions.lock().unwrap() = v;
@@ -1024,7 +1336,7 @@ fn receive(rx: UdpSocket, sh: &Shared, auth: &Key, mix: &Speakers) {
         let Some((id, seq, payload)) = open_voice(&sh.cipher, pkt) else {
             continue;
         };
-        let Some((track, seq, sound)) = sh.heard(id, seq, payload, from != sh.server) else {
+        let Some((track, seq, sound)) = sh.heard(id, seq, payload, (from != sh.server).then_some(from)) else {
             continue;
         };
         let mut speakers = mix.lock().unwrap();
@@ -1937,6 +2249,15 @@ x")))
         .collect();
     assert_eq!(batch.iter().filter(|&&b| b).count(), 1);
     assert!(batch.last().unwrap()); // the 32nd
+
+    // The server says the history is in: once we have all its messages.
+    let end = |epoch: u8, count: u32| [&[CHAT_SYNC][..], &[epoch; 4], &count.to_be_bytes()].concat();
+    sh.chat_end(&end(2, 40));
+    assert!(!sh.chat.lock().unwrap().synced, "8 still to come");
+    sh.chat_end(&end(1, 32));
+    assert!(!sh.chat.lock().unwrap().synced, "another call's");
+    sh.chat_end(&end(2, 32));
+    assert!(sh.chat.lock().unwrap().synced);
 }
 
 /// A volume set by name scales that player alone; a player whose name has not arrived yet, or
@@ -2099,26 +2420,26 @@ fn join_and_leave_sounds() {
     let queued = |sh: &Shared| sh.chimes.lock().unwrap().drain(..).collect::<Vec<f32>>();
     let presence = |flags: u8| [&[flags][..], b"Alice"].concat();
 
-    sh.heard([1; 8], PRESENCE, &presence(0), false);
+    sh.heard([1; 8], PRESENCE, &presence(0), None);
     assert!(
         queued(&sh).is_empty(),
         "sound for someone already in the call"
     );
 
     sh.started = Instant::now() - SETTLING * 2;
-    sh.heard([2; 8], 0, &[0, 1, 0xF8], false); // voice first, name later: same
+    sh.heard([2; 8], 0, &[0, 1, 0xF8], None); // voice first, name later: same
     let join = queued(&sh);
     assert!(!join.is_empty(), "no sound when Bob joins");
-    sh.heard([2; 8], PRESENCE + 1, &presence(0), false);
+    sh.heard([2; 8], PRESENCE + 1, &presence(0), None);
     assert!(queued(&sh).is_empty(), "a second sound for the same player");
 
-    sh.heard([2; 8], BYE_SEQ, &presence(LEAVING), false);
+    sh.heard([2; 8], BYE_SEQ, &presence(LEAVING), None);
     let leave = queued(&sh);
     assert!(!leave.is_empty(), "no sound when Bob hangs up");
     assert_ne!(join, leave, "join and leave sound alike");
     assert_eq!(sh.others().len(), 1, "Bob still listed");
     assert!(
-        sh.heard([2; 8], 1, &[0, 1, 0xF8], false).is_none(),
+        sh.heard([2; 8], 1, &[0, 1, 0xF8], None).is_none(),
         "a late packet brought Bob back"
     );
     assert!(queued(&sh).is_empty());
@@ -2142,15 +2463,15 @@ fn same_names_and_connection_quality() {
     let presence = |name: &str| [&[0][..], name.as_bytes()].concat();
     let rows = || sh.others().into_iter().map(|p| (p.name.clone(), p.quality())).collect::<Vec<_>>();
 
-    sh.heard([1; 8], PRESENCE, &presence("Léa"), true);
-    sh.heard([2; 8], PRESENCE, &presence("Léa"), false);
-    sh.heard([3; 8], PRESENCE, &presence("Tom"), false);
-    sh.heard([1; 8], PRESENCE + 1, &presence("Léa"), true);
-    sh.heard([3; 8], VIDEO, &[STATS, 0, 42], false);
+    sh.heard([1; 8], PRESENCE, &presence("Léa"), Some(addr));
+    sh.heard([2; 8], PRESENCE, &presence("Léa"), None);
+    sh.heard([3; 8], PRESENCE, &presence("Tom"), None);
+    sh.heard([1; 8], PRESENCE + 1, &presence("Léa"), Some(addr));
+    sh.heard([3; 8], VIDEO, &[STATS, 0, 42], None);
     // Tom talks: one packet in ten never comes.
     for seq in (0..=100).filter(|s| s % 10 != 5) {
-        sh.heard([3; 8], seq, &[0, 1, 0xF8], false);
-        sh.heard([3; 8], seq, &[0, 1, 0xF8], true); // the other path's copy: not counted twice
+        sh.heard([3; 8], seq, &[0, 1, 0xF8], None);
+        sh.heard([3; 8], seq, &[0, 1, 0xF8], Some(addr)); // the other path's copy: not counted twice
     }
     assert_eq!(
         rows(),
@@ -2162,6 +2483,108 @@ fn same_names_and_connection_quality() {
     );
     assert!(sh.others()[2].poor());
     assert!(!sh.others()[0].poor());
+}
+
+/// Answers, reactions (taken back when sent again), mentions and files, as the server orders
+/// them; an older client's plain message still reads.
+#[test]
+fn chat_answers_reactions_and_mentions() {
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = sock.local_addr().unwrap();
+    let voice = random();
+    let sh = Shared::new(sock, addr, &voice, "Léa".into(), vec![], 0.01);
+    let mut index = 0u32;
+    let mut say = |id: [u8; 8], body: &str| {
+        let mut pkt = vec![0; 9 + HEADER + body.len() + TAG];
+        pkt[0] = CHAT;
+        pkt[5..9].copy_from_slice(&index.to_be_bytes());
+        pkt[9 + HEADER..][..body.len()].copy_from_slice(body.as_bytes());
+        seal_voice(&cipher(&voice), id, index, &mut pkt[9..], body.len());
+        sh.chat_heard(&mut pkt);
+        index += 1;
+    };
+    let me = sh.id;
+    say(me, "Léa\nsalut");
+    say([2; 8], "\x1fr0\x1fTom\nyo"); // answers ours: names us
+    say([2; 8], "\x1fe0.👍\x1fTom");
+    say(me, "\x1fe0.👍\x1fLéa");
+    say([3; 8], "\x1fe0.👍\x1fZoé");
+    say([3; 8], "\x1fe0.👍\x1fZoé"); // sent again: taken back
+    say([3; 8], "Zoé\n@léa tu viens ?");
+    say([3; 8], "Zoé\n@Léanne non");
+    let f = SharedFile::parse(&format!("{}.{}.5.photo.jpg", "01".repeat(8), "02".repeat(32))).unwrap();
+    say([3; 8], &format!("\x1ff{}\x1fZoé\n📎 photo.jpg", f.meta()));
+    let lines = sh.chat.lock().unwrap().lines.clone();
+    assert_eq!(lines.len(), 5, "reactions are not lines");
+    assert_eq!(lines[0].reactions, [Reaction { emoji: "👍".into(), names: vec!["Tom".into(), "Léa".into()], mine: true }]);
+    assert_eq!(lines[1].reply, Some((0, "Léa".into(), "salut".into())));
+    assert_eq!(lines.iter().map(|l| l.mention).collect::<Vec<_>>(), [false, true, true, false, false]);
+    assert_eq!(lines[4].file.as_ref(), Some(&f));
+    assert_eq!(lines[4].index, Some(8));
+    assert!(sh.chat.lock().unwrap().version >= 9);
+    assert!(mentions("Salut @TOUS !", "x") && !mentions("a@b.fr", "b"));
+}
+
+/// The server restarted (a new chat, numbered from 0 again): a reaction we had put on the old
+/// message 0 does not count as taking back the new message 0's.
+#[test]
+fn reactions_start_over_with_the_chat() {
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = sock.local_addr().unwrap();
+    let voice = random();
+    let sh = Shared::new(sock, addr, &voice, "Léa".into(), vec![], 0.01);
+    let say = |epoch: u8, index: u32, seq: u32, body: &str| {
+        let mut pkt = vec![0; 9 + HEADER + body.len() + TAG];
+        pkt[0] = CHAT;
+        pkt[1..5].fill(epoch);
+        pkt[5..9].copy_from_slice(&index.to_be_bytes());
+        pkt[9 + HEADER..][..body.len()].copy_from_slice(body.as_bytes());
+        seal_voice(&cipher(&voice), sh.id, seq, &mut pkt[9..], body.len());
+        sh.chat_heard(&mut pkt);
+    };
+    say(1, 0, 0, "Léa\nsalut");
+    say(1, 1, 1, "\x1fe0.👍\x1fLéa");
+    say(2, 0, 2, "Léa\nre");
+    say(2, 1, 3, "\x1fe0.👍\x1fLéa");
+    let lines = sh.chat.lock().unwrap().lines.clone();
+    assert_eq!(lines.last().unwrap().reactions.len(), 1, "the new message's reaction shows");
+}
+
+/// In a call of two, what goes through the server goes straight once the other asks for it
+/// (their path from us is good) and their packets reach us straight; back to the server when the
+/// direct path loses more than the server's.
+#[test]
+fn video_goes_straight_while_the_direct_path_is_good() {
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let server = sock.local_addr().unwrap();
+    let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    let sh = Shared::new(sock, server, &random(), "Léa".into(), vec![peer], 0.01);
+    let presence = |flags: u8| [&[flags][..], b"Tom"].concat();
+    sh.heard([2; 8], PRESENCE, &presence(0), None);
+    assert_eq!(sh.straight(), None, "nothing straight from Tom yet");
+    assert!(!sh.want_direct());
+    sh.heard([2; 8], PRESENCE + 1, &presence(DIRECT), Some(peer));
+    assert_eq!(sh.straight(), Some(peer));
+    assert!(sh.want_direct(), "direct before any measure");
+    // Tom talks: the direct path loses one packet in five, the server's none.
+    for seq in 0..PATH_WINDOW {
+        if seq % 5 != 0 {
+            sh.heard([2; 8], seq, &[0, 1, 0xF8], Some(peer));
+        }
+        sh.heard([2; 8], seq, &[0, 1, 0xF8], None);
+    }
+    assert!(!sh.want_direct(), "the server's path is better");
+    // Better again: direct asked for again.
+    for seq in PATH_WINDOW..3 * PATH_WINDOW {
+        sh.heard([2; 8], seq, &[0, 1, 0xF8], Some(peer));
+        sh.heard([2; 8], seq, &[0, 1, 0xF8], None);
+    }
+    assert!(sh.want_direct());
+    // A third player: everything through the server again.
+    sh.peers.lock().unwrap().push("127.0.0.1:10".parse().unwrap());
+    sh.heard([3; 8], PRESENCE, &presence(DIRECT), None);
+    assert_eq!(sh.straight(), None);
+    assert!(!sh.want_direct());
 }
 
 /// The sounds reach the speakers, mixed with the voices.

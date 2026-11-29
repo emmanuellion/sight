@@ -1,10 +1,11 @@
 # sight
 
-**Le chat vocal privé pour jouer en ligne : rapide, chiffré, sur invitation.**
+**Le chat vocal privé pour jouer entre amis : deux fois plus rapide que Discord, chiffré de bout
+en bout, sur votre propre serveur.**
 
-sight relie les joueurs directement entre eux quand c'est possible, et passe par votre propre serveur
-sinon. La voix est chiffrée de bout en bout : même le serveur ne peut pas l'écouter. Pas de compte,
-pas d'entreprise entre vous : une invitation suffit.
+Une invitation suffit : pas de compte, pas d'entreprise entre vous. sight relie les joueurs
+directement quand c'est possible et passe par votre serveur sinon. Même lui ne peut ni écouter la
+voix ni lire le chat ou les fichiers.
 
 | | sight | Discord |
 |---|---|---|
@@ -13,11 +14,7 @@ pas d'entreprise entre vous : une invitation suffit.
 | Compte nécessaire | Non | Oui |
 | Serveur | Le vôtre | Celui de Discord |
 
-→ Détails et méthode : [LATENCE.md](LATENCE.md)
-
-> [!TIP]
-> **Casque conseillé.** Sur haut-parleurs, cochez **Annulation d'écho** : vos amis ne s'entendront
-> pas en écho, au prix de 8 ms de latence (désactivée par défaut).
+→ Mesures et méthode : [LATENCE.md](LATENCE.md) · Nouveautés de chaque version : [CHANGELOG.md](CHANGELOG.md)
 
 ---
 
@@ -25,207 +22,178 @@ pas d'entreprise entre vous : une invitation suffit.
 
 Tout est sur la page [**Releases**](../../releases/latest).
 
-| Plateforme | Appli (fenêtre) | Version terminal (minimale) |
+| Plateforme | Appli | Version terminal (minimale) |
 |---|---|---|
-| Windows | `sight.exe` | `sight-terminal.exe` |
+| Windows 10+ | `sight.exe` | `sight-terminal.exe` |
 | macOS 12.3+ (Apple Silicon et Intel) | `sight.dmg` | `sight-terminal.dmg` |
 | Android 8+ | `sight.apk` | — |
+| Linux | — | à compiler (voir plus bas) |
 
-L'appli et la version terminal sont **aussi rapides l'une que l'autre** : la voix passe par le même
-code. L'appli est simplement plus confortable.
-
-Tout le monde doit avoir **la même version** (v0.6 ou plus) : entre une v0.6 et une plus ancienne,
-on ne s'entend pas. Depuis la v0.9 (avec un serveur à jour), l'appli prévient en rouge quand
-quelqu'un dans l'appel n'a pas la même version que vous, et dit laquelle.
-
-### Premier lancement
+Ensuite, **l'appli se met à jour toute seule** : un bouton **Installer** apparaît quand une
+nouvelle version sort. Tout le monde dans l'appel doit avoir la même version ; sight prévient en
+rouge quand ce n'est pas le cas.
 
 <details>
-<summary><b>Windows</b></summary>
+<summary><b>Premier lancement sur Windows</b></summary>
 
-1. Double-cliquer sur le `.exe`.
-2. SmartScreen s'affiche → **Informations complémentaires** → **Exécuter quand même**.
-3. Le pare-feu demande l'accès → **Autoriser**. Sinon la voix passe toujours par le serveur, un peu
-   plus lentement.
+1. Double-cliquer sur `sight.exe`. Le garder dans un dossier à vous (Téléchargements, Bureau…),
+   pas dans Program Files : les mises à jour le remplacent.
+2. SmartScreen s'affiche → **Informations complémentaires** → **Exécuter quand même**. Les mises à
+   jour suivantes ne le redemandent pas.
+3. Le pare-feu demande l'accès → **Autoriser**. Sinon tout passe par le serveur, un peu plus lentement.
 
 </details>
 
 <details>
-<summary><b>macOS</b></summary>
+<summary><b>Premier lancement sur macOS</b></summary>
 
-1. Ouvrir le `.dmg` et glisser l'appli dans **Applications**, puis la lancer depuis Applications.
-2. macOS refuse (appli non signée) → **Réglages Système** → **Confidentialité et sécurité** →
-   **Ouvrir quand même**, puis relancer.
-3. Accès au micro demandé → **Autoriser**. La version terminal s'ouvre dans le Terminal, c'est donc
-   le Terminal qui demande le micro.
-
-</details>
-
-<details>
-<summary><b>Android</b></summary>
-
-1. Télécharger `sight.apk` sur le téléphone et l'ouvrir. Autoriser l'installation depuis le
-   navigateur si Android le demande.
-2. Ensuite l'appli propose elle-même les nouvelles versions : un bouton **Mettre à jour** apparaît
-   avant d'entrer dans un appel. La première fois, Android demande d'autoriser sight à installer
-   des applis. Seule exception : depuis une version d'avant la v0.11 (appelée « voix », ou signée
-   avec l'ancienne clé), **désinstaller d'abord l'ancienne**, puis installer `sight.apk` à la main.
+1. Ouvrir le `.dmg` et glisser sight dans **Applications**.
+2. macOS refuse (appli non signée par Apple) → **Réglages Système** → **Confidentialité et
+   sécurité** → **Ouvrir quand même**, puis relancer.
+3. Autoriser le micro. Après une mise à jour, macOS peut redemander la caméra et l'écran.
 
 </details>
 
 <details>
-<summary><b>Linux</b> (version terminal, à compiler)</summary>
+<summary><b>Premier lancement sur Android</b></summary>
 
-```sh
-sudo apt install cmake libasound2-dev
-cargo run --release --bin client   # demande l'invitation
-```
+Télécharger `sight.apk` sur le téléphone et l'ouvrir (autoriser l'installation depuis le
+navigateur si Android le demande). Les versions suivantes s'installent depuis l'appli. Seule
+exception : depuis une version d'avant la v0.11, désinstaller d'abord l'ancienne.
 
 </details>
 
 ---
 
-## Utiliser sight
+## En trois gestes
 
-### L'appli (PC, Mac, Android)
-
-1. Copier l'invitation reçue, puis **Coller**. Seule l'adresse s'affiche, jamais la clé.
-2. Écrire **ton nom** : c'est lui que les autres voient. Il est obligatoire.
+1. **Coller** l'invitation reçue (seule l'adresse s'affiche, jamais la clé).
+2. Écrire **ton nom** : c'est lui que les autres voient.
 3. **Rejoindre**.
-4. Choisir le micro et la sortie dans les listes, même pendant l'appel. Si l'un d'eux lâche
-   (casque débranché, pilote planté), sight passe tout seul sur celui du système, sinon sur le
-   suivant qui marche, et l'affiche. Partout, y compris dans la version terminal.
-
-Pendant l'appel, la liste des joueurs s'affiche : l'initiale de celui qui parle est entourée de
-vert, et un micro ou un casque barré en rouge signale qui a coupé quoi. Trois boutons ronds en bas :
-**Micro**, **Son** et **Raccrocher** (rouges quand ils coupent).
-Micro coupé, rien ne part, mais la barre continue de bouger pour montrer que le micro marche. Les
-deux se réinitialisent au raccrochage.
-
-À côté de chaque joueur, sa connexion : son ping vers le serveur (le vôtre sur votre ligne),
-**direct** si sa voix vous arrive sans passer par le serveur, sinon **relais**, et la part de sa
-voix perdue en route quand il parle (« 3 % perdus »). En rouge au-delà de 150 ms ou de 5 % perdus.
-Deux joueurs du même nom apparaissent comme « Léa » et « Léa (2) », chacun avec son volume et sa
-caméra.
-
-Les réglages sont dans le panneau de gauche sur PC et Mac (le bouton en bas à gauche le cache ou
-l'affiche, retenu), et derrière l'icône en haut à droite sur Android. Deux réglages audio retenus : **Réduction de bruit** (+10 ms, activée) et
-**Annulation d'écho** (+8 ms, à cocher seulement sans casque). Pour la latence la plus basse,
-décochez les deux. Sur PC et Mac, **Thème** : Système (suit le mode clair ou sombre de l'ordinateur),
-Clair ou Sombre.
-
-La barre du micro montre votre niveau. Le **trait** est le seuil au-delà duquel la voix est
-envoyée : `−` et `+` le règlent (un curseur sur Android). L'appli retient l'invitation et le seuil,
-ainsi que les périphériques sur PC et Mac.
-
-Sur Android, l'appel passe comme un appel téléphonique : son volume est celui des appels, réglé à
-part du son du jeu ou des vidéos (les touches de volume le changent pendant l'appel). La sortie
-propose aussi l'**Écouteur du téléphone**, à porter à l'oreille. Sur Android 12 et plus, un casque
-Bluetooth passe en mode « appel » (micro et son ensemble, mono et de moindre qualité, comme au
-téléphone), pris dès qu'il se connecte, même en cours d'appel ; son micro apparaît aussi dans la
-liste. Débrancher ou éteindre un casque en cours d'appel repasse le micro et la sortie sur
-**Automatique**. Pendant un appel téléphonique, sight coupe le micro et le son, puis les remet comme
-avant à la fin. L'écran ne se met pas en veille tant que l'appli est affichée pendant un appel.
-
-**Chat** : pendant l'appel, on peut aussi s'écrire (un panneau à droite sur PC et Mac, qui monte du
-bas sur Android ; dans la version terminal, tout texte qui n'est pas une commande). Chiffré comme
-la voix, le serveur le garde sans pouvoir le lire, et le montre à ceux qui arrivent, tant que
-quelqu'un est dans l'appel : quand le dernier part, il est effacé. Il faut un serveur à jour. Son
-bouton l'ouvre ou le ferme ; fermé, une pastille compte les messages des autres arrivés depuis. Sur
-Android, quand sight n'est pas à l'écran, ces messages arrivent aussi en notification ; la toucher
-ouvre le chat.
-
-Un son de deux notes quand quelqu'un rejoint l'appel (montantes) ou le quitte (descendantes),
-vous compris.
-
-**Volume de chacun** : sur PC et Mac, `−` et `+` à côté de chaque joueur (de 0 à 200 %) ; sur
-Android, toucher le joueur ouvre un curseur. Retenu d'un appel à l'autre, par nom.
-
-Sur Android, **Automatique** suit le casque branché. L'appel continue écran éteint ou dans une autre
-appli : la notification « Appel sight en cours » permet de couper le micro ou de raccrocher. Fermer
-l'appli raccroche.
-
-### Caméra et partage d'écran
-
-Pendant l'appel, **Caméra** et **Écran** (verts quand ils sont actifs) dans la barre du bas, sur
-PC, Mac et Android.
-
-- **Écran** ouvre un panneau : la qualité (720p, 1080p… ou la taille de l'écran), le nombre
-  d'images par seconde (15, 30 ou 60) et **Partager aussi le son** (le jeu, une vidéo, sans les
-  voix de l'appel). Sur PC et Mac, aussi le choix de l'écran et le débit envoyé.
-- La caméra part en 640×360 à 30 images par seconde (environ 0,5 Mbit/s), droite que le
-  téléphone soit tenu en portrait ou en paysage. Sur Android, le bouton en haut à droite de
-  **Ta caméra** passe de la caméra avant à celle de dos.
-- Un téléphone qu'on tourne pendant le partage (un jeu en paysage) : l'image envoyée tourne aussi.
-- **PC et Mac** : l'appel s'affiche en grille dans la fenêtre, une tuile par joueur (sa caméra, ou
-  son initiale entourée de vert quand il parle) et une par écran partagé, les vôtres compris ; un
-  clic en agrandit une. Arrêter le partage depuis le système (barre des menus du Mac) éteint aussi
-  le bouton. **Android** : une grille dans l'appli, un toucher affiche
-  une vidéo en plein écran.
-- Deux modes, choisis tout seuls. Sans vidéo dans l'appel : **performance**, la voix passe le
-  plus vite possible. Dès qu'une caméra ou un écran est partagé : **qualité**, les images
-  s'affichent à un rythme régulier même si le réseau hoquette (environ 60 ms de mise en
-  mémoire), et la voix de celui qui partage attend d'autant pour rester synchro avec son image.
-  Quand la vidéo s'arrête, la voix rattrape son retard sans coupure.
-- Réseau qui faiblit (images perdues, connexion qui sature) : la vidéo envoyée baisse d'un cran
-  (taille et débit), jusqu'à trois fois, en gardant le même nombre d'images par seconde. Elle
-  remonte d'un cran après 10 s sans problème.
-- La vidéo et le son de l'écran passent par le serveur, chiffrés comme la voix : chacun n'envoie
-  son image qu'une fois. Le son d'un écran partagé s'entend aussi dans la version terminal.
-- Autorisations demandées la première fois : caméra et enregistrement de l'écran (Mac) ; caméra,
-  puis la capture de l'écran à chaque partage (Android, c'est le système qui l'impose).
-- Le son de l'écran : Windows 10 (mise à jour de mai 2020) et plus, macOS 13 et plus, Android 10
-  et plus. Sur Android, une appli peut refuser qu'on capture son son.
-
-La version terminal ne montre pas la vidéo.
-
-### L'overlay : qui parle, par-dessus le jeu
-
-Comme celui de Discord : une petite liste des joueurs en haut à gauche de l'écran, au premier plan,
-où le nom de celui qui parle s'allume en vert.
-
-- **PC et Mac** : affiché pendant les appels, sauf si vous coupez **Overlay en jeu** dans la
-  partie Audio (choix retenu). Il ne prend jamais le clavier ni la souris au jeu : les clics le
-  traversent. **Opacité du fond de l'overlay** (`−`/`+`, de 0 à 100 %) règle sa transparence.
-- **Android** : activer **Overlay en jeu** dans la partie Audio, puis autoriser sight
-  dans le réglage qu'Android ouvre. La liste flotte au-dessus du jeu dès que vous quittez l'appli, et
-  laisse passer les touches.
-
-> [!NOTE]
-> Sur PC, un jeu en **plein écran exclusif** passe par-dessus toutes les fenêtres, l'overlay compris :
-> choisir le mode **fenêtré sans bordure** (« borderless ») du jeu. Discord, lui, dessine dans le jeu
-> en y injectant du code, ce que sight ne fait pas (et que certains anti-triche refusent).
-
-### La version terminal
-
-- Au lancement, coller l'invitation, écrire son nom, puis choisir le micro et la sortie par leur
-  numéro (**Entrée** = périphérique par défaut).
-- Une ligne montre en permanence le niveau du micro, le seuil (`|`), si la voix part
-  (« ● voix envoyée »), le nombre de connectés et le nom de ceux qui parlent (« ◆ Léa »).
-- Pendant l'appel, puis Entrée : `m` change de micro, `s` de sortie, `c` coupe ou rétablit le micro,
-  `a` coupe ou rétablit le son, `b` la réduction de bruit, `e` l'annulation d'écho.
-- Seuil personnalisé : `sight-terminal 0.02` (défaut `0.01`).
-- L'invitation se colle au lancement, ou passe par la variable `SIGHT_INVITE`. Jamais en argument :
-  la ligne de commande est visible de tous les utilisateurs de la machine et reste dans l'historique.
 
 > [!TIP]
-> Le micro coupe vos mots ? Baissez le seuil. Il laisse passer le bruit ? Montez-le.
+> **Casque conseillé.** Sur haut-parleurs, activez **Annulation d'écho** dans les réglages : vos amis
+> ne s'entendront pas en écho (8 ms de latence en plus).
+
+---
+
+## Fonctionnalités
+
+✅ disponible · ➖ pas sur cette plateforme
+
+| | Windows | macOS | Android | Terminal |
+|---|:---:|:---:|:---:|:---:|
+| **Appel** | | | | |
+| Voix chiffrée de bout en bout, en direct ou par le serveur | ✅ | ✅ | ✅ | ✅ |
+| Réduction de bruit (ventilateur, rue…) et annulation d'écho | ✅ | ✅ | ✅ | ✅ |
+| Seuil de voix réglable, micro coupé, son coupé | ✅ | ✅ | ✅ | ✅ |
+| Micro et sortie au choix, bascule automatique si l'un lâche | ✅ | ✅ | ✅ | ✅ |
+| Volume de chaque joueur (0 à 200 %) | ✅ | ✅ | ✅ | ➖ |
+| Qualité de connexion de chacun, en barres de couleur | ✅ | ✅ | ✅ | ➖ |
+| Sons d'arrivée, de départ et de mention | ✅ | ✅ | ✅ | ✅ |
+| Reconnexion automatique après une coupure réseau | ✅ | ✅ | ✅ | ✅ |
+| Appel en arrière-plan, écran éteint, notification pour raccrocher | ➖ | ➖ | ✅ | ➖ |
+| **Vidéo** | | | | |
+| Caméra | ✅ | ✅ | ✅ | ➖ |
+| Partage d'écran (qualité et images/s au choix) | ✅ | ✅ | ✅ | ➖ |
+| Son de l'écran partagé | ✅ ¹ | ✅ ² | ✅ ³ | entendu seulement |
+| Grille des vidéos, une en grand d'un clic | ✅ | ✅ | ✅ | ➖ |
+| **Chat** | | | | |
+| Messages chiffrés, gardés le temps de l'appel | ✅ | ✅ | ✅ | ✅ |
+| Réponses, réactions avec n'importe quel émoji | ✅ | ✅ | ✅ | ➖ |
+| Mentions `@nom` et `@tous` (son et surlignage) | ✅ | ✅ | ✅ | son seulement |
+| Fichiers, images et vidéos jusqu'à 1 Go | ✅ | ✅ | ✅ | ➖ |
+| Glisser ou coller un fichier dans le chat | ✅ | ✅ | ✅ ⁴ | ➖ |
+| Notifications quand l'appli n'est pas à l'écran | ➖ | ➖ | ✅ | ➖ |
+| **Confort** | | | | |
+| Overlay « qui parle » par-dessus le jeu | ✅ | ✅ | ✅ | ➖ |
+| Thème clair, sombre ou celui du système | ✅ | ✅ | ➖ | ➖ |
+| Mises à jour intégrées | ✅ | ✅ | ✅ | ➖ |
+
+¹ Windows 10 (mai 2020) et plus · ² macOS 13 et plus · ³ Android 10 et plus, si l'appli partagée
+le permet · ⁴ coller une image ou en insérer une depuis le clavier : Android 12 et plus
+
+---
+
+## Pendant l'appel
+
+**Les joueurs.** L'initiale de celui qui parle s'entoure de vert ; un micro ou un casque barré dit
+qui a coupé quoi. À côté de chacun, sa connexion en barres : 3 vertes (bonne), 2 orange (plus de
+80 ms ou 2 % de voix perdue), 1 rouge (plus de 150 ms ou 5 %). Le survol en donne le détail : ping,
+**direct** ou **relais** (par le serveur), part de la voix perdue.
+
+**Le chat.** Un panneau à droite sur PC et Mac, qui monte du bas sur Android (on le referme en le
+glissant vers le bas). Fermé, une pastille compte les messages des autres ; un « @ » rouge si
+quelqu'un vous a mentionné.
+
+- **Répondre** et **réagir** : au survol d'un message sur PC et Mac, par un appui long sur Android.
+  Les derniers émojis utilisés sont proposés en premier, **+** ouvre tous les autres avec une
+  recherche (« cœur », « rire »…). Toucher une réaction à nouveau la retire.
+- **Mentionner** : `@nom` (Tab complète sur PC et Mac, des suggestions s'affichent sur Android), ou
+  cliquer sur le nom de quelqu'un dans le chat. `@tous` pour tout le monde.
+- **Partager un fichier** : le trombone, glisser le fichier sur le chat ou coller une image.
+  Les images des autres s'affichent directement ; le reste se télécharge d'un clic. Un gros
+  fichier ne ralentit jamais la voix.
+- Le serveur garde messages et fichiers tant que quelqu'un est dans l'appel, sans pouvoir les
+  lire, et les efface quand le dernier part.
+
+**Caméra et écran.** Les boutons **Caméra** et **Écran** de la barre du bas (verts quand ils sont
+actifs). **Écran** ouvre un panneau : qualité (720p, 1080p ou taille réelle), images par seconde
+(15, 30 ou 60) et **Partager aussi le son** (le jeu, une vidéo, sans les voix de l'appel). Sur
+Android, la caméra passe de l'avant à l'arrière d'un toucher.
+
+**L'overlay.** Une petite liste des joueurs en haut à gauche de l'écran, par-dessus le jeu, où celui
+qui parle s'allume en vert. Les clics le traversent. Sur Android, l'activer dans les réglages puis
+autoriser sight à s'afficher par-dessus les autres applis.
+
+> [!NOTE]
+> Sur PC, un jeu en **plein écran exclusif** passe par-dessus toutes les fenêtres : choisir le mode
+> **fenêtré sans bordure** du jeu. Discord, lui, injecte du code dans le jeu, ce que sight ne fait
+> pas (et que certains anti-triche refusent).
+
+**Les réglages.** Le panneau de gauche sur PC et Mac (le bouton en bas à gauche le replie), l'icône
+en haut à droite sur Android. Micro, sortie, seuil de voix (le trait sur la barre du micro),
+réduction de bruit, annulation d'écho, overlay, thème. Tout est retenu, comme le volume de chacun.
+
+<details>
+<summary><b>Sur Android</b></summary>
+
+- L'appel passe comme un appel téléphonique : les touches de volume règlent son volume, à part de
+  celui du jeu. La sortie propose aussi l'**Écouteur du téléphone**.
+- Un casque Bluetooth passe en mode appel (micro et son ensemble) dès qu'il se connecte.
+- L'appel continue écran éteint ou dans une autre appli ; la notification « Appel sight en cours »
+  permet de couper le micro ou de raccrocher. Un vrai appel téléphonique coupe le micro et le son
+  le temps de l'appel.
+
+</details>
+
+<details>
+<summary><b>La version terminal</b></summary>
+
+- Au lancement : coller l'invitation, écrire son nom, choisir le micro et la sortie par leur numéro
+  (**Entrée** = par défaut). L'invitation peut aussi passer par la variable `SIGHT_INVITE`, jamais
+  en argument (visible de tous les utilisateurs de la machine).
+- Une ligne montre le niveau du micro, le seuil (`|`), le nombre de connectés et qui parle.
+- Puis Entrée : `m` change de micro, `s` de sortie, `c` coupe le micro, `a` le son, `b` la réduction
+  de bruit, `e` l'annulation d'écho. Tout autre texte part dans le chat.
+- Seuil personnalisé : `sight-terminal 0.02` (défaut `0.01`). Le micro coupe vos mots ? Baissez-le.
+
+</details>
 
 ---
 
 ## Sécurité
 
-- **L'invitation est la clé.** Elle contient un secret de 256 bits : sans elle, impossible d'entrer ou
-  d'écouter. Envoyez-la en privé.
-- **Chiffrement de bout en bout** (ChaCha20-Poly1305). Le serveur relaie la voix sans pouvoir la lire.
-- **Qui est là ?** Le nombre de connectés est toujours affiché : une personne en trop se voit tout
-  de suite.
-- **Exclure quelqu'un** : `sudo sight-invite --nouvelle` sur le serveur. Tout le monde est coupé, y compris en
-  liaison directe, et revient avec la nouvelle invitation.
+- **L'invitation est la clé** : un secret de 256 bits, sans lequel on ne peut ni entrer ni écouter.
+  Envoyez-la en privé.
+- **Chiffrement de bout en bout** (ChaCha20-Poly1305) de la voix, de la vidéo, du chat et des
+  fichiers. Le serveur relaie et garde sans pouvoir lire.
+- **Qui est là ?** Le nombre de connectés est toujours affiché.
+- **Exclure quelqu'un** : `sudo sight-invite --nouvelle` sur le serveur. Tout le monde est coupé,
+  y compris en direct, et revient avec la nouvelle invitation.
 
 > [!WARNING]
-> L'invitation reste lisible dans le journal système du VPS : toute personne ayant un accès
-> administrateur au VPS peut la lire.
+> L'invitation est lisible dans le journal système du VPS par quiconque y est administrateur.
 
 ---
 
@@ -233,10 +201,10 @@ où le nom de celui qui parle s'allume en vert.
 
 ```sh
 # 1. Outils (Debian/Ubuntu)
-sudo apt install -y build-essential git
+sudo apt install -y build-essential git curl
 curl https://sh.rustup.rs -sSf | sh -s -- -y && . ~/.cargo/env
 
-# 2. Code (dépôt privé : `gh auth login` ou un token GitHub)
+# 2. Code
 git clone https://github.com/emmanuellion/sight.git && cd sight
 cargo build --release --bin serveur --no-default-features
 sudo cp target/release/serveur /usr/local/bin/sight-serveur
@@ -261,54 +229,67 @@ sudo systemctl enable --now sight
 # 4. Ouvrir le port UDP (et dans le pare-feu de l'hébergeur s'il en a un)
 sudo ufw allow 4000/udp
 
-# 5. L'invitation à envoyer aux joueurs (gardée aux redémarrages et mises à jour)
+# 5. L'invitation à envoyer aux joueurs
 sudo install -m 755 sight-invite /usr/local/bin/
 sudo sight-invite
-
-# 6. (Facultatif) Annoncer sur Discord chaque joueur qui rejoint ou quitte. Un joueur revenu
-#    dans les 5 min (connexion coupée, appli relancée), reconnu à son nom, n'est pas annoncé :
-#    son départ ne l'est qu'après 5 min d'absence. Ajouter dans [Service]
-#    Environment=SIGHT_WEBHOOK=https://discord.com/api/webhooks/…
-sudo apt install -y curl
-sudo systemctl edit sight && sudo systemctl restart sight
 ```
 
 | Commande | Effet |
 |---|---|
-| `sudo sight-invite` | Affiche l'invitation. Elle ne change ni aux redémarrages du serveur ou du VPS, ni aux mises à jour. |
-| `sudo sight-invite --nouvelle` | Nouvelle invitation. L'ancienne ne marche plus, les joueurs reviennent avec la nouvelle. |
-| `./sight-update` (dans le dossier cloné) | Mise à jour : récupère le code, recompile, remplace le serveur et redémarre. L'invitation reste la même : rien à faire pour les joueurs. Un serveur installé sous l'ancien nom « voix » passe à « sight » au passage, webhook et invitation compris. La première fois : `git fetch && git reset --hard origin/main && ./sight-update`. |
+| `sudo sight-invite` | Affiche l'invitation. Elle survit aux redémarrages et aux mises à jour. |
+| `sudo sight-invite --nouvelle` | Nouvelle invitation : l'ancienne ne marche plus. |
+| `./sight-update` (dans le dossier cloné) | Met le serveur à jour (code, compilation, redémarrage). L'invitation ne change pas. La première fois : `git fetch && git reset --hard origin/main && ./sight-update`. |
+
+Les fichiers partagés vont dans `/var/lib/sight/fichiers` (4 Go au plus par appel) et sont effacés
+quand l'appel se vide.
+
+<details>
+<summary><b>Annoncer les arrivées et départs sur Discord</b></summary>
+
+Ajouter dans `[Service]` (`sudo systemctl edit sight`, puis `sudo systemctl restart sight`) :
+
+```ini
+Environment=SIGHT_WEBHOOK=https://discord.com/api/webhooks/…
+```
+
+Un joueur revenu dans les 5 minutes (connexion coupée, appli relancée) n'est pas annoncé.
+
+</details>
 
 ---
 
 ## Développer
 
 ```sh
-cargo test --release                                      # tests
-cargo run --release --bin client                       # version terminal
-cargo run --release --bin app --features app              # appli de bureau (GPUI)
-cargo run --release --bin serveur -- 127.0.0.1:4000       # serveur local
-cargo run --release --example latence                     # mesure de latence (LATENCE.md)
+cargo test --release --features app                   # tous les tests
+cargo run --release --bin app --features app          # appli de bureau (GPUI)
+cargo run --release --bin client                      # version terminal
+cargo run --release --bin serveur -- 127.0.0.1:4000   # serveur local
+cargo run --release --example latence                 # mesure de latence (LATENCE.md)
 ```
 
-**Publier une version** : pousser un tag `v*` (par exemple `git tag v0.5.0 && git push origin v0.5.0`).
-La CI compile et publie les 5 fichiers de la release.
+**Publier une version** : pousser un tag `v*` (`git tag v0.13.0 && git push origin v0.13.0`). La
+CI compile et publie les 5 fichiers, écrit les notes de la release à partir des commits depuis la
+version précédente et met [CHANGELOG.md](CHANGELOG.md) à jour sur `main`. Chaque point du
+changelog est un message de commit, coupé aux ` ; ` : les écrire pour les joueurs. La CI ayant
+poussé ce commit, faire `git pull` avant de pousser à nouveau.
 
-**Ou sans GitHub Actions**, depuis un Mac avec `rustup` (`brew install rustup`) et Docker : pousser
-le tag, puis `release/build.sh v0.8.0`. Les dmg sont compilés sur le Mac, l'exe Windows et l'APK
-dans Docker (`release/Dockerfile`), puis les 5 fichiers sont publiés avec `gh`. Ajouter
-`--no-publish` pour seulement les compiler dans `dist/<tag>/`.
+Sans GitHub Actions, depuis un Mac avec `rustup` et Docker : pousser le tag, puis
+`release/build.sh v0.13.0` (`--no-publish` pour seulement compiler dans `dist/<tag>/`).
 
-L'APK est signé avec `~/.android/debug.keystore` du Mac (créé au premier build) : **en garder une
-copie**, sans elle chaque joueur Android devra désinstaller une fois. Pour que la CI signe avec la
-même clé : `base64 < ~/.android/debug.keystore | gh secret set ANDROID_DEBUG_KEYSTORE`.
+L'APK est signé avec `~/.android/sight.keystore` (mot de passe dans `~/.android/sight.pass`) ; la
+CI avec les secrets `SIGHT_KEYSTORE_BASE64` et `SIGHT_KEYSTORE_PASSWORD`. **En garder une copie** :
+sans elle, plus aucune mise à jour ne s'installe par-dessus l'appli.
 
 <details>
-<summary><b>Compiler l'appli Android à la main</b></summary>
-
-SDK Android, NDK et JDK 17+ installés, puis :
+<summary><b>Linux (version terminal) et Android à la main</b></summary>
 
 ```sh
+# Linux
+sudo apt install cmake libasound2-dev
+cargo run --release --bin client
+
+# Android : SDK, NDK et JDK 17+ installés
 rustup target add aarch64-linux-android x86_64-linux-android
 cargo install cargo-ndk
 cargo ndk -P 26 -t arm64-v8a -t x86_64 --link-libcxx-shared -o android/src/main/jniLibs build --release -p sight-android
@@ -320,28 +301,28 @@ cd android && ./gradlew assembleDebug   # → build/outputs/apk/debug/sight-debu
 <details>
 <summary><b>Comment ça marche</b></summary>
 
-- UDP, codec Opus en trames de 10 ms.
-- Vidéo : H.264 (OpenH264), découpée en paquets de 1 100 octets chiffrés comme la voix, envoyée au
-  serveur qui la redistribue ; le son d'un écran partagé suit le même chemin (Opus à 64 kbit/s). Un morceau perdu : l'image suivante complète est demandée à
-  l'envoyeur, rien d'abîmé ne s'affiche entre-temps.
-- Réduction de bruit sur le micro (RNNoise) : ventilateur, souffle de la pièce, rue… sont retirés
-  avant l'envoi, la voix passe. Coût mesuré : 10 ms de latence. Activée par défaut, désactivable.
-- Annulation d'écho (AEC3 de WebRTC, comme Chrome et Meet) : sans casque, le micro entend les
-  haut-parleurs ; ce son est retiré avant l'envoi. Coût mesuré : 8 ms, moins de 1 % d'un cœur.
-  Désactivée par défaut : à cocher sur haut-parleurs. Les deux désactivées, le micro part tel quel.
-- Chaque paquet part à la fois en direct vers les autres joueurs et vers le serveur : le premier
-  arrivé est joué, le chemin le plus rapide gagne toujours.
-- Coupure réseau (Wi-Fi qui décroche, téléphone qui passe en 4G) : après 6 s sans nouvelles du
-  serveur, le client rejoint l'appel tout seul avec la même invitation. Une coupure d'une dizaine
-  de secondes ne fait donc pas raccrocher (l'appli affiche « Reconnexion… »). Une invitation révoquée, elle, échoue et l'appel se termine.
-- Les paquets de voix rejoués (enregistrés puis renvoyés par un tiers) sont ignorés pendant l'appel.
-  Changer d'invitation (`sudo sight-invite --nouvelle`) rend aussi inutilisables les appels enregistrés avant.
-- Chaque paquet contient aussi une copie du précédent : un paquet perdu (Wi-Fi qui hoquette) est
-  rejoué tel quel depuis le suivant, au lieu d'être remplacé par un son inventé qui rend la voix
-  robotique. Discord et Meet font pareil.
-- Côté réception, une file d'attente adaptative absorbe les variations du réseau : 10 ms au départ,
-  10 ms de plus si des paquets (ou leurs copies) arrivent en retard, de retour à 10 ms après 5 s de
-  calme.
+- **Voix** : UDP, Opus en trames de 10 ms. Chaque paquet part à la fois en direct vers les autres
+  et vers le serveur : le premier arrivé est joué. Il contient aussi une copie du précédent, pour
+  rejouer un paquet perdu au lieu d'inventer un son robotique. Côté réception, une file adaptative
+  (10 ms au départ) absorbe les variations du réseau.
+- **Micro** : réduction de bruit RNNoise (+10 ms, activée par défaut) et annulation d'écho AEC3 de
+  WebRTC (+8 ms, désactivée par défaut).
+- **Vidéo** : H.264 (OpenH264) en paquets chiffrés. À deux, elle part en direct quand le chemin
+  direct est aussi bon que le serveur : chacun mesure les deux chemins (pertes, retard) sur les
+  paquets envoyés par les deux, et repasse par le serveur dès que le direct perd 5 points de plus
+  ou arrive 15 ms plus tard. À trois ou plus, le serveur la redistribue : chacun ne l'envoie
+  qu'une fois. Réseau qui faiblit : la qualité baisse d'un cran, jusqu'à trois fois, et remonte
+  après 10 s de calme. Avec de la vidéo, la voix attend l'image pour rester synchro (≈ 60 ms).
+- **Fichiers** : morceaux de 1 200 octets chiffrés avec une clé propre au fichier, transmise dans
+  le chat. Le nombre de morceaux en vol suit le délai (comme LEDBAT, celui des mises à jour de
+  Windows et macOS) : il baisse dès qu'une file d'attente dépasse 25 ms, la voix passe d'abord.
+- **Coupure réseau** : après 6 s sans nouvelles du serveur, le client rejoint l'appel tout seul
+  avec la même invitation. Une invitation révoquée échoue et l'appel se termine.
+- **Rejeu** : les paquets enregistrés puis renvoyés par un tiers sont ignorés.
+- **Mises à jour** : l'appli lit la dernière release GitHub et la télécharge avec `curl`. Le
+  fichier n'est pas marqué « venu d'Internet », donc ni Gatekeeper ni SmartScreen ne le bloquent :
+  pas besoin de certificat Apple ou Microsoft. Seul HTTPS en garantit l'origine, comme pour un
+  téléchargement à la main.
 - Le code de l'appel (`src/session.rs`) est commun à la version terminal, à l'appli de bureau et à
   Android.
 

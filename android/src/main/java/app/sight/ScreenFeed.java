@@ -41,6 +41,8 @@ final class ScreenFeed {
     private AudioRecord sound;
     private Thread soundThread;
     private volatile boolean stopped;
+    /** Why the sound could not be captured (the screen is shared without it), else null. */
+    String soundError;
 
     /** `onEnd`: Android stopped the sharing (the player did, from the system's own control). */
     ScreenFeed(Context c, MediaProjection mp, int maxW, int maxH, boolean withSound, Runnable onEnd) {
@@ -83,7 +85,15 @@ final class ScreenFeed {
             }
         };
         displays.registerDisplayListener(turned, handler);
-        if (withSound && Build.VERSION.SDK_INT >= 29) startSound();
+        if (withSound && Build.VERSION.SDK_INT >= 29) {
+            try {
+                startSound();
+            } catch (RuntimeException e) { // the display above would leak if this threw
+                if (sound != null) sound.release();
+                sound = null;
+                soundError = String.valueOf(e.getMessage());
+            }
+        }
     }
 
     /** The virtual display's width, height and density: the whole screen as it is turned now,

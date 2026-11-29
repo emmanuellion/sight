@@ -184,8 +184,9 @@ pub extern "system" fn Java_app_sight_Sight_recover(
 }
 
 /// One line per player, us first: 5 flags as '1'/'0' (talking, muted, deafened, me, poor
-/// connection), the connection in words (Person::quality), a tab, then the name (names never
-/// contain a tab or line break: control characters are removed).
+/// connection), the signal bars ('0' while measured, '1' poor to '3' good, Person::bars), the
+/// connection in words (Person::quality), a tab, then the name (names never contain a tab or
+/// line break: control characters are removed).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_sight_Sight_people<'l>(
     env: EnvUnowned<'l>,
@@ -203,10 +204,11 @@ pub extern "system" fn Java_app_sight_Sight_people<'l>(
 fn person_line(p: &sight::Person) -> String {
     let flag = |b: bool| if b { '1' } else { '0' };
     let flags = [p.talking, p.muted, p.deafened, p.me, p.poor()].map(flag);
-    format!("{}{}\t{}", String::from_iter(flags), p.quality(), p.name)
+    let bars = p.bars().unwrap_or(0);
+    format!("{}{bars}{}\t{}", String::from_iter(flags), p.quality(), p.name)
 }
 
-/// The Java side reads 5 flags, the words up to the tab, the name after it: a change here
+/// The Java side reads 5 flags and the bars, the words up to the tab, the name after it: a change here
 /// without the same change there throws on every poll of the call screen.
 #[test]
 fn person_lines_keep_their_format() {
@@ -221,10 +223,10 @@ fn person_lines_keep_their_format() {
         direct: false,
         loss: Some(8),
     };
-    // flags 1,0,0,0,1 (talking, poor), the words, a tab, the name.
-    assert_eq!(person_line(&p), "1000142 ms · relais · 8 % perdus\tLéa (2)");
+    // flags 1,0,0,0,1 (talking, poor), 1 bar, the words, a tab, the name.
+    assert_eq!(person_line(&p), "10001142 ms · relais · 8 % perdus\tLéa (2)");
     let unnamed = sight::Person { name: String::new(), ping: None, loss: None, ..p };
-    assert_eq!(person_line(&unnamed), "10000\t");
+    assert_eq!(person_line(&unnamed), "100000\t");
 }
 
 /// Who in the call has another version, as a sentence; "" when all agree.
@@ -260,8 +262,53 @@ pub extern "system" fn Java_app_sight_Sight_sendChat<'l>(
     session(|s| s.send_chat(&text));
 }
 
-/// The chat from message `from` on, one line each: '1' if ours else '0', the name ("" for a
-/// note from sight), a tab, the text. Neither has a tab or line break (control characters go).
+/// Every emoji reactions can use, by group (see sight::EMOJIS for the format).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sight_Sight_emojis<'l>(env: EnvUnowned<'l>, _: JClass<'l>) -> JString<'l> {
+    java_string(env, sight::EMOJIS.to_string())
+}
+
+/// Answers message `to` (its index, see `chat`).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sight_Sight_sendReply<'l>(
+    mut env: EnvUnowned<'l>,
+    _: JClass<'l>,
+    to: jint,
+    text: JString<'l>,
+) {
+    let text = env
+        .with_env(|_| -> Result<_, jni::errors::Error> { Ok(text.to_string()) })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    session(|s| s.send_reply(to as u32, &text));
+}
+
+/// Puts `emoji` under message `to`, or takes it back.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sight_Sight_react<'l>(
+    mut env: EnvUnowned<'l>,
+    _: JClass<'l>,
+    to: jint,
+    emoji: JString<'l>,
+) {
+    let emoji = env
+        .with_env(|_| -> Result<_, jni::errors::Error> { Ok(emoji.to_string()) })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    session(|s| s.react(to as u32, &emoji));
+}
+
+/// The chat's history is in: the messages that came before are not news (no notification).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sight_Sight_chatSynced(_: EnvUnowned, _: JClass) -> jboolean {
+    session(|s| s.chat_synced()).unwrap_or(false)
+}
+
+/// Changes with every message, reaction and note: take `chat(0)` again then.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sight_Sight_chatVersion(_: EnvUnowned, _: JClass) -> jlong {
+    session(|s| s.chat_version() as jlong).unwrap_or(0)
+}
+
+/// The chat from message `from` on, one line each (see `chat_line`).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_sight_Sight_chat<'l>(
     env: EnvUnowned<'l>,
@@ -269,13 +316,135 @@ pub extern "system" fn Java_app_sight_Sight_chat<'l>(
     from: jint,
 ) -> JString<'l> {
     let text = session(|s| {
-        let lines: Vec<String> = (s.chat(from.max(0) as usize).iter())
-            .map(|l| format!("{}{}\t{}", if l.me { '1' } else { '0' }, l.name, l.text))
+        let lines: Vec<String> = s.chat(from.max(0) as usize).iter().map(chat_line).collect();
+        lines.join("\n")
+    })
+    .unwrap_or_default();
+    java_string(env, text)
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// One message of `chat`, 8 fields split by tabs: '1' if ours else '0'; the name ("" for a note
+/// from sight); the text; its index (-1 for a note); '1' if it names us; what it answers ("" or
+/// index, name, start, split by \x1f); its file ("" or id, size, name, split by \x1f); its
+/// reactions, split by \x1e, each emoji, count, '1' if ours, names (", "), split by \x1f.
+/// No field has a tab, a line break or those two: control characters are removed.
+fn chat_line(l: &sight::ChatLine) -> String {
+    let flag = |b: bool| if b { "1" } else { "0" };
+    let reply = (l.reply.as_ref()).map(|(i, n, t)| format!("{i}\x1f{n}\x1f{t}")).unwrap_or_default();
+    let file = (l.file.as_ref()).map(|f| format!("{}\x1f{}\x1f{}", hex(&f.id), f.size, f.name)).unwrap_or_default();
+    let reactions: Vec<String> = (l.reactions.iter())
+        .map(|r| format!("{}\x1f{}\x1f{}\x1f{}", r.emoji, r.names.len(), flag(r.mine), r.names.join(", ")))
+        .collect();
+    let index = l.index.map_or(-1, |i| i as i64);
+    [flag(l.me), &l.name, &l.text, &index.to_string(), flag(l.mention), &reply, &file, &reactions.join("\x1e")].join("\t")
+}
+
+#[test]
+fn chat_lines_keep_their_format() {
+    let l = sight::ChatLine {
+        name: "Tom".into(),
+        text: "yo @Léa".into(),
+        index: Some(3),
+        reply: Some((1, "Léa".into(), "salut".into())),
+        reactions: vec![sight::Reaction { emoji: "👍".into(), names: vec!["Léa".into(), "Zoé".into()], mine: true }],
+        mention: true,
+        ..Default::default()
+    };
+    assert_eq!(chat_line(&l), "0\tTom\tyo @Léa\t3\t1\t1\x1fLéa\x1fsalut\t\t👍\x1f2\x1f1\x1fLéa, Zoé");
+    let note = sight::ChatLine { text: "x".into(), me: true, ..Default::default() };
+    assert_eq!(chat_line(&note), "1\t\tx\t-1\t0\t\t\t");
+}
+
+/// Shares a file: `fd` is a file descriptor this takes over (ParcelFileDescriptor.detachFd),
+/// `name` the name shown. "" if it goes, else why not.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sight_Sight_sendFile<'l>(
+    mut env: EnvUnowned<'l>,
+    _: JClass<'l>,
+    fd: jint,
+    name: JString<'l>,
+) -> JString<'l> {
+    let name = env
+        .with_env(|_| -> Result<_, jni::errors::Error> { Ok(name.to_string()) })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    report(env, || {
+        let file = owned_file(fd)?;
+        session(|s| s.send_file(file, &name, None)).unwrap_or(Ok(())).map_err(Into::into)
+    })
+}
+
+/// Fetches the file `id` (hex, from `chat`) of the chat into `fd`, taken over like sendFile's.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sight_Sight_fetchFile<'l>(
+    mut env: EnvUnowned<'l>,
+    _: JClass<'l>,
+    id: JString<'l>,
+    fd: jint,
+) -> JString<'l> {
+    let id = env
+        .with_env(|_| -> Result<_, jni::errors::Error> { Ok(id.to_string()) })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    report(env, || {
+        let file = owned_file(fd)?;
+        session(|s| {
+            let lines = s.chat(0);
+            let f = (lines.iter().filter_map(|l| l.file.as_ref())).find(|f| hex(&f.id) == id);
+            let f = f.ok_or("fichier introuvable dans le chat")?;
+            s.fetch(f, file, None);
+            Ok(())
+        })
+        .unwrap_or(Ok(()))
+    })
+}
+
+/// Stops the transfer of file `id` (hex).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sight_Sight_cancelFile<'l>(mut env: EnvUnowned<'l>, _: JClass<'l>, id: JString<'l>) {
+    let id = env
+        .with_env(|_| -> Result<_, jni::errors::Error> { Ok(id.to_string()) })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    session(|s| {
+        if let Some(t) = s.transfers().iter().find(|t| hex(&t.id) == id) {
+            s.cancel(t.id);
+        }
+    });
+}
+
+/// Files sent and fetched, one line each, split by tabs: id (hex), '1' if ours being sent,
+/// bytes done, size, "" while it goes on else "ok" or why it stopped, the name.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sight_Sight_transfers<'l>(env: EnvUnowned<'l>, _: JClass<'l>) -> JString<'l> {
+    let text = session(|s| {
+        let lines: Vec<String> = (s.transfers().iter())
+            .map(|t| {
+                let end = match &t.end {
+                    None => String::new(),
+                    Some(Ok(())) => "ok".into(),
+                    Some(Err(e)) => e.replace(['\t', '\n'], " "),
+                };
+                let up = if t.up { '1' } else { '0' };
+                format!("{}\t{up}\t{}\t{}\t{end}\t{}", hex(&t.id), t.done, t.size, t.name)
+            })
             .collect();
         lines.join("\n")
     })
     .unwrap_or_default();
     java_string(env, text)
+}
+
+/// A file descriptor handed over by Java, as a File that closes it.
+fn owned_file(fd: jint) -> Result<std::fs::File, Box<dyn Error>> {
+    if fd < 0 {
+        return Err("fichier illisible".into());
+    }
+    #[cfg(unix)]
+    return Ok(unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) });
+    #[cfg(not(unix))]
+    Err("fichiers : Android seulement".into())
 }
 
 /// False once hung up, including from the notification (CallService).

@@ -29,7 +29,12 @@ fn main() {
     // departure is only told once they stayed away 5 min.
     let webhook = std::env::var("SIGHT_WEBHOOK").ok().filter(|u| !u.is_empty());
     let quiet = std::time::Duration::from_secs(5 * 60);
-    sight::serve(sock, sight::derive(&secret).0, quiet, |name, count, joined| {
+    // Shared files, deleted when the call empties (and at start): beside the invite under systemd.
+    let files = match std::env::var_os("STATE_DIRECTORY") {
+        Some(d) => std::path::Path::new(&d).join("fichiers"),
+        None => std::env::temp_dir().join(format!("sight-fichiers-{port}")),
+    };
+    sight::serve(sock, sight::derive(&secret).0, quiet, &files, |name, count, joined| {
         if let Some(url) = &webhook {
             announce(url, &message(name, count, joined));
         }

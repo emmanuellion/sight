@@ -53,8 +53,8 @@ final class Sight {
 
     /**
      * One line per player, us first: 5 flags '1'/'0' (talking, muted, deafened, me, poor
-     * connection), the connection in words ("42 ms · relais", "" until known), a tab, then the
-     * name ("" until it arrives).
+     * connection), the signal bars ('0' while measured, '1' poor to '3' good), the connection in
+     * words ("42 ms · relais", "" until known), a tab, then the name ("" until it arrives).
      */
     static native String people();
 
@@ -67,11 +67,49 @@ final class Sight {
     /** Sends a message to the call's chat: it shows in chat() once the server has it. */
     static native void sendChat(String text);
 
+    /** Answers message `to` (its index in chat()). */
+    static native void sendReply(int to, String text);
+
     /**
-     * The chat from message `from` on, one line each: '1' if ours else '0', the name ("" for a
-     * note from sight, e.g. a message that could not go), a tab, the text. "" if nothing new.
+     * Every emoji reactions can use, by group: a line "#Group name" starts one, then a line per
+     * emoji, "emoji\twords" (French names and keywords, then English) to search it by.
+     */
+    static native String emojis();
+
+    /** Puts `emoji` under message `to`; the same again takes it back. */
+    static native void react(int to, String emoji);
+
+    /** Changes with every message, reaction and note: read chat(0) again then. */
+    static native long chatVersion();
+
+    /**
+     * The chat's history is all in since we joined (the server says so; 10 s after joining with
+     * an older one): lines before that are not news.
+     */
+    static native boolean chatSynced();
+
+    /**
+     * The chat from message `from` on, one line each, 8 fields split by tabs: '1' if ours else
+     * '0'; the name ("" for a note from sight); the text; its index (-1 for a note); '1' if it
+     * names us or answers ours; what it answers ("" or index, name, excerpt split by \x1f); its
+     * file ("" or id hex, size, name split by \x1f); its reactions split by \x1e, each emoji,
+     * count, '1' if ours, names (", ") split by \x1f. "" if nothing new.
      */
     static native String chat(int from);
+
+    /** Shares a file in the chat (1 GB at most): fd is taken over (detachFd). "" or the error. */
+    static native String sendFile(int fd, String name);
+
+    /** Fetches the chat's file `id` into fd (taken over, opened "rw"). "" or the error. */
+    static native String fetchFile(String id, int fd);
+
+    static native void cancelFile(String id);
+
+    /**
+     * Files sent and fetched, one line each, split by tabs: id, '1' if ours being sent, bytes
+     * done, size, "" while it goes on else "ok" or why it stopped, the name.
+     */
+    static native String transfers();
 
     /** False once hung up, including from the notification. */
     static native boolean inCall();

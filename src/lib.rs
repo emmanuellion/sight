@@ -18,8 +18,12 @@ pub mod capture;
 mod session;
 #[cfg(feature = "video")]
 pub mod video;
+pub mod store;
 #[cfg(feature = "client")]
-pub use session::{AudioOut, CHAT_TEXT, ChatLine, MAX_VOLUME, Person, Session, default_device};
+pub use session::{
+    AudioOut, CHAT_TEXT, ChatLine, MAX_VOLUME, Person, Reaction, Session, SharedFile, Transfer, default_device,
+    safe_name,
+};
 #[cfg(feature = "video")]
 pub use session::{Video, VideoFeed, VideoOut};
 
@@ -41,7 +45,26 @@ pub const VERSIONS: u8 = 6;
 /// the server keeps it without reading it. Server → client: `[CHAT, epoch(4), index(4), message]`.
 pub const CHAT: u8 = 7;
 /// Client → server: `[CHAT_SYNC, count(4)]`, how many messages it has; the server sends the next.
+/// Server → client, once that answer reaches the end: `[CHAT_SYNC, epoch(4), count(4)]`, the
+/// chat has `count` messages: the client has the history (older clients ignore it).
 pub const CHAT_SYNC: u8 = 8;
+/// Shared files, kept by the server on its disk while someone is in the call. Sealed with a key
+/// of their own, sent in the chat: the server keeps them without reading them.
+/// Client → server: `[FILE_NEW, id(8), size(8)]`, a file of `size` bytes is coming; answered
+/// `[FILE_NEW, id, status]` (FILE_OK, FILE_TOO_BIG, FILE_FULL).
+pub const FILE_NEW: u8 = 9;
+/// Client → server: `[FILE_PUT, id, index(4), sealed chunk]`; answered `[FILE_PUT, id, index]`.
+pub const FILE_PUT: u8 = 10;
+/// Client → server: `[FILE_GET, id, index(4), count(1)]`, answered `[FILE_GET, id, index, sealed
+/// chunk]` for each chunk once the file is complete, or `[FILE_GET, id]`: no such file (any more).
+pub const FILE_GET: u8 = 11;
+pub const FILE_OK: u8 = 0;
+pub const FILE_TOO_BIG: u8 = 1;
+pub const FILE_FULL: u8 = 2;
+/// Bytes of a file per packet: within the smallest MTU (1280) once sealed, with the header.
+pub const CHUNK: usize = 1200;
+/// Largest file shared: 1 GB.
+pub const FILE_MAX: u64 = 1 << 30;
 /// Longest sealed chat message, so a packet stays within 1500 bytes.
 pub const CHAT_MAX: usize = 1400;
 /// This build's version, sent to the server with each keepalive: the release tag, else
@@ -91,6 +114,27 @@ pub fn invite(public_addr: &str, secret: &Key) -> String {
 /// (and android/.../LevelMeter.java).
 pub fn level_pos(rms: f32) -> f32 {
     ((20.0 * rms.max(1e-6).log10() + 60.0) / 60.0).clamp(0.0, 1.0)
+}
+
+/// Every emoji a reaction can use (Unicode 14, what macOS 12.3 and Windows 10 draw), by group:
+/// a line "#Group" starts one, then a line per emoji, "emoji\twords to search it by" (French
+/// names and keywords from CLDR, then English).
+#[cfg(feature = "client")]
+pub const EMOJIS: &str = include_str!("../assets/emojis.txt");
+
+/// The reactions offered first: the last used, newest first, then these.
+pub const REACTIONS: [&str; 6] = ["👍", "❤️", "😂", "😮", "😢", "🎉"];
+
+/// `recent` once `emoji` is used: it goes first, the list stays REACTIONS long, topped up with
+/// REACTIONS.
+pub fn used_emoji(recent: &[String], emoji: &str) -> Vec<String> {
+    let mut list = vec![emoji.to_string()];
+    for e in recent.iter().map(String::as_str).chain(REACTIONS) {
+        if list.len() < REACTIONS.len() && !list.iter().any(|l| l == e) {
+            list.push(e.to_string());
+        }
+    }
+    list
 }
 
 /// Longest name shown, in characters.
@@ -269,7 +313,8 @@ const CHAT_KEPT: usize = 2000;
 
 /// Serveur : admet les invités, leur donne les adresses des autres pour le pair-à-pair,
 /// et relaie la voix (chiffrée, illisible pour lui) en secours quand le direct ne passe pas.
-/// Garde aussi le chat (chiffré lui aussi) tant que quelqu'un est dans l'appel.
+/// Garde aussi le chat et les fichiers partagés (chiffrés eux aussi, les fichiers dans `files`)
+/// tant que quelqu'un est dans l'appel.
 /// `on_change(name, connected, joined)` runs for each arrival (`joined`) and each departure
 /// worth telling: a player is gone MEMBER_TIMEOUT after their last packet (the server cannot
 /// read the voice channel's goodbye). Players go by name: someone back within `quiet` (network
@@ -278,8 +323,10 @@ pub fn serve(
     sock: UdpSocket,
     auth: Key,
     quiet: Duration,
+    files: &std::path::Path,
     mut on_change: impl FnMut(&str, usize, bool),
 ) {
+    let mut store = store::Store::new(files);
     // Stateless cookies: proves the joiner owns its source address before we do any work for it.
     let cookie_key: Key = random();
     let cookie = |a: SocketAddr| mac(&cookie_key, a.to_string().as_bytes());
@@ -317,6 +364,9 @@ pub fn serve(
             if members.is_empty() && !chat.is_empty() {
                 chat.clear();
                 epoch = random();
+            }
+            if members.is_empty() && !store.is_empty() {
+                store.clear();
             }
             pruned = Instant::now();
         }
@@ -392,10 +442,43 @@ pub fn serve(
                     None => {}
                 }
             }
+            FILE_NEW if member && n == 17 => {
+                let id: [u8; 8] = pkt[1..9].try_into().unwrap();
+                let status = store.create(id, u64::from_be_bytes(pkt[9..17].try_into().unwrap()));
+                let _ = sock.send_to(&[&pkt[..9], &[status]].concat(), from);
+            }
+            FILE_PUT if member && n > 13 => {
+                let id = pkt[1..9].try_into().unwrap();
+                let index = u32::from_be_bytes(pkt[9..13].try_into().unwrap());
+                if store.put(id, index, &pkt[13..]) {
+                    let _ = sock.send_to(&pkt[..13], from);
+                }
+            }
+            FILE_GET if member && n == 14 => {
+                let id = pkt[1..9].try_into().unwrap();
+                let index = u32::from_be_bytes(pkt[9..13].try_into().unwrap());
+                let head = &pkt[..9];
+                let mut out = [0; 13 + CHUNK + TAG];
+                // shortcut: read from disk in the relay's thread (the page cache, mostly: just
+                // written); a thread of its own if voice waits behind slow disks.
+                let found = store.get(id, index, pkt[13] as u32, |i, sealed| {
+                    out[..9].copy_from_slice(head);
+                    out[9..13].copy_from_slice(&i.to_be_bytes());
+                    out[13..13 + sealed.len()].copy_from_slice(sealed);
+                    let _ = sock.send_to(&out[..13 + sealed.len()], from);
+                });
+                if !found {
+                    let _ = sock.send_to(head, from);
+                }
+            }
             CHAT_SYNC if member && n == 5 => {
                 let have = u32::from_be_bytes(pkt[1..5].try_into().unwrap()) as usize;
                 for (i, m) in chat.iter().enumerate().skip(have).take(CHAT_BATCH) {
                     send_chat(&sock, epoch, i, m, from);
+                }
+                if have + CHAT_BATCH >= chat.len() {
+                    let end = [&[CHAT_SYNC][..], &epoch, &(chat.len() as u32).to_be_bytes()].concat();
+                    let _ = sock.send_to(&end, from);
                 }
             }
             _ => {}
@@ -456,11 +539,24 @@ mod tests {
         assert_eq!(parse_invite("1.2.3.4:4000/zz"), None);
     }
 
+    /// A folder of its own for a test server's files.
+    fn test_dir(name: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!("sight-test-{name}-{}", std::process::id()))
+    }
+
     fn sealed(c: &ChaCha20Poly1305, seq: u32, opus: &[u8]) -> Vec<u8> {
         let mut pkt = [0; HEADER + MAX_OPUS + TAG];
         pkt[HEADER..HEADER + opus.len()].copy_from_slice(opus);
         let n = seal_voice(c, [7; 8], seq, &mut pkt, opus.len());
         pkt[..n].to_vec()
+    }
+
+    #[test]
+    fn last_used_emojis_come_first() {
+        let r = used_emoji(&[], "🔥");
+        assert_eq!(r, ["🔥", "👍", "❤️", "😂", "😮", "😢"]);
+        assert_eq!(used_emoji(&r, "😂"), ["😂", "🔥", "👍", "❤️", "😮", "😢"]);
+        assert_eq!(used_emoji(&r, "🔥"), r);
     }
 
     #[test]
@@ -520,7 +616,7 @@ mod tests {
         let addr = srv.local_addr().unwrap();
         let (tx, joined) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            serve(srv, auth, Duration::ZERO, move |n, c, j| tx.send((n.to_string(), c, j)).unwrap())
+            serve(srv, auth, Duration::ZERO, &test_dir("relay"), move |n, c, j| tx.send((n.to_string(), c, j)).unwrap())
         });
         let sock = || UdpSocket::bind("127.0.0.1:0").unwrap();
         let t = Duration::from_secs(2);
@@ -583,7 +679,7 @@ mod tests {
         let (tx, told) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let quiet = Duration::from_secs(3600);
-            serve(srv, auth, quiet, move |n, c, j| tx.send((n.to_string(), c, j)).unwrap())
+            serve(srv, auth, quiet, &test_dir("chat"), move |n, c, j| tx.send((n.to_string(), c, j)).unwrap())
         });
         let t = Duration::from_secs(2);
         let sock = || {
@@ -623,5 +719,15 @@ mod tests {
         assert_eq!(chat(&late).unwrap(), got);
         late.send_to(&[CHAT_SYNC, 0, 0, 0, 1], addr).unwrap();
         assert_eq!(chat(&late), None);
+        // Each answer that reaches the end says how many there are.
+        late.send_to(&[CHAT_SYNC, 0, 0, 0, 1], addr).unwrap();
+        let mut buf = [0; 64];
+        let end = loop {
+            let (n, _) = late.recv_from(&mut buf).unwrap();
+            if buf[0] == CHAT_SYNC {
+                break buf[..n].to_vec();
+            }
+        };
+        assert_eq!(&end[5..], &[0, 0, 0, 1]);
     }
 }

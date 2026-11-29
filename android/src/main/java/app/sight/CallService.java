@@ -23,7 +23,7 @@ import android.os.Looper;
  * screen sharing so they go on while a game is in front.
  */
 public class CallService extends Service {
-    private static final String MUTE = "app.sight.MUTE", HANG_UP = "app.sight.HANG_UP", CHANNEL = "call";
+    private static final String MUTE = "app.sight.MUTE", HANG_UP = "app.sight.HANG_UP", STOP = "app.sight.STOP", CHANNEL = "call";
     private static final String CAMERA_ON = "app.sight.CAMERA_ON", CAMERA_OFF = "app.sight.CAMERA_OFF";
     private static final String CAMERA_FLIP = "app.sight.CAMERA_FLIP";
     /** The selfie camera, or the back one: the player flips it. */
@@ -78,8 +78,16 @@ public class CallService extends Service {
         c.startForegroundService(new Intent(c, CallService.class));
     }
 
+    /**
+     * Through onStartCommand, after the start's own: stopService right after a fast failure of
+     * Sight.start could come before startForeground, and Android then crashes the app.
+     */
     static void stop(Context c) {
-        c.stopService(new Intent(c, CallService.class));
+        try {
+            c.startService(new Intent(c, CallService.class).setAction(STOP));
+        } catch (IllegalStateException e) { // in the background with no service running: nothing to order
+            c.stopService(new Intent(c, CallService.class));
+        }
     }
 
     /** After a mute change: the notification's text and button follow. */
@@ -90,7 +98,9 @@ public class CallService extends Service {
     @Override
     public int onStartCommand(Intent intent, int flags, int startId) {
         String action = intent == null ? null : intent.getAction();
-        if (HANG_UP.equals(action)) {
+        if (STOP.equals(action)) {
+            stopSelf(startId); // not if Rejoindre started it again meanwhile
+        } else if (HANG_UP.equals(action)) {
             stopFeeds();
             Sight.stop(); // the activity sees it at its next poll and resets its screen
             stopSelf();
@@ -179,6 +189,7 @@ public class CallService extends Service {
         if (err.isEmpty()) {
             try {
                 screen = new ScreenFeed(this, mp, width, height, sound, () -> main.post(() -> endScreen(null)));
+                if (screen.soundError != null) problem = "Écran partagé sans son : " + screen.soundError;
                 return;
             } catch (Exception e) {
                 err = "Partage d'écran impossible : " + e.getMessage();

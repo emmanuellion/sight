@@ -8,4 +8,6 @@
     <color name="voice">#4CD6A8</color>
     <color name="idle">#56616B</color>
     <color name="hangup">#E5534B</color>
+    <!-- A fair connection (two signal bars), between voice and hangup. -->
+    <color name="fair">#F0B03C</color>
 </resources>
