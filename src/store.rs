@@ -76,8 +76,7 @@ impl Store {
         if self.used + disk > KEPT {
             return FILE_FULL;
         }
-        let name: String = id.iter().map(|b| format!("{b:02x}")).collect();
-        let file = match File::options().read(true).write(true).create_new(true).open(self.dir.join(name)) {
+        let file = match File::options().read(true).write(true).create_new(true).open(self.dir.join(crate::hex(&id))) {
             Ok(f) => f,
             Err(e) => {
                 eprintln!("fichier partagé non créé ({e})");

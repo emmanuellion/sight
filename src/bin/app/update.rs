@@ -1,7 +1,7 @@
 //! New versions, from the project's GitHub releases (public: no account, no developer
-//! certificate). Fetched with curl, part of macOS and of Windows 10 and later: files it writes
-//! carry no "downloaded from the Internet" mark, so neither Gatekeeper nor SmartScreen stops the
-//! new version. Only HTTPS vouches for it, as for a download by hand.
+//! certificate). Fetched with curl, part of macOS, of Windows 10 and later and of most Linux
+//! systems: files it writes carry no "downloaded from the Internet" mark, so neither Gatekeeper
+//! nor SmartScreen stops the new version. Only HTTPS vouches for it, as for a download by hand.
 
 use std::{
     path::{Path, PathBuf},
@@ -9,9 +9,11 @@ use std::{
 };
 
 const RELEASES: &str = "https://github.com/emmanuellion/sight/releases";
+/// The executable's extension, for the new and old copies beside it (Windows and Linux).
+const EXE: &str = if cfg!(windows) { ".exe" } else { "" };
 
-/// curl, without a console window popping up on Windows.
-fn curl() -> Command {
+/// curl, without a console window popping up on Windows (link previews use it too).
+pub(super) fn curl() -> Command {
     let mut c = Command::new("curl");
     c.args(["-fsSL", "--retry", "2"]);
     #[cfg(windows)]
@@ -63,16 +65,21 @@ pub fn prepare(tag: &str) -> Result<Staged, String> {
             .map_err(|e| format!("curl ne se lance pas ({e})"))?;
         status.success().then_some(()).ok_or_else(|| "téléchargement impossible".to_string())
     };
-    if cfg!(windows) {
+    if !cfg!(target_os = "macos") {
         // A running exe cannot be overwritten, but it can be renamed: see `swap`.
-        let new = exe.with_extension("new.exe");
-        fetch("sight.exe", &new)?;
+        let (asset, magic) = if cfg!(windows) { ("sight.exe", &b"MZ"[..]) } else { ("sight-linux", &b"\x7fELF"[..]) };
+        let new = exe.with_extension(format!("new{EXE}"));
+        fetch(asset, &new)?;
         let head = std::fs::read(&new).map_err(|e| e.to_string())?;
-        if head.len() < 1 << 20 || !head.starts_with(b"MZ") {
+        if head.len() < 1 << 20 || !head.starts_with(magic) {
             let _ = std::fs::remove_file(&new);
             return Err("fichier reçu invalide".into());
         }
-        let old = exe.with_extension("old.exe");
+        // Linux: curl writes it without the right to run.
+        #[cfg(unix)]
+        std::fs::set_permissions(&new, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .map_err(|e| e.to_string())?;
+        let old = exe.with_extension(format!("old{EXE}"));
         return Ok(Staged { app: exe, new, old });
     }
     // sight.app/Contents/MacOS/sight: the bundle is replaced as a whole, from the dmg.
@@ -117,7 +124,7 @@ pub fn swap(s: Staged) -> Result<(), String> {
         let _ = std::fs::rename(&s.old, &s.app);
         return Err(e.to_string());
     }
-    if cfg!(windows) {
+    if !cfg!(target_os = "macos") {
         // The old exe is still running: deleted at the next start (see `clean`).
         Command::new(&s.app).spawn().map_err(|e| e.to_string())?;
     } else {
@@ -127,12 +134,12 @@ pub fn swap(s: Staged) -> Result<(), String> {
     std::process::exit(0);
 }
 
-/// What an update left behind: the old exe on Windows (it could not delete itself).
+/// What an update left behind: the old exe on Windows and Linux (it could not delete itself).
 pub fn clean() {
-    if cfg!(windows)
+    if !cfg!(target_os = "macos")
         && let Ok(exe) = std::env::current_exe()
     {
-        let _ = std::fs::remove_file(exe.with_extension("old.exe"));
+        let _ = std::fs::remove_file(exe.with_extension(format!("old{EXE}")));
     }
 }
 

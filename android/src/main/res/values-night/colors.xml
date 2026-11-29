@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The dark theme (values/colors.xml is the light one), the desktop app's colours. -->
+<resources>
+    <color name="bg">#0F1316</color>
+    <color name="surface">#1A2025</color>
+    <color name="line">#2A3239</color>
+    <color name="text">#E9EDF0</color>
+    <color name="muted">#8B959E</color>
+    <color name="voice">#4CD6A8</color>
+    <color name="idle">#56616B</color>
+    <color name="hangup">#E5534B</color>
+    <!-- Icons and text on hangup (hang up, mic off, the "@" badge). -->
+    <color name="on_hangup">#E9EDF0</color>
+    <!-- A fair connection (two signal bars), between voice and hangup. -->
+    <color name="fair">#F0B03C</color>
+</resources>

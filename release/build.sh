@@ -1,6 +1,6 @@
 #!/bin/sh
 # A release built on this Mac, without GitHub Actions: the same 5 files as the CI, in dist/<tag>/,
-# then published on GitHub (the tag must be pushed already).
+# then published on GitHub (the tag must be pushed already). Not Linux's two: only the CI makes them.
 #   release/build.sh v0.8.0            build and publish
 #   release/build.sh v0.8.0 --no-publish
 # Needs: rustup (brew install rustup), Docker (Windows and Android are built in release/Dockerfile).

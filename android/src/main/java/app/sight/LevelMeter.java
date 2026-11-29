@@ -49,7 +49,7 @@ public class LevelMeter extends View {
             c.drawRoundRect(r, round, round, paint);
         }
         float x = Math.max(tick, Math.min(w - tick, pos(threshold) * w));
-        paint.setColor(0xFFFFFFFF);
+        paint.setColor(getContext().getColor(R.color.text)); // white would vanish on the light theme's track
         r.set(x - tick, 0, x + tick, h);
         c.drawRoundRect(r, tick, tick, paint);
     }

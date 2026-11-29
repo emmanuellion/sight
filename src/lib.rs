@@ -19,13 +19,14 @@ mod session;
 #[cfg(feature = "video")]
 pub mod video;
 pub mod store;
+pub mod links;
 #[cfg(feature = "client")]
 pub use session::{
-    AudioOut, CHAT_TEXT, ChatLine, MAX_VOLUME, Person, Reaction, Session, SharedFile, Transfer, default_device,
+    AudioOut, CHAT_TEXT, ChatLine, LinkPreview, MAX_VOLUME, Person, Reaction, Sample, Session, SharedFile, Transfer, default_device,
     safe_name,
 };
 #[cfg(feature = "video")]
-pub use session::{Video, VideoFeed, VideoOut};
+pub use session::{Reception, Video, VideoFeed, VideoOut};
 
 use std::{
     collections::HashMap,
@@ -58,6 +59,44 @@ pub const FILE_PUT: u8 = 10;
 /// Client → server: `[FILE_GET, id, index(4), count(1)]`, answered `[FILE_GET, id, index, sealed
 /// chunk]` for each chunk once the file is complete, or `[FILE_GET, id]`: no such file (any more).
 pub const FILE_GET: u8 = 11;
+/// Client → server: `[SKIP, (id(8), stream(1))*]`, how we take player `id`'s videos: without
+/// their camera (CAMERA_STREAM), without their screen and its sound (SCREEN_STREAM), or their
+/// screen in its light version (SCREEN_LOW_STREAM, see `wants`). Sent with each keepalive, the
+/// whole list each time (empty: everything as sent, no light version).
+pub const SKIP: u8 = 12;
+/// Most entries a SKIP keeps.
+const SKIP_MAX: usize = 64;
+/// Sequence numbers: bit 31 presence, bit 30 relayed (video, screen sound, stats, chat), and
+/// for relayed ones bits 27-29 the stream, so the server can leave out a stream someone does not
+/// want (see SKIP) without reading it. 0: the rest (stats, chat, image requests, typing).
+pub const STREAM_SHIFT: u32 = 27;
+pub const CAMERA_STREAM: u8 = 1;
+pub const SCREEN_STREAM: u8 = 2;
+/// A shared screen's light version (small, few images a second), sent only while someone asks.
+pub const SCREEN_LOW_STREAM: u8 = 3;
+pub const SCREEN_SOUND_STREAM: u8 = 4;
+
+/// The stream a sealed packet's sequence number belongs to (see STREAM_SHIFT): 0 for voice,
+/// presence and the rest.
+pub fn stream_of(seq: u32) -> u8 {
+    match seq >> 30 {
+        1 => (seq >> STREAM_SHIFT & 7) as u8,
+        _ => 0,
+    }
+}
+
+/// Whether a receiver takes `stream` of some player, `has(s)` telling if its SKIP list names
+/// that player with `s`. Shared by the server (which leaves the rest out) and the clients (which
+/// drop what still comes: an older server, the direct path).
+pub fn wants(has: impl Fn(u8) -> bool, stream: u8) -> bool {
+    match stream {
+        CAMERA_STREAM => !has(CAMERA_STREAM),
+        SCREEN_STREAM => !has(SCREEN_STREAM) && !has(SCREEN_LOW_STREAM),
+        SCREEN_LOW_STREAM => has(SCREEN_LOW_STREAM),
+        SCREEN_SOUND_STREAM => !has(SCREEN_STREAM),
+        _ => true,
+    }
+}
 pub const FILE_OK: u8 = 0;
 pub const FILE_TOO_BIG: u8 = 1;
 pub const FILE_FULL: u8 = 2;
@@ -101,13 +140,24 @@ pub fn derive(secret: &Key) -> (Key, Key) {
 }
 
 pub fn invite(public_addr: &str, secret: &Key) -> String {
-    format!(
-        "{public_addr}/{}",
-        secret
-            .iter()
-            .map(|b| format!("{b:02x}"))
-            .collect::<String>()
-    )
+    format!("{public_addr}/{}", hex(secret))
+}
+
+/// Bytes as lowercase hex.
+pub fn hex(b: &[u8]) -> String {
+    b.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// `N` bytes back from `hex`; None if it is not exactly that.
+pub fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
+    let mut out = [0; N];
+    if s.len() != 2 * N {
+        return None;
+    }
+    for (i, o) in out.iter_mut().enumerate() {
+        *o = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
+    }
+    Some(out)
 }
 
 /// Mic level (RMS) on the -60..0 dB meter, as 0..1. Same scale in the terminal client and the app
@@ -154,15 +204,8 @@ pub fn clean_name(s: &str) -> Option<String> {
 }
 
 pub fn parse_invite(s: &str) -> Option<(String, Key)> {
-    let (addr, hex) = s.trim().rsplit_once('/')?;
-    if hex.len() != 64 {
-        return None;
-    }
-    let mut key = [0; 32];
-    for (i, k) in key.iter_mut().enumerate() {
-        *k = u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok()?;
-    }
-    Some((addr.to_string(), key))
+    let (addr, key) = s.trim().rsplit_once('/')?;
+    Some((addr.to_string(), unhex(key)?))
 }
 
 fn mac(key: &Key, data: &[u8]) -> blake3::Hash {
@@ -304,6 +347,8 @@ struct Member {
     name: String,
     /// Sent with their keepalives; None for a client older than the version check.
     version: Option<String>,
+    /// The streams they do not want relayed to them: (sender id, stream), see SKIP.
+    skip: Vec<([u8; 8], u8)>,
 }
 
 /// Chat messages a sync answers with at most: a joiner gets a long chat over a few keepalives.
@@ -407,7 +452,7 @@ pub fn serve(
                     }
                     let version = None; // comes with the first keepalive, right after
                     let seen = Instant::now();
-                    members.insert(from, Member { seen, name, version });
+                    members.insert(from, Member { seen, name, version, skip: vec![] });
                 }
                 send_peers(&sock, &auth, &members, from);
             }
@@ -422,9 +467,25 @@ pub fn serve(
                 send_versions(&sock, &auth, &members, from);
             }
             VOICE if member => {
-                for &m in members.keys().filter(|&&m| m != from) {
-                    let _ = sock.send_to(pkt, m);
+                // A stream some do not want (SKIP): not sent to them, their download spared.
+                let stream = match pkt.get(1..HEADER) {
+                    Some(h) => {
+                        let stream = stream_of(u32::from_be_bytes(h[8..12].try_into().unwrap()));
+                        Some((<[u8; 8]>::try_from(&h[..8]).unwrap(), stream)).filter(|_| stream != 0)
+                    }
+                    None => None,
+                };
+                for (&m, mm) in members.iter().filter(|&(&m, _)| m != from) {
+                    if stream.is_none_or(|(id, s)| wants(|k| mm.skip.contains(&(id, k)), s)) {
+                        let _ = sock.send_to(pkt, m);
+                    }
                 }
+            }
+            SKIP if member => {
+                let m = members.get_mut(&from).unwrap();
+                m.skip = (pkt[1..].chunks_exact(9).take(SKIP_MAX))
+                    .map(|e| (e[..8].try_into().unwrap(), e[8]))
+                    .collect();
             }
             CHAT if member && n > 1 + HEADER + TAG && n <= 1 + CHAT_MAX && pkt[1] == VOICE => {
                 let sealed = &pkt[1..];
@@ -667,6 +728,68 @@ mod tests {
         names.sort();
         assert_eq!(names, ["Léa", "Quelqu'un"]);
         assert_eq!(gone.map(|g| (g.1, g.2)), [(1, false), (0, false)]);
+    }
+
+    /// A player who skips someone's camera (SKIP) no longer gets it from the server; the others
+    /// do, and the rest of that player's packets still reach everyone.
+    #[test]
+    fn skipped_streams_are_not_relayed() {
+        let (auth, _) = derive(&random());
+        let srv = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = srv.local_addr().unwrap();
+        std::thread::spawn(move || serve(srv, auth, Duration::ZERO, &test_dir("skip"), |_, _, _| {}));
+        let t = Duration::from_secs(2);
+        let sock = || {
+            let s = UdpSocket::bind("127.0.0.1:0").unwrap();
+            s.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+            s
+        };
+        let (a, b, c) = (sock(), sock(), sock());
+        for (s, name) in [(&a, "A"), (&b, "B"), (&c, "C")] {
+            join(s, addr, &auth, name, t).unwrap();
+        }
+        // A packet from A: its id, and a sequence number of `stream`.
+        let from_a = |stream: u8| {
+            let seq = 1 << 30 | (stream as u32) << STREAM_SHIFT | 5;
+            [&[VOICE][..], &[7; 8], &seq.to_be_bytes(), &[0; 20]].concat()
+        };
+        // The next voice-type packet `s` gets.
+        let got = |s: &UdpSocket| {
+            let mut buf = [0; 1500];
+            while let Ok((n, _)) = s.recv_from(&mut buf) {
+                if buf[0] == VOICE {
+                    return Some(buf[..n].to_vec());
+                }
+            }
+            None
+        };
+        b.send_to(&[&[SKIP][..], &[7; 8], &[CAMERA_STREAM]].concat(), addr).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        a.send_to(&from_a(CAMERA_STREAM), addr).unwrap();
+        assert_eq!(got(&c), Some(from_a(CAMERA_STREAM)));
+        assert_eq!(got(&b), None);
+        a.send_to(&from_a(SCREEN_STREAM), addr).unwrap();
+        assert_eq!(got(&b), Some(from_a(SCREEN_STREAM)));
+        assert_eq!(got(&c), Some(from_a(SCREEN_STREAM)));
+        // The light screen: only to who asks, instead of the full one; the sound still comes.
+        a.send_to(&from_a(SCREEN_LOW_STREAM), addr).unwrap();
+        assert_eq!(got(&b), None);
+        b.send_to(&[&[SKIP][..], &[7; 8], &[SCREEN_LOW_STREAM]].concat(), addr).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        for s in [SCREEN_STREAM, SCREEN_LOW_STREAM, SCREEN_SOUND_STREAM] {
+            a.send_to(&from_a(s), addr).unwrap();
+        }
+        assert_eq!(got(&b), Some(from_a(SCREEN_LOW_STREAM)));
+        assert_eq!(got(&b), Some(from_a(SCREEN_SOUND_STREAM)));
+        assert_eq!(got(&c), Some(from_a(SCREEN_STREAM)));
+        assert_eq!(got(&c), Some(from_a(SCREEN_SOUND_STREAM)), "not the light one");
+        // Taken again: an empty list.
+        b.send_to(&[SKIP], addr).unwrap();
+        std::thread::sleep(Duration::from_millis(100));
+        a.send_to(&from_a(CAMERA_STREAM), addr).unwrap();
+        assert_eq!(got(&b), Some(from_a(CAMERA_STREAM)));
+        assert_eq!(stream_of(0x4000_0001), 0);
+        assert_eq!(stream_of(0x8000_0000 | 1 << STREAM_SHIFT), 0, "presence");
     }
 
     /// The same player again from another address (Wi-Fi to 4G) is not announced. The chat is

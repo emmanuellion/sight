@@ -58,6 +58,21 @@ final class Sight {
      */
     static native String people();
 
+    /**
+     * The connection of the player named `name` (ours too), one line each ("Ping (serveur) :
+     * 42 ms", "Gigue : 3 ms", "Reçu : 850 kb/s"…); "" while measured.
+     */
+    static native String details(String name);
+
+    /**
+     * The connection of the player named `name` (ours too) over the last 5 minutes, oldest first,
+     * one sample every 2 s: a line each, "ping loss" (ms, %), -1 while unknown.
+     */
+    static native String history(String name);
+
+    /** Stops playing the player named `name` for us alone (they are not told), or again. Until hang-up. */
+    static native void setSilenced(String name, boolean on);
+
     /** Who in the call has another version than ours, as a sentence; "" when all agree. */
     static native String versionWarning();
 
@@ -79,6 +94,33 @@ final class Sight {
     /** Puts `emoji` under message `to`; the same again takes it back. */
     static native void react(int to, String emoji);
 
+    /** Changes our message `to` (its index in chat()) to `text`. */
+    static native void edit(int to, String text);
+
+    /** Takes back our message `to`: it shows as deleted to everyone. */
+    static native void delete(int to);
+
+    /** Pins message `to` at the top of everyone's chat, or unpins it (anyone can). */
+    static native void pin(int to);
+
+    /** We are writing in the chat: at each change of the field (sent at most every 2 s). */
+    static native void typing();
+
+    /** Who is writing in the chat now: a name per line, "" if nobody. */
+    static native String typers();
+
+    /** The first http(s) link of `text`, "" if none. */
+    static native String firstLink(String text);
+
+    /** What the start of a page says of itself: title, description, site, image address split by tabs; "" without a title. */
+    static native String readPage(String html, String url);
+
+    /**
+     * Shows under our message `to` what its link leads to; fd (taken over, -1 for none) is its
+     * image, `name` that image's name: sent like a file first.
+     */
+    static native void attachPreview(int to, String title, String description, String site, int fd, String name);
+
     /** Changes with every message, reaction and note: read chat(0) again then. */
     static native long chatVersion();
 
@@ -89,11 +131,13 @@ final class Sight {
     static native boolean chatSynced();
 
     /**
-     * The chat from message `from` on, one line each, 8 fields split by tabs: '1' if ours else
+     * The chat from message `from` on, one line each, 10 fields split by tabs: '1' if ours else
      * '0'; the name ("" for a note from sight); the text; its index (-1 for a note); '1' if it
      * names us or answers ours; what it answers ("" or index, name, excerpt split by \x1f); its
      * file ("" or id hex, size, name split by \x1f); its reactions split by \x1e, each emoji,
-     * count, '1' if ours, names (", ") split by \x1f. "" if nothing new.
+     * count, '1' if ours, names (", ") split by \x1f; '1' if edited; '1' if deleted (text, file
+     * and reactions then empty); '1' if pinned; its link's preview ("" or title, description,
+     * site, image id, size, name split by \x1f, the image's 3 empty if none). "" if nothing new.
      */
     static native String chat(int from);
 
@@ -151,6 +195,28 @@ final class Sight {
      * (camera) or s (screen). version changes with each new image.
      */
     static native String videos();
+
+    /**
+     * Stops receiving player `name`'s camera (`camera`) or screen, for us alone: the server no
+     * longer sends it to us, sparing a weak connection; they are not told. Or takes it again.
+     * A paused video is no longer in videos().
+     */
+    static native void setVideoPaused(String name, boolean camera, boolean paused);
+
+    /**
+     * Takes player `name`'s camera or screen as `reception`: 0 as sent, 1 light (a screen at
+     * 960×540 and 5 img/s, its sound kept; a camera stays as sent), 2 not at all. For us alone.
+     */
+    static native void setReception(String name, boolean camera, int reception);
+
+    /** How we take player `name`'s camera or screen: 0, 1 or 2 as in setReception. */
+    static native int reception(String name, boolean camera);
+
+    /** Our connection cannot keep up with the videos we take as sent (images or voice lost). */
+    static native boolean videoTrouble();
+
+    /** The videos paused, of players still in the call: one line each, "kind|name" (c or s). */
+    static native String pausedVideos();
 
     /** Copies image `version` into dst (RGBA, width×height×4, a Bitmap's layout). */
     static native boolean videoCopy(long version, android.graphics.Bitmap dst);

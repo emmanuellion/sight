@@ -1,13 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- The light theme (values-night/colors.xml is the dark one), as the desktop app's. Green and red
+     darker than there: text on them, and them as text on the background, stay over 4.5:1. -->
 <resources>
-    <color name="bg">#0F1316</color>
-    <color name="surface">#1A2025</color>
-    <color name="line">#2A3239</color>
-    <color name="text">#E9EDF0</color>
-    <color name="muted">#8B959E</color>
-    <color name="voice">#4CD6A8</color>
-    <color name="idle">#56616B</color>
-    <color name="hangup">#E5534B</color>
+    <color name="bg">#F2F3F5</color>
+    <color name="surface">#E6E8EB</color>
+    <color name="line">#D7DBDF</color>
+    <color name="text">#1B2126</color>
+    <color name="muted">#5D6871</color>
+    <color name="voice">#067556</color>
+    <color name="idle">#808A93</color>
+    <color name="hangup">#C4332B</color>
+    <!-- Icons and text on hangup (hang up, mic off, the "@" badge). -->
+    <color name="on_hangup">#FFFFFF</color>
     <!-- A fair connection (two signal bars), between voice and hangup. -->
-    <color name="fair">#F0B03C</color>
+    <color name="fair">#B7791F</color>
 </resources>

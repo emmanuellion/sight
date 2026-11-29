@@ -69,16 +69,35 @@ fn invite_is_kept() {
     let _ = std::fs::remove_file(path);
 }
 
-/// Posts to the Discord webhook with curl, in its own thread: the voice relay never waits.
+/// Posts to the Discord webhook with curl, in its own thread: the voice relay never waits. The
+/// URL (anyone who has it can post) goes in curl's config on its input, not its arguments,
+/// which every account on the machine sees (`ps`).
 fn announce(url: &str, json: &str) {
     let mut curl = std::process::Command::new("curl");
-    curl.args(["-fsS", "--max-time", "10", "-H", "Content-Type: application/json"])
-        .args(["-d", json, url]);
-    std::thread::spawn(move || {
-        if let Err(e) = curl.status() {
-            eprintln!("webhook : curl ne se lance pas ({e})");
+    curl.args(["-fsS", "--max-time", "10", "-H", "Content-Type: application/json", "-K", "-"])
+        .args(["-d", json])
+        .stdin(std::process::Stdio::piped());
+    let config = curl_config(url);
+    std::thread::spawn(move || match curl.spawn() {
+        Ok(mut child) => {
+            if let Some(mut input) = child.stdin.take() {
+                let _ = std::io::Write::write_all(&mut input, config.as_bytes());
+            } // dropped: curl reads to the end
+            let _ = child.wait();
         }
+        Err(e) => eprintln!("webhook : curl ne se lance pas ({e})"),
     });
+}
+
+/// curl's config line for `url`, quoted (`\` and `"` escaped).
+fn curl_config(url: &str) -> String {
+    format!("url = \"{}\"\n", url.replace('\\', r"\\").replace('"', r#"\""#))
+}
+
+#[test]
+fn webhook_url_is_quoted() {
+    assert_eq!(curl_config("https://d.com/api/webhooks/1/a"), "url = \"https://d.com/api/webhooks/1/a\"\n");
+    assert_eq!(curl_config(r#"a"b\c"#), "url = \"a\\\"b\\\\c\"\n");
 }
 
 /// The webhook's JSON. Names have no control characters (`clean_name`): only `\` and `"` to escape.

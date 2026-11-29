@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!-- Dark: the rest of the theme (values/themes.xml) is the same, in values-night's colours. -->
+    <style name="SightBase" parent="android:Theme.Material.NoActionBar" />
+</resources>

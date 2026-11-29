@@ -15,7 +15,7 @@ use std::{
     net::{SocketAddr, ToSocketAddrs, UdpSocket},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering::Relaxed},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed},
     },
     time::{Duration, Instant},
 };
@@ -59,6 +59,34 @@ const SCREEN_AUDIO: u8 = 3;
 /// And `[STATS, ping (2 bytes, ms)]`: our round trip to the server, sent with each keepalive.
 /// Older clients drop it (too short for video).
 const STATS: u8 = 4;
+/// The stream (see STREAM_SHIFT) a relayed payload belongs to, by its first byte: a camera's
+/// images (video.rs's CAMERA), a screen's images (SCREEN), its light version's (SCREEN_LIGHT),
+/// its sound, else 0.
+fn payload_stream(payload: &[u8]) -> u8 {
+    match payload.first() {
+        Some(&0) => CAMERA_STREAM,
+        Some(&1) => SCREEN_STREAM,
+        Some(&5) => SCREEN_LOW_STREAM,
+        Some(&SCREEN_AUDIO) => SCREEN_SOUND_STREAM,
+        _ => 0,
+    }
+}
+
+/// `[TYPING]`: "I am writing in the chat", relayed, every 2 s while typing. Older clients drop it.
+const TYPING: u8 = 7;
+/// Someone shows as writing this long after they last said so.
+const TYPING_SHOWN: Duration = Duration::from_secs(4);
+/// Samples of a connection kept: 5 minutes, one per keepalive.
+const HISTORY_LEN: usize = 150;
+
+/// A connection at one moment (see `Session::history`): round trip to the server (ms), and the
+/// share of voice lost (%), when known.
+#[derive(Clone, Copy, Debug, PartialEq, Default)]
+pub struct Sample {
+    pub ping: Option<u16>,
+    pub loss: Option<u8>,
+}
+
 /// Someone counts as reached directly while their packets came straight this recently
 /// (their presence comes every 2 s on each path).
 const DIRECT_SHOWN: Duration = Duration::from_secs(5);
@@ -80,7 +108,7 @@ const PATH_SILENT: (u32, Duration) = (10, Duration::from_secs(20));
 #[cfg(feature = "video")]
 mod video;
 #[cfg(feature = "video")]
-pub use video::{Video, VideoFeed, VideoOut};
+pub use video::{Reception, Video, VideoFeed, VideoOut};
 mod files;
 pub use files::{SharedFile, Transfer, safe_name};
 
@@ -104,6 +132,14 @@ struct Member {
     /// Their round trip to the server (ms), as they last told.
     ping: Option<u16>,
     loss: Loss,
+    /// How evenly their voice arrives (see Jitter).
+    jitter: Jitter,
+    /// What comes from them, all paths.
+    down: Meter,
+    /// When they last said they were writing in the chat.
+    typing: Option<Instant>,
+    /// Their connection, one sample every 2 s (see `Session::history`).
+    history: VecDeque<Sample>,
 }
 
 impl Member {
@@ -121,6 +157,10 @@ impl Member {
             paths: Paths::new(now),
             ping: None,
             loss: Loss::default(),
+            jitter: Jitter::default(),
+            down: Meter::default(),
+            typing: None,
+            history: VecDeque::new(),
         }
     }
 }
@@ -161,6 +201,75 @@ impl Loss {
         (self.shown)
             .filter(|(_, at)| at.elapsed() < LOSS_SHOWN)
             .map(|(p, _)| p)
+    }
+}
+
+/// How unevenly someone's voice arrives (RFC 3550's interarrival jitter): their packets leave
+/// every 10 ms, the gaps between arrivals vary by about this much. What the jitter buffer absorbs.
+#[derive(Default)]
+struct Jitter {
+    /// The last voice packet counted: its number and arrival.
+    last: Option<(u32, Instant)>,
+    /// Smoothed, in µs, and when last measured.
+    micros: f32,
+    at: Option<Instant>,
+}
+
+impl Jitter {
+    /// Voice packet `seq` arrived `now`. `starts`: the first after a silence, when nothing was
+    /// sent but the numbers went on: no gap to measure from the one before.
+    fn count(&mut self, seq: u32, now: Instant, starts: bool) {
+        if let Some((l, at)) = self.last
+            && !starts
+            && seq > l
+            && seq - l < LOSS_WINDOW
+        {
+            let sent = (seq - l) as f32 * 10_000.0;
+            let gap = now.duration_since(at).as_micros() as f32;
+            self.micros += ((gap - sent).abs() - self.micros) / 16.0;
+            self.at = Some(now);
+        }
+        if self.last.is_none_or(|(l, _)| seq > l) {
+            self.last = Some((seq, now));
+        }
+    }
+
+    /// In ms, while they talk (or just did).
+    fn ms(&self) -> Option<u16> {
+        (self.at)
+            .filter(|at| at.elapsed() < LOSS_SHOWN)
+            .map(|_| (self.micros / 1000.0).round() as u16)
+    }
+}
+
+/// Bytes counted as they go, read as kb/s over the last second or so.
+#[derive(Default)]
+struct Meter {
+    bytes: AtomicU64,
+    /// The count when last read, then, and the rate measured.
+    sample: Mutex<Option<(u64, Instant, Option<u32>)>>,
+}
+
+impl Meter {
+    fn add(&self, n: usize) {
+        self.bytes.fetch_add(n as u64, Relaxed);
+    }
+
+    /// None until a first second has gone by.
+    fn kbps(&self) -> Option<u32> {
+        let (now, total) = (Instant::now(), self.bytes.load(Relaxed));
+        let mut sample = self.sample.lock().unwrap();
+        let Some((before, at, kbps)) = *sample else {
+            *sample = Some((total, now, None));
+            return None;
+        };
+        let ms = now.duration_since(at).as_millis() as u64;
+        if ms < 1000 {
+            return kbps;
+        }
+        let kbps = Some(((total - before) * 8 / ms) as u32);
+        *sample = Some((total, now, kbps));
+        kbps
     }
 }
 
@@ -244,6 +353,58 @@ pub struct ChatLine {
     pub reactions: Vec<Reaction>,
     /// It names us (@name, or @tous) or answers one of ours: shown apart, with a sound.
     pub mention: bool,
+    /// Its author changed its text since (`Session::edit`).
+    pub edited: bool,
+    /// Its author took it back (`Session::delete`): no text, file nor reactions left.
+    pub deleted: bool,
+    /// Pinned at the top of the chat (`Session::pin`), by anyone.
+    pub pinned: bool,
+    /// The page its link leads to, as its author's app saw it (`Session::attach_preview`).
+    pub link: Option<LinkPreview>,
+}
+
+/// A link's page, in a few words: what the author's app read of it (the others fetch nothing,
+/// only its image through the server, like a shared file).
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct LinkPreview {
+    pub title: String,
+    pub description: String,
+    pub site: String,
+    pub image: Option<SharedFile>,
+}
+
+/// Longest title, description and site name sent in a preview, in characters: the message stays
+/// within CHAT_MAX (`preview_meta` cuts the description shorter for wide characters).
+const PREVIEW_TEXT: [usize; 3] = [120, 240, 40];
+
+/// A preview's meta for message `to` ("k12\x1etitle\x1edescription\x1esite\x1eimage"), from
+/// `sender`: a description of emojis (4 bytes each) could take the body past CHAT_MAX, which
+/// the server drops; it is cut shorter then.
+fn preview_meta(to: u32, fields: &[String], image: &str, sender: &str) -> String {
+    let [title, description, site] = fields else { return String::new() };
+    let rest = format!("\x1fk{to}\x1e{title}\x1e\x1e{site}\x1e{image}\x1f{sender}");
+    let room = (CHAT_MAX - HEADER - TAG).saturating_sub(rest.len());
+    let mut description = description.clone();
+    while description.len() > room {
+        description.pop();
+    }
+    format!("k{to}\x1e{title}\x1e{description}\x1e{site}\x1e{image}")
+}
+
+#[test]
+fn previews_fit_a_packet() {
+    let fields = ["🎮".repeat(120), "😀".repeat(240), "🌍".repeat(40)];
+    let meta = preview_meta(12, &fields, &"a".repeat(120), &"é".repeat(24));
+    assert!(format!("\x1f{meta}\x1f{}", "é".repeat(24)).len() <= CHAT_MAX - HEADER - TAG);
+    assert!(meta.contains("😀😀") && meta.starts_with(&format!("k12\x1e{}\x1e", fields[0])));
+    let short = ["Le jeu".into(), "Un jeu.".into(), "jeu.fr".into()];
+    assert_eq!(preview_meta(3, &short, "", "Léa"), "k3\x1eLe jeu\x1eUn jeu.\x1ejeu.fr\x1e");
+}
+
+/// `s` without control characters nor the separators of a message body, cut at `max` characters.
+fn preview_text(s: &str, max: usize) -> String {
+    let s: String = s.chars().filter(|c| !c.is_control()).take(max).collect();
+    s.trim().to_string()
 }
 
 /// An emoji under a message, and who put it there.
@@ -257,8 +418,11 @@ pub struct Reaction {
 
 /// The chat's message body: "name\ntext", or with something more first, unseen by older
 /// clients: "\x1f" what "\x1f" name "\n" text. What: "r12" answers message 12, "f…" a shared
-/// file (SharedFile::meta). A reaction, "\x1fe12.👍\x1fname", has no text and no line break:
-/// older clients drop it.
+/// file (SharedFile::meta), "m12" is message 12's new text (its author's only). A reaction,
+/// "\x1fe12.👍\x1fname", has no text and no line break: older clients drop it; so do a
+/// message taken back, "\x1fd12\x1fname", pinned or unpinned, "\x1fp12.1\x1fname" or "\x1fp12.0…", and a link's
+/// preview, "\x1fk12\x1etitle\x1edescription\x1esite\x1eimage's SharedFile::meta (or
+/// nothing)\x1fname" (its author's only).
 fn parse_body(body: &str) -> Option<(Option<&str>, &str, &str)> {
     let Some(rest) = body.strip_prefix('\x1f') else {
         let (name, text) = body.split_once('\n')?;
@@ -300,6 +464,8 @@ struct Chat {
     reacted: std::collections::HashSet<(u32, String, [u8; 8])>,
     /// The history is in (the server said so, see CHAT_SYNC): what comes next is news.
     synced: bool,
+    /// Who sent each message (by number): only they may change it or take it back.
+    authors: HashMap<u32, [u8; 8]>,
 }
 
 /// An older server never says the history is in: taken as in after this long.
@@ -323,6 +489,14 @@ pub struct Person {
     pub direct: bool,
     /// Share of their voice lost on the way (%), measured while they talk.
     pub loss: Option<u8>,
+    /// How unevenly their voice arrives (ms), measured while they talk.
+    pub jitter: Option<u16>,
+    /// What comes from them (kb/s); on our row, all we receive.
+    pub down: Option<u32>,
+    /// On our row, all we send (kb/s). None on the others'.
+    pub up: Option<u32>,
+    /// We do not play them (`Session::set_silenced`), whatever their volume. False on our row.
+    pub silenced: bool,
 }
 
 impl Person {
@@ -339,6 +513,31 @@ impl Person {
             parts.push(format!("{l} % perdus"));
         }
         parts.join(" · ")
+    }
+
+    /// The details, one per line, e.g. "Ping : 42 ms" then "Gigue : 3 ms": what the bars sum up.
+    pub fn details(&self) -> Vec<String> {
+        let mut lines = vec![];
+        if let Some(p) = self.ping {
+            lines.push(format!("Ping (serveur) : {p} ms"));
+        }
+        if !self.me && !self.name.is_empty() {
+            let path = if self.direct { "direct" } else { "par le serveur" };
+            lines.push(format!("Chemin : {path}"));
+        }
+        if let Some(l) = self.loss {
+            lines.push(format!("Voix perdue : {l} %"));
+        }
+        if let Some(j) = self.jitter {
+            lines.push(format!("Gigue : {j} ms"));
+        }
+        if let Some(d) = self.down {
+            lines.push(format!("Reçu : {}", rate(d)));
+        }
+        if let Some(u) = self.up {
+            lines.push(format!("Envoyé : {}", rate(u)));
+        }
+        lines
     }
 
     /// A connection worth a red: slow, or losing voice.
@@ -358,6 +557,14 @@ impl Person {
             _ if ping > 80 || loss >= 2 => 2,
             _ => 3,
         })
+    }
+}
+
+/// "850 kb/s", "2,4 Mb/s".
+fn rate(kbps: u32) -> String {
+    match kbps {
+        k if k < 1000 => format!("{k} kb/s"),
+        k => format!("{},{} Mb/s", k / 1000, k % 1000 / 100),
     }
 }
 
@@ -409,9 +616,23 @@ struct Shared {
     unecho: AtomicBool,
     /// What the speakers played (mono, 48 kHz) while echo cancellation is on, for the mic side.
     far: Mutex<VecDeque<f32>>,
-    /// Sequence numbers of what goes through the server only (video, screen sound): from VIDEO
-    /// up, PRESENCE excluded.
-    relay_seq: AtomicU32,
+    /// Sequence numbers of what goes through the server only, per stream (see STREAM_SHIFT): the
+    /// rest (stats, chat, image requests), camera, screen, light screen, screen sound. Each
+    /// counts from 0, see `relay_seq`.
+    relay_seqs: [AtomicU32; 5],
+    /// How we take others' videos (SKIP's entries), by player name (as shown): without their
+    /// camera or screen, or their light screen. The server leaves the rest out, what still
+    /// comes is dropped (see `wants`).
+    paused: Mutex<Vec<(String, u8)>>,
+    /// Players we do not play, by name (as shown): kept if they leave and come back.
+    silenced: Mutex<std::collections::HashSet<String>>,
+    /// All we receive and send.
+    down: Meter,
+    up: Meter,
+    /// When we last told the others we were writing.
+    typed: Mutex<Option<Instant>>,
+    /// Our round trip to the server, one sample every 2 s.
+    history: Mutex<VecDeque<Sample>>,
     /// Numbering of our shared screen's sound, kept across shares: listeners keep the last one
     /// they heard, and take smaller ones for old packets played again.
     screen_seq: AtomicU32,
@@ -465,7 +686,13 @@ impl Shared {
             denoise: AtomicBool::new(true),
             unecho: AtomicBool::new(false),
             far: Mutex::new(VecDeque::with_capacity(RATE as usize)),
-            relay_seq: AtomicU32::new(VIDEO),
+            relay_seqs: Default::default(),
+            paused: Mutex::default(),
+            silenced: Mutex::default(),
+            down: Meter::default(),
+            up: Meter::default(),
+            typed: Mutex::default(),
+            history: Mutex::default(),
             screen_seq: AtomicU32::new(0),
             #[cfg(feature = "video")]
             video: Default::default(),
@@ -691,6 +918,16 @@ impl Session {
             .insert(name.into(), volume);
     }
 
+    /// Stops playing the player named `name` for us alone (`on`), or plays them again at their
+    /// volume. They are not told. Until hang-up, even if they leave and come back.
+    pub fn set_silenced(&self, name: &str, on: bool) {
+        let mut silenced = self.shared.silenced.lock().unwrap();
+        match on {
+            true => silenced.insert(name.into()),
+            false => silenced.remove(name),
+        };
+    }
+
     /// Who in the call has another version than ours, as a sentence to show; None when all agree
     /// (or the server is too old to tell).
     pub fn version_warning(&self) -> Option<String> {
@@ -752,6 +989,84 @@ impl Session {
         }
     }
 
+    /// Changes message `to` (ChatLine::index), one of ours, to `text`.
+    pub fn edit(&self, to: u32, text: &str) {
+        if !text.trim().is_empty() {
+            self.shared.send_body(Some(&format!("m{to}")), text);
+        }
+    }
+
+    /// Takes back message `to`, one of ours: it shows as deleted to everyone.
+    pub fn delete(&self, to: u32) {
+        self.shared.send_body(Some(&format!("d{to}")), "");
+    }
+
+    /// Pins message `to` at the top of everyone's chat, or unpins it if pinned. Sends the state
+    /// wanted, not "toggle": two people pinning it at once leave it pinned.
+    pub fn pin(&self, to: u32) {
+        let pinned = line_at(&mut self.shared.chat.lock().unwrap().lines, to).is_some_and(|l| l.pinned);
+        self.shared.send_body(Some(&format!("p{to}.{}", u8::from(!pinned))), "");
+    }
+
+    /// Shows under message `to`, one of ours, what its link leads to: the page's title,
+    /// description and site, read by the app (see `link_preview`), and its image if any (sent
+    /// through the server like a file, then the preview goes).
+    pub fn attach_preview(&self, to: u32, title: &str, description: &str, site: &str, image: Option<(std::fs::File, String)>) {
+        let fields = [title, description, site]
+            .iter()
+            .zip(PREVIEW_TEXT)
+            .map(|(s, max)| preview_text(s, max))
+            .collect::<Vec<_>>();
+        let sh = self.shared.clone();
+        let send = move |sh: &Shared, image: Option<&SharedFile>| {
+            let image = image.map(|f| f.meta()).unwrap_or_default();
+            sh.send_body(Some(&preview_meta(to, &fields, &image, &sh.name)), "");
+        };
+        match image {
+            Some((file, name)) => {
+                // No image after all (unreadable): the preview goes without.
+                let failed = send.clone();
+                if self.share(file, &name, None, move |sh, f| send(sh, Some(&f))).is_err() {
+                    failed(&sh, None);
+                }
+            }
+            None => send(&sh, None),
+        }
+    }
+
+    /// We are writing in the chat: call it at each key typed. The others see it for a few
+    /// seconds (see `typing`); sent at most every 2 s.
+    pub fn typing(&self) {
+        let mut sent = self.shared.typed.lock().unwrap();
+        if sent.is_none_or(|t| t.elapsed() >= Duration::from_secs(2)) {
+            *sent = Some(Instant::now());
+            self.shared.send_relayed(&[TYPING]);
+        }
+    }
+
+    /// Who is writing in the chat now, by name.
+    pub fn typers(&self) -> Vec<String> {
+        let members = self.shared.members.lock().unwrap();
+        let mut names: Vec<String> = (members.values())
+            .filter(|m| m.typing.is_some_and(|t| t.elapsed() < TYPING_SHOWN) && !m.name.is_empty())
+            .map(|m| m.name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    /// Player `name`'s connection over the last 5 minutes, oldest first, one sample every 2 s
+    /// (None: ours).
+    pub fn history(&self, name: Option<&str>) -> Vec<Sample> {
+        match name {
+            None => self.shared.history.lock().unwrap().iter().copied().collect(),
+            Some(n) => (self.shared.members.lock().unwrap().values())
+                .find(|m| m.name == n)
+                .map(|m| m.history.iter().copied().collect())
+                .unwrap_or_default(),
+        }
+    }
+
     /// The chat from message `from` on (0: all of it). Lines are only added, but reactions change
     /// those shown: take it all again when `chat_version` changes.
     pub fn chat(&self, from: usize) -> Vec<ChatLine> {
@@ -783,6 +1098,10 @@ impl Session {
             ping: self.shared.ping(),
             direct: false,
             loss: None,
+            jitter: None,
+            down: self.shared.down.kbps(),
+            up: self.shared.up.kbps(),
+            silenced: false,
         };
         std::iter::once(me).chain(self.shared.others()).collect()
     }
@@ -799,8 +1118,8 @@ impl Shared {
             }
             kept.push(c);
         }
-        let seq = self.relay_seq.fetch_add(1, Relaxed); // a nonce of its own, like video's
-        if (kept.is_empty() && meta.is_none()) || seq >= PRESENCE {
+        let Some(seq) = self.relay_seq(0) else { return }; // a nonce of its own, like video's
+        if kept.is_empty() && meta.is_none() {
             return;
         }
         let body = match (meta, kept.is_empty()) {
@@ -836,13 +1155,16 @@ impl Shared {
         let mut all = members.values();
         let (Some(m), None) = (all.next(), all.next()) else { return false };
         let alive = m.direct.is_some_and(|t| t.elapsed() < DIRECT_ALIVE);
-        alive && m.paths.good != Some(false)
+        // A video of theirs paused: through the server, which leaves it out.
+        let paused = self.paused.lock().unwrap().iter().any(|(n, _)| *n == m.name);
+        alive && m.paths.good != Some(false) && !paused
     }
 
     fn others(&self) -> Vec<Person> {
         // Members first, like mix() on the audio thread: the other order could deadlock with it.
         let members = self.members.lock().unwrap();
         let volumes = self.volumes.lock().unwrap();
+        let silenced = self.silenced.lock().unwrap();
         let mut others: Vec<Person> = (members.values())
             .map(|m| Person {
                 name: m.name.clone(),
@@ -854,6 +1176,10 @@ impl Shared {
                 ping: m.ping.map(u32::from),
                 direct: m.direct.is_some_and(|t| t.elapsed() < DIRECT_SHOWN),
                 loss: m.loss.percent(),
+                jitter: m.jitter.ms(),
+                down: m.down.kbps(),
+                up: None,
+                silenced: silenced.contains(&m.name),
             })
             .collect();
         others.sort_by(|a, b| a.name.cmp(&b.name));
@@ -878,8 +1204,10 @@ impl Shared {
         pkt[HEADER + 1..][..name.len()].copy_from_slice(name);
         let len = seal_voice(&self.cipher, self.id, seq, &mut pkt, 1 + name.len());
         let _ = sock.send_to(&pkt[..len], self.server);
+        self.up.add(len);
         for p in self.peers.lock().unwrap().iter() {
             let _ = sock.send_to(&pkt[..len], p);
+            self.up.add(len);
         }
     }
 
@@ -887,14 +1215,59 @@ impl Shared {
     /// redistributes video and screen sound, so our upload carries them once. In a call of two,
     /// straight to the other when the direct path is good (see `straight`): no server's detour.
     fn send_relayed(&self, payload: &[u8]) {
-        let seq = self.relay_seq.fetch_add(1, Relaxed);
-        if seq >= PRESENCE {
-            return; // 2^30 packets (weeks of video): nonces must never repeat, so stop instead
-        }
+        let Some(seq) = self.relay_seq(payload_stream(payload)) else { return };
         let mut pkt = [0; 1500];
         pkt[HEADER..HEADER + payload.len()].copy_from_slice(payload);
         let len = seal_voice(&self.cipher, self.id, seq, &mut pkt, payload.len());
         let _ = (self.sock).send_to(&pkt[..len], self.straight().unwrap_or(self.server));
+        self.up.add(len);
+    }
+
+    /// The next relayed sequence number of `stream`: VIDEO, the stream in bits 27-29, its count
+    /// below. None once a stream used its 2^27 (two days of 1080p screen non-stop, per run of
+    /// the app): nonces must never repeat.
+    fn relay_seq(&self, stream: u8) -> Option<u32> {
+        let n = self.relay_seqs[stream as usize].fetch_add(1, Relaxed);
+        (n < 1 << STREAM_SHIFT).then_some(VIDEO | (stream as u32) << STREAM_SHIFT | n)
+    }
+
+    /// To the server: the videos we do not want relayed to us (see SKIP), by id. Sent with each
+    /// keepalive and at each change: a server restarted, or a player back with a new id, gets it.
+    fn send_skip(&self, sock: &UdpSocket) {
+        let mut pkt = vec![SKIP];
+        {
+            let members = self.members.lock().unwrap();
+            let paused = self.paused.lock().unwrap();
+            for (id, m) in members.iter() {
+                for &(_, stream) in paused.iter().filter(|(name, _)| *name == m.name) {
+                    pkt.extend_from_slice(id);
+                    pkt.push(stream);
+                }
+            }
+        }
+        let _ = sock.send_to(&pkt, self.server);
+    }
+
+    /// Everyone's connection now, into their history (see `Session::history`).
+    fn sample_history(&self) {
+        let push = |h: &mut VecDeque<Sample>, s: Sample| {
+            if h.len() >= HISTORY_LEN {
+                h.pop_front();
+            }
+            h.push_back(s);
+        };
+        let ping = self.ping().map(|p| p.min(u16::MAX as u32) as u16);
+        push(&mut self.history.lock().unwrap(), Sample { ping, loss: None });
+        for m in self.members.lock().unwrap().values_mut() {
+            let s = Sample { ping: m.ping, loss: m.loss.percent() };
+            push(&mut m.history, s);
+        }
+    }
+
+    /// We take that stream of theirs (see `wants`).
+    fn takes(&self, name: &str, stream: u8) -> bool {
+        let paused = self.paused.lock().unwrap();
+        wants(|k| paused.iter().any(|(n, s)| n == name && *s == k), stream)
     }
 
     /// A packet from another player, `direct` from them rather than through the server:
@@ -917,6 +1290,7 @@ impl Shared {
         }
         let m = members.entry(id).or_insert_with(|| Member::new(now));
         m.seen = now;
+        m.down.add(HEADER + payload.len() + TAG);
         if let Some(from) = direct {
             (m.direct, m.addr) = (Some(now), Some(from));
         }
@@ -927,11 +1301,20 @@ impl Shared {
         if seq & (PRESENCE | VIDEO) == 0 {
             m.spoke = Some(now);
             m.loss.count(seq, now);
+            m.jitter.count(seq, now, first_of_sentence(payload));
             return Some((Track::Voice, seq, payload));
         }
         if seq & PRESENCE == 0 {
             if let [STATS, a, b] = *payload {
                 m.ping = Some(u16::from_be_bytes([a, b]));
+                return None;
+            }
+            if let [TYPING] = *payload {
+                m.typing = Some(now);
+                return None;
+            }
+            // Not taken: what still comes (an older server, the direct path) is not shown.
+            if !self.takes(&m.name, payload_stream(payload)) {
                 return None;
             }
             drop(members);
@@ -991,9 +1374,14 @@ impl Shared {
         // Members, then the rest, always in that order: two threads taking them the other way round would deadlock.
         let members = self.members.lock().unwrap();
         let volumes = self.volumes.lock().unwrap();
+        let silenced = self.silenced.lock().unwrap();
         for ((id, _), sp) in mix.lock().unwrap().iter_mut() {
-            let volume = members.get(id).and_then(|m| volumes.get(&m.name));
-            sp.mix_into(mono, volume.copied().unwrap_or(1.0));
+            let name = members.get(id).map(|m| &m.name);
+            let volume = match name {
+                Some(n) if silenced.contains(n) => 0.0,
+                n => n.and_then(|n| volumes.get(n)).copied().unwrap_or(1.0),
+            };
+            sp.mix_into(mono, volume);
         }
     }
 
@@ -1011,9 +1399,14 @@ impl Shared {
         let opened = open_voice(&self.cipher, sealed).and_then(|(id, _, body)| {
             let body = std::str::from_utf8(body).ok()?.to_owned();
             // As shown in the call ("Léa (2)"): they may have left since. Before the chat's lock.
-            let shown = (self.members.lock().unwrap().get(&id))
-                .map(|m| m.name.clone())
-                .filter(|n| !n.is_empty());
+            let mut members = self.members.lock().unwrap();
+            let m = members.get_mut(&id);
+            let shown = m.as_ref().map(|m| m.name.clone()).filter(|n| !n.is_empty());
+            // Their message is here: no longer writing it.
+            if let Some(m) = m {
+                m.typing = None;
+            }
+            drop(members);
             Some((id, body, shown))
         });
         let mut chat = self.chat.lock().unwrap();
@@ -1025,6 +1418,7 @@ impl Shared {
             // Its messages are numbered from 0 again: our reactions to the old ones would take
             // back the first ones to the new.
             chat.reacted.clear();
+            chat.authors.clear();
         }
         if index != chat.have {
             return false; // a copy, or one we missed something before: the next sync brings them in order
@@ -1054,7 +1448,59 @@ impl Shared {
         let text: String = text.chars().filter(|c| !c.is_control()).collect();
         let (what, rest) = meta.and_then(|m| m.split_at_checked(1)).unwrap_or(("", ""));
         let mut line = ChatLine { name, text, me, index: Some(index), ..Default::default() };
+        // Their own message, still there: what an edit or a deletion may touch.
+        let own = |chat: &mut Chat, to: &str| -> Option<u32> {
+            let to = to.parse::<u32>().ok()?;
+            (chat.authors.get(&to) == Some(&id)).then_some(to)
+        };
         match what {
+            "m" => {
+                let Some(to) = own(chat, rest) else { return false };
+                let Some(t) = line_at(&mut chat.lines, to).filter(|t| !t.deleted && t.file.is_none()) else {
+                    return false;
+                };
+                if !line.text.is_empty() {
+                    t.mention = (t.mention && t.reply.is_some()) || (!me && mentions(&line.text, &self.name));
+                    (t.text, t.edited) = (line.text, true);
+                }
+                return false;
+            }
+            "d" => {
+                let Some(to) = own(chat, rest) else { return false };
+                if let Some(t) = line_at(&mut chat.lines, to) {
+                    t.text.clear();
+                    (t.file, t.reply, t.mention, t.deleted) = (None, None, false, true);
+                    (t.pinned, t.link) = (false, None);
+                    t.reactions.clear();
+                }
+                return false;
+            }
+            "p" => {
+                if let Some((to, on)) = rest.split_once('.')
+                    && let Ok(to) = to.parse::<u32>()
+                    && let Some(t) = line_at(&mut chat.lines, to).filter(|t| !t.deleted)
+                {
+                    t.pinned = on == "1";
+                }
+                return false;
+            }
+            "k" => {
+                let mut parts = rest.split('\x1e');
+                let Some(to) = parts.next().and_then(|to| own(chat, to)) else { return false };
+                let [title, description, site, image] = [0; 4].map(|_| parts.next().unwrap_or(""));
+                let preview = LinkPreview {
+                    title: preview_text(title, PREVIEW_TEXT[0]),
+                    description: preview_text(description, PREVIEW_TEXT[1]),
+                    site: preview_text(site, PREVIEW_TEXT[2]),
+                    image: SharedFile::parse(image),
+                };
+                if let Some(t) = line_at(&mut chat.lines, to).filter(|t| !t.deleted)
+                    && !preview.title.is_empty()
+                {
+                    t.link = Some(preview);
+                }
+                return false;
+            }
             "e" => {
                 let Some((to, emoji)) = rest.split_once('.') else { return false };
                 let Ok(to) = to.parse::<u32>() else { return false };
@@ -1106,6 +1552,7 @@ impl Shared {
         }
         line.mention |= !me && mentions(&line.text, &self.name);
         let mention = line.mention;
+        chat.authors.insert(index, id);
         chat.lines.push(line);
         mention
     }
@@ -1295,6 +1742,10 @@ fn receive(rx: UdpSocket, sh: &Shared, auth: &Key, mix: &Speakers) {
             }
             sh.send_presence(&rx, presence_seq);
             presence_seq = presence_seq.wrapping_add(1) | PRESENCE;
+            sh.send_skip(&rx);
+            sh.sample_history();
+            #[cfg(feature = "video")]
+            video::keep_light(sh);
             sh.forget_departed();
             sh.chat_tick(&rx);
             last_keepalive = Instant::now();
@@ -1302,6 +1753,7 @@ fn receive(rx: UdpSocket, sh: &Shared, auth: &Key, mix: &Speakers) {
         let Ok((n, from)) = rx.recv_from(&mut buf) else {
             continue;
         };
+        sh.down.add(n);
         let pkt = &mut buf[..n];
         if from == sh.server && pkt.first() == Some(&PEERS) {
             if let Some(p) = parse_peers(auth, pkt) {
@@ -1383,6 +1835,11 @@ fn pack_frames(pkt: &mut [u8], n: usize, prev: &mut Vec<u8>) -> usize {
     prev.clear();
     prev.extend_from_slice(&pkt[body..body + n]); // within capacity: no allocation in the audio thread
     len
+}
+
+/// A payload made by `pack_frames` without the previous frame's copy: the first after a silence.
+fn first_of_sentence(p: &[u8]) -> bool {
+    p.split_first_chunk::<2>().is_some_and(|(len, rest)| rest.len() == u16::from_be_bytes(*len) as usize)
 }
 
 /// Reads a payload made by `pack_frames`; a malformed one is dropped.
@@ -1505,8 +1962,10 @@ impl Sender {
         let seq = sh.seq.fetch_add(1, Relaxed);
         let len = seal_voice(&sh.cipher, sh.id, seq, &mut pkt, payload);
         let _ = sh.sock.send_to(&pkt[..len], sh.server);
+        sh.up.add(len);
         for p in sh.peers.lock().unwrap().iter() {
             let _ = sh.sock.send_to(&pkt[..len], p);
+            sh.up.add(len);
         }
     }
 
@@ -1987,13 +2446,19 @@ fn players_show_with_their_name_and_who_talks() {
         ping: None,
         direct: true, // straight from her socket, not the server's
         loss: None,
+        jitter: None,
+        down: None,
+        up: None,
+        silenced: false,
     };
-    assert_eq!(sh.others(), vec![alice(false)]);
+    // What came from her depends on the timing: left out.
+    let others = || sh.others().into_iter().map(|p| Person { down: None, ..p }).collect::<Vec<_>>();
+    assert_eq!(others(), vec![alice(false)]);
     send(0, &[0, 1, 0xF8]); // 1 byte of Opus, no copy
-    assert_eq!(sh.others(), vec![alice(true)]);
+    assert_eq!(others(), vec![alice(true)]);
     assert!(mix.lock().unwrap().contains_key(&([9; 8], Track::Voice)));
     std::thread::sleep(TALK_SHOWN);
-    assert_eq!(sh.others(), vec![alice(false)]);
+    assert_eq!(others(), vec![alice(false)]);
 
     // Alice gone quiet for good: her row goes. Her decoder stays: it refuses her old packets
     // sent again (see speaker.rs, replayed_packets_are_ignored).
@@ -2181,6 +2646,7 @@ fn call_survives_a_network_drop_but_not_a_revoked_invite() {
         seen: Instant::now(),
         name: String::new(),
         version: None,
+        skip: vec![],
     };
     let members = HashMap::from([(peer, member()), (client, member())]);
     send_peers(&server, &auth, &members, client);
@@ -2523,6 +2989,132 @@ fn chat_answers_reactions_and_mentions() {
     assert_eq!(lines[4].index, Some(8));
     assert!(sh.chat.lock().unwrap().version >= 9);
     assert!(mentions("Salut @TOUS !", "x") && !mentions("a@b.fr", "b"));
+}
+
+/// Only its author changes a message or takes it back; a file's line keeps its text.
+#[test]
+fn chat_edits_and_deletions() {
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = sock.local_addr().unwrap();
+    let voice = random();
+    let sh = Shared::new(sock, addr, &voice, "Léa".into(), vec![], 0.01);
+    let mut index = 0u32;
+    let mut say = |id: [u8; 8], body: &str| {
+        let mut pkt = vec![0; 9 + HEADER + body.len() + TAG];
+        pkt[0] = CHAT;
+        pkt[5..9].copy_from_slice(&index.to_be_bytes());
+        pkt[9 + HEADER..][..body.len()].copy_from_slice(body.as_bytes());
+        seal_voice(&cipher(&voice), id, index, &mut pkt[9..], body.len());
+        sh.chat_heard(&mut pkt);
+        index += 1;
+    };
+    say([2; 8], "Tom
+salut"); // 0
+    say([3; 8], "Zoé
+yo"); // 1
+    say([3; 8], "e1.👍Zoé");
+    say([2; 8], "m0Tom
+salut @léa"); // his own: changed, and now it names us
+    say([3; 8], "m0Zoé
+piraté"); // not hers: nothing
+    say([2; 8], "d1Tom"); // not his: nothing
+    say([3; 8], "d1Zoé"); // hers: gone, its reaction with it
+    let lines = sh.chat.lock().unwrap().lines.clone();
+    assert_eq!(lines.len(), 2, "changes are not lines");
+    assert_eq!((lines[0].text.as_str(), lines[0].edited, lines[0].mention), ("salut @léa", true, true));
+    assert_eq!((lines[1].text.as_str(), lines[1].deleted), ("", true));
+    assert!(lines[1].reactions.is_empty());
+}
+
+/// Anyone pins or unpins; only a link's author attaches its preview. Someone writing shows until
+/// their message comes. Each keepalive adds a sample to everyone's history.
+#[test]
+fn pins_previews_typing_and_history() {
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let addr = sock.local_addr().unwrap();
+    let voice = random();
+    let sh = Shared::new(sock, addr, &voice, "Léa".into(), vec![], 0.01);
+    sh.heard([2; 8], PRESENCE, b"\x00Tom", None);
+    let mut index = 0u32;
+    let mut say = |id: [u8; 8], body: &str| {
+        let mut pkt = vec![0; 9 + HEADER + body.len() + TAG];
+        pkt[0] = CHAT;
+        pkt[5..9].copy_from_slice(&index.to_be_bytes());
+        pkt[9 + HEADER..][..body.len()].copy_from_slice(body.as_bytes());
+        seal_voice(&cipher(&voice), id, index, &mut pkt[9..], body.len());
+        sh.chat_heard(&mut pkt);
+        index += 1;
+    };
+    sh.heard([2; 8], VIDEO | 3, &[TYPING], None);
+    let typers = |sh: &Shared| {
+        let m = sh.members.lock().unwrap();
+        m.values().filter(|m| m.typing.is_some()).count()
+    };
+    assert_eq!(typers(&sh), 1);
+    say([2; 8], "Tom\nhttps://jeu.fr"); // 0: no longer writing
+    assert_eq!(typers(&sh), 0);
+    say([3; 8], "\x1fp0.1\x1fZoé");
+    say([2; 8], "\x1fp0.1\x1fTom"); // pinned by two at once: still pinned
+    let f = SharedFile::parse(&format!("{}.{}.5.img.png", "01".repeat(8), "02".repeat(32))).unwrap();
+    say([3; 8], &format!("\x1fk0\x1eFaux\x1e\x1e\x1e\x1fZoé")); // not hers: nothing
+    say([2; 8], &format!("\x1fk0\x1eLe jeu\x1eUn jeu.\x1ejeu.fr\x1e{}\x1fTom", f.meta()));
+    let lines = sh.chat.lock().unwrap().lines.clone();
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].pinned);
+    let link = lines[0].link.clone().unwrap();
+    assert_eq!((link.title.as_str(), link.site.as_str(), link.image), ("Le jeu", "jeu.fr", Some(f)));
+    say([2; 8], "\x1fp0.0\x1fTom");
+    assert!(!sh.chat.lock().unwrap().lines[0].pinned, "unpinned");
+    sh.sample_history();
+    sh.sample_history();
+    let m = sh.members.lock().unwrap();
+    assert_eq!(m.values().next().unwrap().history.len(), 2);
+    assert_eq!(sh.history.lock().unwrap().len(), 2);
+}
+
+/// A paused video goes to the server as its sender's id and stream; their packets of it are
+/// dropped if they still come, and they are no longer asked to send straight.
+#[test]
+fn paused_videos_are_skipped() {
+    let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+    server.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+    let sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let sh = Shared::new(sock, server.local_addr().unwrap(), &random(), "Léa".into(), vec![], 0.01);
+    sh.heard([9; 8], PRESENCE, b"\x00Tom", None);
+    sh.paused.lock().unwrap().push(("Tom".into(), CAMERA_STREAM));
+    sh.send_skip(&sh.sock);
+    let mut buf = [0; 64];
+    let (n, _) = server.recv_from(&mut buf).unwrap();
+    assert_eq!(&buf[..n], &[&[SKIP][..], &[9; 8], &[CAMERA_STREAM]].concat()[..]);
+    assert!(sh.heard([9; 8], VIDEO | 1 << STREAM_SHIFT, &[0, 1, 2], None).is_none());
+    assert!(!sh.takes("Tom", CAMERA_STREAM) && sh.takes("Tom", SCREEN_STREAM));
+    assert!(!sh.takes("Tom", SCREEN_LOW_STREAM), "the light screen only when asked");
+    assert_eq!(payload_stream(&[SCREEN_AUDIO, 0]), SCREEN_SOUND_STREAM);
+    assert_eq!(payload_stream(&[5, 0]), SCREEN_LOW_STREAM);
+    assert_eq!(payload_stream(&[STATS, 0, 1]), 0);
+}
+
+/// Voice arriving every 10 ms has no jitter; 10 ms off every other packet, about 10.
+#[test]
+fn jitter_follows_uneven_arrivals() {
+    let t0 = Instant::now();
+    let mut even = Jitter::default();
+    let mut uneven = Jitter::default();
+    for seq in 0..200u32 {
+        even.count(seq, t0 + Duration::from_millis(10 * seq as u64), false);
+        let off = if seq % 2 == 1 { 10 } else { 0 };
+        uneven.count(seq, t0 + Duration::from_millis(10 * seq as u64 + off), false);
+    }
+    assert_eq!(even.ms(), Some(0));
+    assert!(uneven.ms().is_some_and(|j| (8..=10).contains(&j)), "{:?}", uneven.ms());
+    // 2 s of silence, then a sentence: numbers go on (nothing sent meanwhile), no jitter.
+    let t1 = t0 + Duration::from_millis(2000 + 10 * 200);
+    for (i, seq) in (200..260u32).enumerate() {
+        even.count(seq, t1 + Duration::from_millis(10 * i as u64), i == 0);
+    }
+    assert_eq!(even.ms(), Some(0));
+    assert!(first_of_sentence(&[0, 3, 1, 2, 3]));
+    assert!(!first_of_sentence(&[0, 3, 1, 2, 3, 9, 9]));
 }
 
 /// The server restarted (a new chat, numbered from 0 again): a reaction we had put on the old

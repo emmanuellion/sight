@@ -27,7 +27,7 @@ Tout est sur la page [**Releases**](../../releases/latest).
 | Windows 10+ | `sight.exe` | `sight-terminal.exe` |
 | macOS 12.3+ (Apple Silicon et Intel) | `sight.dmg` | `sight-terminal.dmg` |
 | Android 8+ | `sight.apk` | — |
-| Linux | — | à compiler (voir plus bas) |
+| Linux x86-64 (Ubuntu 24.04+, Debian 13+, Fedora 40+…) | `sight-linux` | `sight-terminal-linux` |
 
 Ensuite, **l'appli se met à jour toute seule** : un bouton **Installer** apparaît quand une
 nouvelle version sort. Tout le monde dans l'appel doit avoir la même version ; sight prévient en
@@ -51,6 +51,18 @@ rouge quand ce n'est pas le cas.
 2. macOS refuse (appli non signée par Apple) → **Réglages Système** → **Confidentialité et
    sécurité** → **Ouvrir quand même**, puis relancer.
 3. Autoriser le micro. Après une mise à jour, macOS peut redemander la caméra et l'écran.
+
+</details>
+
+<details>
+<summary><b>Premier lancement sur Linux</b></summary>
+
+1. Garder `sight-linux` dans un dossier à vous (pas dans `/usr/bin` : les mises à jour le
+   remplacent), le rendre exécutable puis le lancer : `chmod +x sight-linux && ./sight-linux`.
+2. Il utilise ce qu'un bureau a d'habitude (ALSA, PipeWire, Vulkan). S'il manque quelque chose,
+   sur Debian ou Ubuntu :
+   `sudo apt install libasound2t64 libpipewire-0.3-0t64 libgbm1 libxkbcommon-x11-0 mesa-vulkan-drivers`.
+3. Sur Wayland, partager l'écran passe par la fenêtre de partage du bureau.
 
 </details>
 
@@ -81,37 +93,49 @@ exception : depuis une version d'avant la v0.11, désinstaller d'abord l'ancienn
 
 ✅ disponible · ➖ pas sur cette plateforme
 
-| | Windows | macOS | Android | Terminal |
-|---|:---:|:---:|:---:|:---:|
-| **Appel** | | | | |
-| Voix chiffrée de bout en bout, en direct ou par le serveur | ✅ | ✅ | ✅ | ✅ |
-| Réduction de bruit (ventilateur, rue…) et annulation d'écho | ✅ | ✅ | ✅ | ✅ |
-| Seuil de voix réglable, micro coupé, son coupé | ✅ | ✅ | ✅ | ✅ |
-| Micro et sortie au choix, bascule automatique si l'un lâche | ✅ | ✅ | ✅ | ✅ |
-| Volume de chaque joueur (0 à 200 %) | ✅ | ✅ | ✅ | ➖ |
-| Qualité de connexion de chacun, en barres de couleur | ✅ | ✅ | ✅ | ➖ |
-| Sons d'arrivée, de départ et de mention | ✅ | ✅ | ✅ | ✅ |
-| Reconnexion automatique après une coupure réseau | ✅ | ✅ | ✅ | ✅ |
-| Appel en arrière-plan, écran éteint, notification pour raccrocher | ➖ | ➖ | ✅ | ➖ |
-| **Vidéo** | | | | |
-| Caméra | ✅ | ✅ | ✅ | ➖ |
-| Partage d'écran (qualité et images/s au choix) | ✅ | ✅ | ✅ | ➖ |
-| Son de l'écran partagé | ✅ ¹ | ✅ ² | ✅ ³ | entendu seulement |
-| Grille des vidéos, une en grand d'un clic | ✅ | ✅ | ✅ | ➖ |
-| **Chat** | | | | |
-| Messages chiffrés, gardés le temps de l'appel | ✅ | ✅ | ✅ | ✅ |
-| Réponses, réactions avec n'importe quel émoji | ✅ | ✅ | ✅ | ➖ |
-| Mentions `@nom` et `@tous` (son et surlignage) | ✅ | ✅ | ✅ | son seulement |
-| Fichiers, images et vidéos jusqu'à 1 Go | ✅ | ✅ | ✅ | ➖ |
-| Glisser ou coller un fichier dans le chat | ✅ | ✅ | ✅ ⁴ | ➖ |
-| Notifications quand l'appli n'est pas à l'écran | ➖ | ➖ | ✅ | ➖ |
-| **Confort** | | | | |
-| Overlay « qui parle » par-dessus le jeu | ✅ | ✅ | ✅ | ➖ |
-| Thème clair, sombre ou celui du système | ✅ | ✅ | ➖ | ➖ |
-| Mises à jour intégrées | ✅ | ✅ | ✅ | ➖ |
+| | Windows | macOS | Linux ⁶ | Android | Terminal |
+|---|:---:|:---:|:---:|:---:|:---:|
+| **Appel** | | | | | |
+| Voix chiffrée de bout en bout, en direct ou par le serveur | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Réduction de bruit (ventilateur, rue…) et annulation d'écho | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Seuil de voix réglable, micro coupé, son coupé | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Micro et sortie au choix, bascule automatique si l'un lâche | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Volume de chaque joueur (0 à 200 %), le couper pour soi seul | ✅ | ✅ | ✅ | ✅ | ➖ |
+| Qualité de connexion de chacun, en barres de couleur, et son détail (gigue, débit) | ✅ | ✅ | ✅ | ✅ | ➖ |
+| Historique de la connexion de chacun sur 5 minutes | ✅ | ✅ | ✅ | ✅ | ➖ |
+| Sons d'arrivée, de départ et de mention | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Reconnexion automatique après une coupure réseau | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Appel en arrière-plan, écran éteint, notification pour raccrocher | ➖ | ➖ | ➖ | ✅ | ➖ |
+| **Vidéo** | | | | | |
+| Caméra | ✅ | ✅ | ✅ | ✅ | ➖ |
+| Partage d'écran (qualité et images/s au choix) | ✅ | ✅ | ✅ | ✅ | ➖ |
+| Partager une seule fenêtre, avec le son de son appli | ✅ | ✅ ⁵ | X11, sans le son | ➖ | ➖ |
+| Ne plus recevoir la caméra ou l'écran de quelqu'un (pour soi, ménage la connexion) | ✅ | ✅ | ✅ | ✅ | ➖ |
+| Recevoir l'écran de quelqu'un en version légère (**Économe**, 0,3 Mbit/s) | ✅ | ✅ | ✅ | ✅ | ➖ |
+| Proposition d'alléger les vidéos quand la connexion n'arrive plus à suivre | ✅ | ✅ | ✅ | ✅ | ➖ |
+| Son de l'écran partagé | ✅ ¹ | ✅ ² | entendu seulement | ✅ ³ | entendu seulement |
+| Grille des vidéos, une en grand d'un clic | ✅ | ✅ | ✅ | ✅ | ➖ |
+| **Chat** | | | | | |
+| Messages chiffrés, gardés le temps de l'appel | ✅ | ✅ | ✅ | ✅ | ✅ |
+| Réponses, réactions avec n'importe quel émoji | ✅ | ✅ | ✅ | ✅ | ➖ |
+| Modifier ou supprimer ses messages | ✅ | ✅ | ✅ | ✅ | ➖ |
+| Épingler un message en haut du chat | ✅ | ✅ | ✅ | ✅ | ➖ |
+| Aperçu des liens (titre, description, image) | ✅ | ✅ | ✅ | ✅ | ➖ |
+| « Léa écrit… » | ✅ | ✅ | ✅ | ✅ | ➖ |
+| Mentions `@nom` et `@tous` (son et surlignage) | ✅ | ✅ | ✅ | ✅ | son seulement |
+| Fichiers, images et vidéos jusqu'à 1 Go | ✅ | ✅ | ✅ | ✅ | ➖ |
+| Images, GIF animés et vidéos affichés et lus dans le chat | ✅ | ✅ | ✅ | ✅ | ➖ |
+| Glisser ou coller un fichier dans le chat | ✅ | ✅ | ✅ | ✅ ⁴ | ➖ |
+| Notifications quand l'appli n'est pas à l'écran | ➖ | ➖ | ➖ | ✅ | ➖ |
+| **Confort** | | | | | |
+| Overlay « qui parle » par-dessus le jeu | ✅ | ✅ | en partie ⁷ | ✅ | ➖ |
+| Thème clair, sombre ou celui du système | ✅ | ✅ | ✅ | ✅ | ➖ |
+| Mises à jour intégrées | ✅ | ✅ | ✅ | ✅ | ➖ |
 
 ¹ Windows 10 (mai 2020) et plus · ² macOS 13 et plus · ³ Android 10 et plus, si l'appli partagée
-le permet · ⁴ coller une image ou en insérer une depuis le clavier : Android 12 et plus
+le permet · ⁴ coller une image ou en insérer une depuis le clavier : Android 12 et plus ·
+⁵ pas encore essayé sur un Mac · ⁶ nouveau, encore peu essayé · ⁷ X11 : par-dessus le jeu, mais
+les clics ne le traversent pas ; Wayland ne laisse pas une appli se placer au-dessus des autres
 
 ---
 
@@ -129,6 +153,11 @@ quelqu'un vous a mentionné.
 - **Répondre** et **réagir** : au survol d'un message sur PC et Mac, par un appui long sur Android.
   Les derniers émojis utilisés sont proposés en premier, **+** ouvre tous les autres avec une
   recherche (« cœur », « rire »…). Toucher une réaction à nouveau la retire.
+- **Modifier** ou **supprimer** un de ses messages, au même endroit. Les autres voient « (modifié) »
+  ou « Message supprimé ».
+- **Épingler** un message (n'importe lequel, par n'importe qui) : il reste en haut du chat.
+- **Liens** : l'appli de celui qui envoie un lien en lit la page et ajoute un aperçu (titre,
+  description, image). Les autres ne visitent rien : l'image passe par le serveur, chiffrée.
 - **Mentionner** : `@nom` (Tab complète sur PC et Mac, des suggestions s'affichent sur Android), ou
   cliquer sur le nom de quelqu'un dans le chat. `@tous` pour tout le monde.
 - **Partager un fichier** : le trombone, glisser le fichier sur le chat ou coller une image.
@@ -138,9 +167,18 @@ quelqu'un vous a mentionné.
   lire, et les efface quand le dernier part.
 
 **Caméra et écran.** Les boutons **Caméra** et **Écran** de la barre du bas (verts quand ils sont
-actifs). **Écran** ouvre un panneau : qualité (720p, 1080p ou taille réelle), images par seconde
-(15, 30 ou 60) et **Partager aussi le son** (le jeu, une vidéo, sans les voix de l'appel). Sur
+actifs). **Écran** ouvre un panneau : l'écran entier ou **une fenêtre** seule (PC et Mac), qualité
+(720p, 1080p ou taille réelle), images par seconde (15, 30 ou 60) et **Partager aussi le son** (le
+jeu, une vidéo, sans les voix de l'appel ; pour une fenêtre, le son de son appli seulement). Sur
 Android, la caméra passe de l'avant à l'arrière d'un toucher.
+
+**Connexion faible ?** Sur l'écran partagé de quelqu'un, **Économe** le reçoit en version légère
+(5 images par seconde, le texte reste lisible, environ 0,3 Mbit/s au lieu de plusieurs), avec son
+son. Le bouton en forme d'œil, sur une caméra ou un écran, arrête de le recevoir. Dans les deux
+cas, le serveur ne vous envoie que ça, sans rien changer pour celui qui partage ni pour les autres.
+Quand les images arrivent mal, sight propose de lui-même d'**alléger** les vidéos. Le haut-parleur
+à côté du volume d'un joueur le coupe pour vous seul. Le survol de ses barres de connexion montre
+le détail et les 5 dernières minutes.
 
 **L'overlay.** Une petite liste des joueurs en haut à gauche de l'écran, par-dessus le jeu, où celui
 qui parle s'allume en vert. Les clics le traversent. Sur Android, l'activer dans les réglages puis
@@ -269,24 +307,28 @@ cargo run --release --example latence                 # mesure de latence (LATEN
 ```
 
 **Publier une version** : pousser un tag `v*` (`git tag v0.13.0 && git push origin v0.13.0`). La
-CI compile et publie les 5 fichiers, écrit les notes de la release à partir des commits depuis la
+CI compile et publie les 7 fichiers, écrit les notes de la release à partir des commits depuis la
 version précédente et met [CHANGELOG.md](CHANGELOG.md) à jour sur `main`. Chaque point du
 changelog est un message de commit, coupé aux ` ; ` : les écrire pour les joueurs. La CI ayant
 poussé ce commit, faire `git pull` avant de pousser à nouveau.
 
 Sans GitHub Actions, depuis un Mac avec `rustup` et Docker : pousser le tag, puis
-`release/build.sh v0.13.0` (`--no-publish` pour seulement compiler dans `dist/<tag>/`).
+`release/build.sh v0.13.0` (`--no-publish` pour seulement compiler dans `dist/<tag>/`). Les deux
+fichiers Linux ne viennent que de la CI.
 
 L'APK est signé avec `~/.android/sight.keystore` (mot de passe dans `~/.android/sight.pass`) ; la
 CI avec les secrets `SIGHT_KEYSTORE_BASE64` et `SIGHT_KEYSTORE_PASSWORD`. **En garder une copie** :
 sans elle, plus aucune mise à jour ne s'installe par-dessus l'appli.
 
 <details>
-<summary><b>Linux (version terminal) et Android à la main</b></summary>
+<summary><b>Linux et Android à la main</b></summary>
 
 ```sh
-# Linux
-sudo apt install cmake libasound2-dev
+# Linux (Debian, Ubuntu) : la version terminal ne demande que cmake et libasound2-dev
+sudo apt install build-essential pkg-config cmake libasound2-dev libxkbcommon-dev \
+  libxkbcommon-x11-dev libxcb1-dev libwayland-dev libpipewire-0.3-dev libgbm-dev \
+  libfontconfig-dev libfreetype-dev libclang-dev
+cargo run --release --bin app --features app
 cargo run --release --bin client
 
 # Android : SDK, NDK et JDK 17+ installés

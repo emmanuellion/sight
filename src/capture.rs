@@ -30,6 +30,23 @@ pub fn screens() -> Vec<Screen> {
     platform::screens()
 }
 
+/// A window to share alone, as listed for the sharer: "title — app".
+pub struct Window {
+    pub id: u32,
+    pub name: String,
+}
+
+/// The windows that can be shared, sight's own left out.
+pub fn windows() -> Vec<Window> {
+    platform::windows()
+}
+
+/// Shares window `id` (of `windows()`) alone at `quality`; with `audio`, the sound of its app
+/// alone. Ends when the window closes.
+pub fn window(id: u32, quality: Quality, video: VideoOut, audio: Option<AudioOut>) -> Capture {
+    platform::window(id, quality, video, audio)
+}
+
 /// Shares screen number `index` of `screens()` at `quality`; its sound too when `audio` is given,
 /// without sight's own sound (the others' voices would come back to them).
 pub fn screen(index: usize, quality: Quality, video: VideoOut, audio: Option<AudioOut>) -> Capture {
@@ -213,13 +230,28 @@ mod platform {
         }
     }
 
+    pub fn windows() -> Vec<Window> {
+        let windows = SCShareableContent::get().map(|c| c.windows()).unwrap_or_default();
+        let me = std::process::id() as i32;
+        (windows.iter())
+            .filter(|w| w.is_on_screen() && w.window_layer() == 0)
+            .filter_map(|w| {
+                let app = w.owning_application()?;
+                let title = w.title().filter(|t| !t.is_empty())?;
+                (app.process_id() != me).then(|| Window {
+                    id: w.window_id(),
+                    name: format!("{title} — {}", app.application_name()),
+                })
+            })
+            .collect()
+    }
+
+    fn refused(e: &dyn std::fmt::Display) -> String {
+        format!("refusé (Réglages Système, Confidentialité, Enregistrement de l'écran) : {e}")
+    }
+
     pub fn screen(index: usize, q: Quality, video: VideoOut, audio: Option<AudioOut>) -> Capture {
         run(move |stop| {
-            let refused = |e: &dyn std::fmt::Display| {
-                format!(
-                    "refusé (Réglages Système, Confidentialité, Enregistrement de l'écran) : {e}"
-                )
-            };
             let content = SCShareableContent::get().map_err(|e| refused(&e))?;
             let displays = content.displays();
             let display = displays.get(index).ok_or("cet écran n'est plus branché")?;
@@ -229,6 +261,36 @@ mod platform {
                 .with_excluding_windows(&[])
                 .build()
                 .map_err(|e| format!("partage d'écran impossible : {e}"))?;
+            stream(filter, (w, h), q, video, audio, stop)
+        })
+    }
+
+    pub fn window(id: u32, q: Quality, video: VideoOut, audio: Option<AudioOut>) -> Capture {
+        run(move |stop| {
+            let content = SCShareableContent::get().map_err(|e| refused(&e))?;
+            let windows = content.windows();
+            let window = (windows.iter()).find(|w| w.window_id() == id).ok_or("cette fenêtre a été fermée")?;
+            let size = window.frame().size;
+            let (w, h) = crate::video::fit(size.width as u32, size.height as u32, q.width, q.height);
+            // Its own content, wherever it is and even covered; with its app's sound.
+            let filter = SCContentFilter::create()
+                .with_window(window)
+                .build()
+                .map_err(|e| format!("partage de fenêtre impossible : {e}"))?;
+            stream(filter, (w, h), q, video, audio, stop)
+        })
+    }
+
+    /// Captures `filter` at `w`×`h` until `stop`, or until macOS stops it.
+    fn stream(
+        filter: SCContentFilter,
+        (w, h): (u32, u32),
+        q: Quality,
+        video: VideoOut,
+        audio: Option<AudioOut>,
+        stop: &AtomicBool,
+    ) -> Result<(), String> {
+        {
             let mut config = SCStreamConfiguration::new()
                 .with_width(w)
                 .with_height(h)
@@ -267,14 +329,15 @@ mod platform {
             }
             let _ = stream.stop_capture();
             Ok(())
-        })
+        }
     }
 }
 
 #[cfg(not(target_os = "macos"))]
 mod platform {
     //! xcap for the image (Windows.Graphics.Capture), WASAPI for the sound of every program but
-    //! sight (Windows 10 2004 and later).
+    //! sight (Windows 10 2004 and later). Linux: xcap's X11 capture, or PipeWire through the
+    //! desktop's screen sharing dialog on Wayland (which lists no windows); no sound shared.
     use super::*;
     use std::sync::mpsc::RecvTimeoutError;
 
@@ -295,6 +358,62 @@ mod platform {
             .collect()
     }
 
+    pub fn windows() -> Vec<Window> {
+        let me = std::process::id();
+        let all = xcap::Window::all().unwrap_or_default();
+        (all.iter())
+            .filter(|w| w.pid().is_ok_and(|p| p != me) && !w.is_minimized().unwrap_or(true))
+            .filter(|w| w.width().unwrap_or(0) >= 100 && w.height().unwrap_or(0) >= 100)
+            .filter_map(|w| {
+                let title = w.title().ok().filter(|t| !t.trim().is_empty())?;
+                // Its program's name; for some, its whole path: the file's name then.
+                let app = w.app_name().unwrap_or_default();
+                let app = app.rsplit(['\\', '/']).next().unwrap_or_default();
+                let app = app.strip_suffix(".exe").unwrap_or(app);
+                Some(Window { id: w.id().ok()?, name: format!("{title} — {app}") })
+            })
+            .collect()
+    }
+
+    /// One image at a time, at the frame rate: xcap has no recorder for a window. Each image
+    /// is drawn by the window itself (PrintWindow), so it shows even when covered.
+    /// shortcut: some games (exclusive full screen, some GPU windows) come out black; share
+    /// the screen then.
+    pub fn window(id: u32, q: Quality, mut video: VideoOut, audio: Option<AudioOut>) -> Capture {
+        run(move |stop| {
+            let all = xcap::Window::all().map_err(|e| format!("fenêtres introuvables : {e}"))?;
+            let window = (all.into_iter()).find(|w| w.id().is_ok_and(|i| i == id)).ok_or("cette fenêtre a été fermée")?;
+            let pid = window.pid().map_err(|e| format!("partage de fenêtre impossible : {e}"))?;
+            let every = Duration::from_secs(1) / q.fps.max(1);
+            std::thread::scope(|scope| {
+                // The sound of its app alone, on its own thread.
+                #[cfg(windows)]
+                if let Some(a) = audio {
+                    scope.spawn(move || windows_sound(a, stop, pid, true));
+                }
+                // Linux: no per-app capture of the sound here (PipeWire could, not written yet).
+                #[cfg(not(windows))]
+                let _ = (audio, scope, pid);
+                let mut next = std::time::Instant::now();
+                while !stop.load(Relaxed) {
+                    let Ok(shot) = window.capture_image() else {
+                        // The sound's thread ends too: the scope waits for it.
+                        stop.store(true, Relaxed);
+                        return Err("la fenêtre a été fermée".to_string());
+                    };
+                    video.push(shot.as_raw(), shot.width(), shot.height());
+                    next += every;
+                    let now = std::time::Instant::now();
+                    match next.checked_duration_since(now) {
+                        Some(wait) => std::thread::sleep(wait),
+                        None => next = now, // slower than the frame rate: no catching up
+                    }
+                }
+                Ok(())
+            })
+        })
+    }
+
     pub fn screen(
         index: usize,
         _: Quality,
@@ -313,8 +432,9 @@ mod platform {
                 // The sound on its own thread, stopped by the same flag as the image.
                 #[cfg(windows)]
                 if let Some(a) = audio {
-                    scope.spawn(move || windows_sound(a, stop));
+                    scope.spawn(move || windows_sound(a, stop, std::process::id(), false));
                 }
+                // Linux: the image only, the screen's sound is not shared.
                 #[cfg(not(windows))]
                 let _ = (audio, scope);
                 while !stop.load(Relaxed) {
@@ -324,21 +444,23 @@ mod platform {
                         Err(RecvTimeoutError::Disconnected) => break,
                     }
                 }
+                stop.store(true, Relaxed); // the image ended by itself: the sound's thread too
                 let _ = recorder.stop();
             });
             Ok(())
         })
     }
 
-    /// Everything the computer plays except sight (its tree of processes excluded), 48 kHz stereo.
+    /// What process `pid` and its children play (`include`), or everything else (sight's own
+    /// sound left out of a screen), 48 kHz stereo.
     #[cfg(windows)]
-    fn windows_sound(mut out: AudioOut, stop: &AtomicBool) {
+    fn windows_sound(mut out: AudioOut, stop: &AtomicBool, pid: u32, include: bool) {
         use wasapi::{AudioClient, Direction, SampleType, StreamMode, WaveFormat, initialize_mta};
         let mut run = || -> Result<(), Box<dyn std::error::Error>> {
             initialize_mta().ok()?;
             let format = WaveFormat::new(32, 32, &SampleType::Float, 48_000, 2, None);
             let mut client =
-                AudioClient::new_application_loopback_client(std::process::id(), false)?;
+                AudioClient::new_application_loopback_client(pid, include)?;
             let mode = StreamMode::EventsShared {
                 autoconvert: true,
                 buffer_duration_hns: 0,

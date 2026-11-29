@@ -65,21 +65,6 @@ const CHECK_EVERY: Duration = Duration::from_millis(10);
 /// Files sent or fetched in a row with no answer for this long: the server is gone.
 const GIVE_UP: Duration = Duration::from_secs(20);
 
-fn hex(b: &[u8]) -> String {
-    b.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn unhex<const N: usize>(s: &str) -> Option<[u8; N]> {
-    let mut out = [0; N];
-    if s.len() != 2 * N {
-        return None;
-    }
-    for (i, o) in out.iter_mut().enumerate() {
-        *o = u8::from_str_radix(s.get(2 * i..2 * i + 2)?, 16).ok()?;
-    }
-    Some(out)
-}
-
 /// A file name that is safe to save under on any system: no folder (a "../../.bashrc" from
 /// someone else stays in the folder chosen), no character Windows refuses, not hidden.
 pub fn safe_name(raw: &str) -> String {
@@ -203,6 +188,20 @@ impl Session {
     /// Shares `file` in the chat under `name`: sent to the server, then announced. Progress in
     /// `transfers`. Err if it is too big.
     pub fn send_file(&self, file: File, name: &str, path: Option<PathBuf>) -> Result<(), String> {
+        self.share(file, name, path, |sh, f| {
+            sh.send_body(Some(&format!("f{}", f.meta())), &format!("📎 {}", f.name));
+        })
+    }
+
+    /// Sends `file` to the server like `send_file`, then runs `then` with it once there (instead
+    /// of sharing it in the chat).
+    pub(super) fn share(
+        &self,
+        file: File,
+        name: &str,
+        path: Option<PathBuf>,
+        then: impl FnOnce(&Shared, SharedFile) + Send + 'static,
+    ) -> Result<(), String> {
         let meta = file.metadata().map_err(|e| e.to_string())?;
         // A pipe (Android gives one for a file only in the cloud) has no size: it would go empty.
         if !meta.is_file() {
@@ -225,10 +224,11 @@ impl Session {
         });
         std::thread::spawn(move || {
             let end = upload(&sh, &file, &f, &rx);
+            let id = f.id;
             if end.is_ok() {
-                sh.send_body(Some(&format!("f{}", f.meta())), &format!("📎 {}", f.name));
+                then(&sh, f);
             }
-            sh.file_end(f.id, end);
+            sh.file_end(id, end);
         });
         Ok(())
     }
@@ -300,6 +300,7 @@ fn upload(sh: &Shared, file: &File, f: &SharedFile, rx: &mpsc::Receiver<Vec<u8>>
         let t = cipher.encrypt_inout_detached(&nonce(i), &[], data.into()).unwrap();
         tag[..TAG].copy_from_slice(&t);
         let _ = sh.sock.send_to(&pkt[..13 + n + TAG], sh.server);
+        sh.up.add(13 + n + TAG);
         Ok(())
     };
     let (mut window, mut next, mut left) = (Window::new(), 0u32, total);

@@ -31,6 +31,7 @@ use sight::{
 pub static SWIFT_COMPATIBILITY_56: u8 = 0;
 
 mod chat;
+mod player;
 mod update;
 mod video;
 use video::{FPS, SIZES, Sending, SharePanel, Stage, choice, share_quality};
@@ -141,6 +142,8 @@ struct Sight {
     share_sound: bool,
     /// Each player's volume by name, 0 to MAX_VOLUME (saved): set again at every call.
     volumes: HashMap<String, f32>,
+    /// Players we do not play, by name (saved): set again at every call.
+    silenced: HashSet<String>,
     /// The call's grid (players, cameras, screens), during a call.
     stage: Option<Entity<Stage>>,
     /// The call's chat as received, the message being typed, its field, and the list's scroll.
@@ -158,6 +161,14 @@ struct Sight {
     /// offered, others' images fetched to show them, our failed sends dismissed.
     replying: Option<(u32, String, String)>,
     picking: Option<u32>,
+    /// Our message being changed (its new text in `draft`), and the one a click on its bin
+    /// would take back (the first click only asks).
+    editing_msg: Option<u32>,
+    deleting: Option<u32>,
+    /// The weak connection banner, dismissed then: not offered again for 5 minutes.
+    trouble_dismissed: Option<Instant>,
+    /// Our messages whose link preview was looked for (by number): once each.
+    previewed: HashSet<u32>,
     /// Every emoji, open on a message; the last used, first offered (saved); images pasted.
     picker: Option<chat::Picker>,
     recent_emojis: Vec<String>,
@@ -178,6 +189,8 @@ struct Sight {
     /// Mic level on the -60..0 dB bar (0..1), smoothed like the Android meter.
     level: f32,
     _tick: Task<()>,
+    /// The chat's videos: their first image, and the one playing in its bubble.
+    videos: player::Videos,
 }
 
 impl Sight {
@@ -224,6 +237,11 @@ impl Sight {
                 .chunks_exact(2)
                 .filter_map(|nv| Some((nv[0].to_string(), nv[1].parse().ok()?)))
                 .collect(),
+            silenced: (saved.get(17).map(String::as_str).unwrap_or(""))
+                .split('\t')
+                .filter(|n| !n.is_empty())
+                .map(String::from)
+                .collect(),
             stage: None,
             chat: Vec::new(),
             draft: String::new(),
@@ -234,6 +252,10 @@ impl Sight {
             chat_version: 0,
             replying: None,
             picking: None,
+            editing_msg: None,
+            deleting: None,
+            trouble_dismissed: None,
+            previewed: HashSet::new(),
             picker: None,
             // Saved newest first: used again oldest first, they come back in the same order.
             recent_emojis: (saved.get(16).map(String::as_str).unwrap_or("").split_whitespace().rev())
@@ -254,6 +276,7 @@ impl Sight {
             status: (String::new(), MUTED),
             level: 0.0,
             _tick: tick,
+            videos: player::Videos::default(),
         };
         app.refresh_devices();
         update::clean();
@@ -338,6 +361,7 @@ impl Sight {
                 let s = self.session.take().unwrap();
                 self.chat_changed(&s);
                 self.session = Some(s);
+                self.preview_links(cx);
             }
             let Some(s) = &mut self.session else { return };
             let switched = [true, false].map(|input| s.recover(input).map(|d| (input, d)));
@@ -422,6 +446,7 @@ impl Sight {
             (self.theme as u8).to_string(),
             (self.side_panel.open as u8).to_string(),
             self.recent_emojis.join(" "),
+            self.silenced.iter().cloned().collect::<Vec<_>>().join("\t"),
         ]);
     }
 
@@ -477,8 +502,11 @@ impl Sight {
         match s.video_out(Kind::Screen, quality) {
             Ok(out) => {
                 let preview = out.preview();
-                let sound = self.share_sound.then(|| s.screen_audio().ok()).flatten();
-                let capture = sight::capture::screen(panel.screen, quality, out, sound);
+                let sound = (self.share_sound && !cfg!(target_os = "linux")).then(|| s.screen_audio().ok()).flatten();
+                let capture = match panel.window {
+                    Some(id) => sight::capture::window(id, quality, out, sound),
+                    None => sight::capture::screen(panel.screen, quality, out, sound),
+                };
                 self.screen = Some(Sending { capture, preview });
             }
             Err(e) => self.status = (format!("Partage d'écran impossible : {e}"), HANGUP),
@@ -518,8 +546,9 @@ impl Sight {
         });
     }
 
-    /// The screen sharing panel: which screen, what size, how many images a second.
-    fn share_view(&self, panel: &SharePanel, cx: &mut Context<Self>) -> impl IntoElement {
+    /// The screen sharing panel: which screen or window, what size, how many images a second.
+    /// Within `room` (the stage's width and height): it scrolls when the window is small.
+    fn share_view(&self, panel: &SharePanel, room: (f32, f32), cx: &mut Context<Self>) -> impl IntoElement {
         let quality = share_quality(self.share_size, self.share_fps);
         let mbits = quality.bitrate() as f32 / 1e6;
         let row = |title: &'static str| {
@@ -530,6 +559,7 @@ impl Sight {
                 .gap_2()
                 .child(div().text_xs().text_color(rgb(MUTED)).child(title))
         };
+        let one_window = panel.window.is_some();
         let screens = (panel.screens.iter().enumerate()).map(|(i, sc)| {
             choice(
                 SharedString::from(format!("screen-{i}")),
@@ -543,9 +573,38 @@ impl Sight {
                 cx.notify();
             }))
         });
+        let windows = (panel.windows.iter().enumerate()).map(|(i, w)| {
+            let id = w.id;
+            choice(SharedString::from(format!("window-{i}")), w.name.clone(), panel.window == Some(id))
+                .flex_none()
+                .whitespace_nowrap()
+                .overflow_hidden()
+                .text_ellipsis()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(p) = &mut this.share_panel {
+                        p.window = Some(id);
+                    }
+                    cx.notify();
+                }))
+        });
+        // Screen or window: picking "Une fenêtre" picks the first.
+        let first_window = panel.windows.first().map(|w| w.id);
+        let source = [("Écran entier", None), ("Une fenêtre", first_window)].into_iter().enumerate().map(
+            |(i, (label, window))| {
+                choice(SharedString::from(format!("source-{i}")), label.to_string(), (i == 1) == one_window)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Some(p) = &mut this.share_panel {
+                            p.window = window;
+                        }
+                        cx.notify();
+                    }))
+            },
+        );
         div()
             .id("share-panel")
-            .w(px(440.))
+            .w(px(440f32.min(room.0 - 16.)))
+            .max_h(px(room.1 - 16.))
+            .overflow_y_scroll()
             .p_5()
             .rounded(px(TILE_RADIUS))
             .bg(rgb(SIDEBAR))
@@ -561,10 +620,27 @@ impl Sight {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Partager l'écran"),
             )
-            .when(panel.screens.len() > 1, |d| {
+            .when(!panel.windows.is_empty(), |d| {
+                d.child(row("Quoi").child(div().flex().gap_2().children(source)))
+            })
+            .when(!one_window && panel.screens.len() > 1, |d| {
                 d.child(row("Écran").child(div().flex().flex_wrap().gap_2().children(screens)))
             })
-            .child(row("Qualité").child(div().flex().gap_2().children(
+            .when(one_window, |d| {
+                d.child(
+                    row("Fenêtre").child(
+                        div()
+                            .id("share-windows")
+                            .max_h(px(140.))
+                            .overflow_y_scroll()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .children(windows),
+                    ),
+                )
+            })
+            .child(row("Qualité").child(div().flex().flex_wrap().gap_2().children(
                 SIZES.iter().enumerate().map(|(i, (label, _, _))| {
                     choice(
                         SharedString::from(format!("size-{i}")),
@@ -592,19 +668,25 @@ impl Sight {
                     },
                 ))),
             )
-            .child(
-                self.switch_row(
-                    "share-sound",
-                    ("Partager aussi le son", "Le jeu, une vidéo… sans les voix de l'appel."),
-                    self.share_sound,
-                    cx,
-                    |this| this.share_sound = !this.share_sound,
+            // Linux: no capture of the sound (see capture.rs), so no switch for it.
+            .when(!cfg!(target_os = "linux"), |d| {
+                d.child(
+                    self.switch_row(
+                        "share-sound",
+                        match one_window {
+                            true => ("Partager aussi le son", "Celui de cette appli seulement."),
+                            false => ("Partager aussi le son", "Le jeu, une vidéo… sans les voix de l'appel."),
+                        },
+                        self.share_sound,
+                        cx,
+                        |this| this.share_sound = !this.share_sound,
+                    )
+                    .mt_2(),
                 )
-                .mt_2(),
-            )
+            })
             .child(div().mt_1().text_xs().text_color(rgb(MUTED)).child(format!(
                     "Jusqu'à {} Mbit/s envoyés pendant le partage.",
-                    format!("{:.1}", mbits + if self.share_sound { 0.064 } else { 0.0 })
+                    format!("{:.1}", mbits + if self.share_sound && !cfg!(target_os = "linux") { 0.064 } else { 0.0 })
                         .replace('.', ",")
                 )))
             .child(
@@ -725,7 +807,11 @@ impl Sight {
                         for (name, v) in &this.volumes {
                             s.set_volume(name, *v);
                         }
+                        for name in &this.silenced {
+                            s.set_silenced(name, true);
+                        }
                         this.session = Some(s);
+                        this.previewed.clear(); // a new call numbers its messages from 0
                         this.apply_processing();
                         this.status = (String::new(), MUTED);
                         // So may the devices: switch to the ones picked meanwhile.
@@ -755,6 +841,8 @@ impl Sight {
         self.chat_seen = 0;
         self.chat_version = 0;
         (self.replying, self.picking, self.picker) = (None, None, None);
+        // Numbers of this call's messages: in the next, Enter would edit another one.
+        (self.editing_msg, self.deleting) = (None, None);
         self.previews.clear();
         self.dismissed.clear();
         let _ = std::fs::remove_dir_all(chat::preview_dir());
@@ -1051,24 +1139,40 @@ impl Sight {
                     .mx(px(-8.))
                     .flex()
                     .items_center()
-                    .gap_2()
+                    .gap(px(6.))
                     .rounded(px(RADIUS))
                     .hover(|d| d.bg(rgb(SURFACE)))
                     .child(div().flex_1().min_w(px(0.)).child(person_row(p, 32.)))
-                    .when_some(p.ping, |d, ms| {
+                    // Ours in words; the others' in their bars' tooltip, room for their name.
+                    .when_some(p.ping.filter(|_| p.me), |d, ms| {
                         d.child(div().flex_none().text_xs().text_color(rgb(MUTED)).child(format!("{ms} ms")))
                     })
-                    .child(signal(("signal", i), p))
+                    .child(signal_bars(("signal", i), p).tooltip({
+                        let (lines, history) = (p.details(), s.history((!p.me).then_some(p.name.as_str())));
+                        move |_, cx| cx.new(|_| ConnTip(lines.clone(), history.clone())).into()
+                    }))
                     .when(!p.me && !p.name.is_empty(), |d| {
-                        d.child(volume_control(i, p, cx))
+                        d.child(volume_control(i, p, cx)).child(silence_button(i, p, cx))
                     })
             }))
     }
 
-    /// Under the stage: the latest note, and the call's buttons.
-    fn controls(&self, s: &Session, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Under the stage (`stage_w` wide): the latest note, and the call's buttons, smaller as the
+    /// stage narrows (see Size).
+    fn controls(&self, s: &Session, stage_w: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let (muted, deaf) = (s.muted(), s.deafened());
         let on = |sending: bool| if sending { VOICE } else { SURFACE };
+        // The bar with labels, the panels' buttons beside it and the margins: about 560 px.
+        // Narrower, the labels go (named on hover); narrower still, smaller buttons, and the
+        // panels' buttons above the bar instead of beside it.
+        let size = match stage_w {
+            w if w >= 600. => Size::Full,
+            w if w >= 420. => Size::Compact,
+            _ => Size::Tiny,
+        };
+        let compact = size != Size::Full;
+        let tiny = size == Size::Tiny;
+        let control = |id, icon, label, bg| control(id, icon, label, bg, size);
         div()
             .h(px(CONTROLS_H))
             .flex_none()
@@ -1086,19 +1190,26 @@ impl Sight {
             )
             .child(
                 // The call's buttons centered; the chat's at the right edge, by the chat and
-                // away from Raccrocher.
+                // away from Raccrocher. In one row, so a narrow window pushes them apart instead
+                // of laying one over the other.
                 div()
                     .w_full()
                     .relative()
+                    .px(px(if tiny { 8. } else { STAGE_PAD }))
                     .flex()
-                    .justify_center()
+                    .items_center()
+                    // Both toggles the same width: the call's buttons between them are centered.
+                    .justify_between()
+                    .when(tiny, |d| d.justify_center())
+                    .gap_2()
+                    .child(above(tiny, true, self.side_toggle(cx)))
                     .child(
                         div()
-                            .px_3()
-                            .pt_3()
-                            .pb_2()
+                            .px(px(if compact { 6. } else { 12. }))
+                            .pt(px(if tiny { 6. } else if compact { 8. } else { 12. }))
+                            .pb(px(if tiny { 6. } else { 8. }))
                             .flex()
-                            .gap_1()
+                            .gap(px(if tiny { 2. } else { 4. }))
                             .rounded(px(TILE_RADIUS + 6.))
                             .bg(rgb(SIDEBAR))
                             .border_1()
@@ -1149,6 +1260,8 @@ impl Sight {
                                                 None => Some(SharePanel {
                                                     screens: sight::capture::screens(),
                                                     screen: 0,
+                                                    windows: sight::capture::windows(),
+                                                    window: None,
                                                 }),
                                             };
                                         }
@@ -1157,26 +1270,74 @@ impl Sight {
                             )
                             .child(
                                 // Set apart from the others: a missed click on Écran must not hang up.
-                                control("hang-up", "hang-up", "Raccrocher", HANGUP).ml_4().on_click(
+                                control("hang-up", "hang-up", "Raccrocher", HANGUP).ml(px(match size {
+                                    Size::Full => 16.,
+                                    Size::Compact => 8.,
+                                    Size::Tiny => 6.,
+                                })).on_click(
                                     cx.listener(|this, _, _, cx| {
                                         this.hang_up();
                                         cx.notify();
                                     }),
                                 ),
-                            )
+                            ),
                     )
-                    .child(self.chat_toggle(cx))
+                    .child(above(tiny, false, self.chat_toggle(cx))),
+            )
+    }
+
+    /// Over the stage's top while our connection cannot keep up with the videos: offers to take
+    /// the screens light and leave the cameras out, or to be left alone for 5 minutes.
+    fn trouble_banner(&self, s: &Session, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        let quiet = self.trouble_dismissed.is_some_and(|t| t.elapsed() < Duration::from_secs(300));
+        if quiet || !s.video_feed().trouble() {
+            return None;
+        }
+        Some(
+            div().absolute().top(px(12.)).left_0().right_0().flex().justify_center().child(
+                div()
+                    .id("trouble")
+                    .occlude()
+                    .max_w(px(520.))
+                    .mx_3()
+                    .pl_4()
+                    .pr_2()
+                    .py_2()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .rounded(px(RADIUS))
+                    .bg(rgb(SIDEBAR))
+                    .border_1()
+                    .border_color(rgb(WARN))
+                    .shadow_lg()
+                    .text_sm()
                     .child(
                         div()
-                            .absolute()
-                            .left(px(STAGE_PAD))
-                            .top_0()
-                            .bottom_0()
-                            .flex()
-                            .items_center()
-                            .child(self.side_toggle(cx)),
-                    ),
-            )
+                            .flex_1()
+                            .min_w(px(0.))
+                            .child("Connexion faible : les vidéos arrivent mal. Les alléger ?"),
+                    )
+                    .child(small_button("trouble-light", "Alléger").on_click(cx.listener(|this, _, _, cx| {
+                        if let Some(s) = &this.session {
+                            let feed = s.video_feed();
+                            for v in feed.videos() {
+                                let r = match v.kind {
+                                    Kind::Screen => sight::Reception::Light,
+                                    Kind::Camera => sight::Reception::Off,
+                                };
+                                feed.set_reception(&v.name, v.kind, r);
+                            }
+                        }
+                        this.trouble_dismissed = Some(Instant::now());
+                        cx.notify();
+                    })))
+                    .child(small_button("trouble-ignore", "Ignorer").on_click(cx.listener(|this, _, _, cx| {
+                        this.trouble_dismissed = Some(Instant::now());
+                        cx.notify();
+                    }))),
+            ),
+        )
     }
 
     /// At the right edge, level with the call's buttons: shows or hides the chat, its arrow
@@ -1192,9 +1353,7 @@ impl Sight {
             true => ("panel-right-close", "Masquer le chat"),
             false => ("panel-right-open", "Afficher le chat"),
         };
-        let edge = div().absolute().right(px(STAGE_PAD)).top_0().bottom_0().flex().items_center();
-        edge.child(
-            panel_button("chat-toggle", name, tip)
+        panel_button("chat-toggle", name, tip)
                 .when(!open && unread > 0, |d| d.child(badge(unread, mentioned)))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.chat_panel.toggle();
@@ -1202,8 +1361,7 @@ impl Sight {
                     this.chat_scroll.scroll_to_bottom();
                     this.save();
                     cx.notify();
-                })),
-        )
+                }))
     }
 
     /// The sidebar's button, the chat's mirror: bottom left, its arrow pointing where the
@@ -1444,7 +1602,16 @@ impl gpui::AssetSource for Assets {
             "smile-plus",
             "download",
             "x",
-            "file"
+            "file",
+            "volume",
+            "volume-off",
+            "pencil",
+            "trash",
+            "eye",
+            "eye-off",
+            "pin",
+            "play",
+            "pause"
         );
         Ok(Some(Cow::Borrowed(svg)))
     }
@@ -1602,7 +1769,7 @@ fn spring_settles_without_overshoot_and_keeps_its_speed() {
     assert!((v - slope).abs() < 5.);
 }
 
-/// A tooltip: one line of text.
+/// A tooltip: a line of text, or several (separated by "\n").
 struct Tip(SharedString);
 
 impl Render for Tip {
@@ -1616,7 +1783,57 @@ impl Render for Tip {
             .border_color(rgb(LINE))
             .text_xs()
             .text_color(rgb(TEXT))
-            .child(self.0.clone())
+            .children(self.0.split('\n').map(|l| div().child(l.to_string())))
+    }
+}
+
+/// A connection's tooltip in the player list: its details, then the last 5 minutes as bars (the
+/// round trip, coloured like the signal bars: losses in orange or red).
+struct ConnTip(Vec<String>, Vec<sight::Sample>);
+
+impl Render for ConnTip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let top = (self.1.iter().filter_map(|s| s.ping).max().unwrap_or(0) as f32).max(100.);
+        let (chart_h, bar_w) = (40., 2.);
+        let bars = self.1.iter().map(|s| {
+            let color = match (s.ping.unwrap_or(0), s.loss.unwrap_or(0)) {
+                (p, l) if p > 150 || l >= 5 => HANGUP,
+                (p, l) if p > 80 || l >= 2 => WARN,
+                _ => VOICE,
+            };
+            let h = s.ping.map_or(2., |p| (p as f32 / top * chart_h).max(2.));
+            div().w(px(bar_w)).h(px(h)).flex_none().bg(rgb(if s.ping.is_some() { color } else { LINE }))
+        });
+        div()
+            .px_2()
+            .py_1()
+            .rounded(px(RADIUS))
+            .bg(rgb(SURFACE))
+            .border_1()
+            .border_color(rgb(LINE))
+            .text_xs()
+            .text_color(rgb(TEXT))
+            .children(match self.0.is_empty() {
+                true => vec![div().child("Connexion : mesure en cours")],
+                false => self.0.iter().map(|l| div().child(l.clone())).collect(),
+            })
+            .when(self.1.len() > 1, |d| {
+                d.child(
+                    div()
+                        .mt_2()
+                        .text_color(rgb(MUTED))
+                        .child(format!("{} dernières minutes (jusqu'à {top:.0} ms)", (self.1.len() * 2).div_ceil(60))),
+                )
+                .child(
+                    div()
+                        .mt_1()
+                        .h(px(chart_h))
+                        .flex()
+                        .items_end()
+                        .gap(px(1.))
+                        .children(bars),
+                )
+            })
     }
 }
 
@@ -1644,17 +1861,45 @@ fn badge(count: usize, mentioned: bool) -> gpui::Div {
         })
 }
 
-/// A round call button with its label below. `bg`: red while its thing is off (and for hanging
-/// up), green while we send video, grey otherwise.
+/// How much room the call's buttons have: with their labels, without (named on hover), and
+/// smaller still with the panels' buttons above the bar.
+#[derive(Clone, Copy, PartialEq)]
+enum Size {
+    Full,
+    Compact,
+    Tiny,
+}
+
+/// A panel's button beside the call's bar; `tiny`, over its end (`left` or right), so the bar
+/// keeps the whole width.
+fn above(tiny: bool, left: bool, button: impl IntoElement) -> gpui::Div {
+    let d = div().flex_none().child(button);
+    match (tiny, left) {
+        (false, _) => d,
+        (true, true) => d.absolute().left(px(8.)).bottom(px(56.)),
+        (true, false) => d.absolute().right(px(8.)).bottom(px(56.)),
+    }
+}
+
+/// A round call button with its label below, or without (named on hover) when there is less
+/// room. `bg`: red while its thing is off (and for hanging up), green while we send video,
+/// grey otherwise.
 fn control(
     id: &'static str,
     icon_name: &'static str,
     label: &'static str,
     bg: u32,
+    size: Size,
 ) -> gpui::Stateful<gpui::Div> {
+    let compact = size != Size::Full;
+    let button = match size {
+        Size::Full => 52.,
+        Size::Compact => 44.,
+        Size::Tiny => 36.,
+    };
     div()
         .id(id)
-        .w(px(76.))
+        .w(px(button + if compact { 4. } else { 24. }))
         .flex()
         .flex_col()
         .items_center()
@@ -1662,9 +1907,10 @@ fn control(
         .cursor_pointer()
         .group(id)
         .active(|s| s.opacity(0.8))
+        .when(compact, |d| d.tooltip(move |_, cx| cx.new(|_| Tip(label.into())).into()))
         .child(
             div()
-                .size(px(52.))
+                .size(px(button))
                 .rounded_full()
                 .flex()
                 .items_center()
@@ -1674,15 +1920,11 @@ fn control(
                 .group_hover(id, move |s| {
                     if bg == SURFACE { s.bg(rgb(LINE)) } else { s.opacity(0.88) }
                 })
-                .child(icon(icon_name, 22., if bg == VOICE { BG } else { TEXT })),
+                .child(icon(icon_name, if size == Size::Tiny { 18. } else { 22. }, if bg == VOICE { BG } else { TEXT })),
         )
-        .child(
-            div()
-                .text_xs()
-                .whitespace_nowrap()
-                .text_color(rgb(MUTED))
-                .child(label),
-        )
+        .when(!compact, |d| {
+            d.child(div().text_xs().whitespace_nowrap().text_color(rgb(MUTED)).child(label))
+        })
 }
 
 impl Sight {
@@ -1809,6 +2051,36 @@ fn volume_control(row: usize, p: &Person, cx: &mut Context<Sight>) -> impl IntoE
     )
 }
 
+/// A speaker, crossed out in red while we do not play that player (for us alone: they are not
+/// told). Their volume is kept for when they are played again.
+fn silence_button(row: usize, p: &Person, cx: &mut Context<Sight>) -> impl IntoElement {
+    let (on, name) = (p.silenced, p.name.clone());
+    let tip = SharedString::from(if on { "Réactiver pour moi" } else { "Couper pour moi" });
+    div()
+        .id(("silence", row))
+        .size(px(24.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(RADIUS - 2.))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(LINE)))
+        .child(icon(if on { "volume-off" } else { "volume" }, 16., if on { HANGUP } else { MUTED }))
+        .tooltip(move |_, cx| cx.new(|_| Tip(tip.clone())).into())
+        .on_click(cx.listener(move |this, _, _, cx| {
+            if let Some(s) = &this.session {
+                s.set_silenced(&name, !on);
+            }
+            match on {
+                true => this.silenced.remove(&name),
+                false => this.silenced.insert(name.clone()),
+            };
+            this.save();
+            cx.notify();
+        }))
+}
+
 /// "− value +": two small buttons around a value (voice threshold, volumes, opacity).
 fn stepper(
     ids: [gpui::ElementId; 2],
@@ -1838,6 +2110,15 @@ fn stepper(
 /// A connection as signal bars: 3 green, 2 orange, 1 red, grey while it is measured. Its
 /// details (ping, direct or through the server, voice lost) on hover.
 fn signal(id: impl Into<gpui::ElementId>, p: &Person) -> gpui::Stateful<gpui::Div> {
+    let tip = SharedString::from(match p.details() {
+        d if d.is_empty() => "Connexion : mesure en cours".to_string(),
+        d => d.join("\n"),
+    });
+    signal_bars(id, p).tooltip(move |_, cx| cx.new(|_| Tip(tip.clone())).into())
+}
+
+/// The signal bars alone, for a tooltip of the caller's.
+fn signal_bars(id: impl Into<gpui::ElementId>, p: &Person) -> gpui::Stateful<gpui::Div> {
     let bars = p.bars();
     let color = match bars {
         Some(3) => VOICE,
@@ -1845,10 +2126,6 @@ fn signal(id: impl Into<gpui::ElementId>, p: &Person) -> gpui::Stateful<gpui::Di
         Some(_) => HANGUP,
         None => IDLE,
     };
-    let tip = SharedString::from(match p.quality() {
-        q if q.is_empty() => "Connexion : mesure en cours".to_string(),
-        q => q,
-    });
     div()
         .id(id)
         .flex_none()
@@ -1860,7 +2137,6 @@ fn signal(id: impl Into<gpui::ElementId>, p: &Person) -> gpui::Stateful<gpui::Di
             let lit = bars.is_some_and(|n| b <= n);
             div().w(px(3.)).h(px(4. * b as f32)).rounded(px(1.)).bg(rgb(if lit { color } else { LINE }))
         }))
-        .tooltip(move |_, cx| cx.new(|_| Tip(tip.clone())).into())
 }
 
 fn person_row(p: &Person, size: f32) -> impl IntoElement {
@@ -1906,6 +2182,9 @@ impl Render for Sight {
         if let Some(stage) = &self.stage {
             stage.update(cx, |stage, _| stage.beside = side_w + chat_w);
         }
+        let viewport = window.viewport_size();
+        let stage_w = f32::from(viewport.width) - side_w - chat_w;
+        let stage_h = f32::from(viewport.height) - CONTROLS_H;
         let sidebar = div()
             .id("sidebar")
             .w(px(SIDEBAR_W))
@@ -1933,7 +2212,8 @@ impl Render for Sight {
                 .flex()
                 .flex_col()
                 .child(div().flex_1().min_h(px(0.)).p(px(STAGE_PAD)).child(stage.clone()))
-                .child(self.controls(s, cx))
+                .child(self.controls(s, stage_w, cx))
+                .children(self.trouble_banner(s, cx))
                 .when_some(self.share_panel.as_ref(), |d, panel| {
                     // Above the call's buttons, over the stage.
                     d.child(
@@ -1944,7 +2224,7 @@ impl Render for Sight {
                             .bottom(px(CONTROLS_H))
                             .flex()
                             .justify_center()
-                            .child(self.share_view(panel, cx)),
+                            .child(self.share_view(panel, (stage_w, stage_h), cx)),
                     )
                 }),
             // Joined, the stage comes at the next tick (50 ms).
@@ -2069,6 +2349,10 @@ fn open_overlay(people: Vec<Person>, opacity: u8, cx: &mut App) -> Option<Window
                 keep_on_top(window);
                 #[cfg(target_os = "macos")]
                 click_through(window);
+                // Linux: on X11 GPUI makes it a notification window (above, no frame) but clicks
+                // stop on it; Wayland lets no app place itself or stay above: a plain window.
+                #[cfg(target_os = "linux")]
+                let _ = window;
                 let rows = people.len();
                 cx.new(|_| Overlay {
                     people,

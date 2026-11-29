@@ -222,11 +222,73 @@ fn person_lines_keep_their_format() {
         ping: Some(42),
         direct: false,
         loss: Some(8),
+        jitter: None,
+        down: None,
+        up: None,
+        silenced: false,
     };
     // flags 1,0,0,0,1 (talking, poor), 1 bar, the words, a tab, the name.
     assert_eq!(person_line(&p), "10001142 ms · relais · 8 % perdus\tLéa (2)");
     let unnamed = sight::Person { name: String::new(), ping: None, loss: None, ..p };
     assert_eq!(person_line(&unnamed), "100000\t");
+}
+
+/// The connection of the player named `name` (us too), one line each (Person::details); "" if
+/// unknown.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sight_Sight_details<'l>(
+    mut env: EnvUnowned<'l>,
+    _: JClass<'l>,
+    name: JString<'l>,
+) -> JString<'l> {
+    let name = env
+        .with_env(|_| -> Result<_, jni::errors::Error> { Ok(name.to_string()) })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    let text = session(|s| {
+        let people = s.people();
+        let p = people.iter().find(|p| p.name == name);
+        p.map(|p| p.details().join("\n")).unwrap_or_default()
+    })
+    .unwrap_or_default();
+    java_string(env, text)
+}
+
+/// The connection of the player named `name` (us too) over the last 5 minutes, oldest first,
+/// one sample every 2 s: a line each, "ping loss" (ms, %), -1 while unknown.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sight_Sight_history<'l>(
+    mut env: EnvUnowned<'l>,
+    _: JClass<'l>,
+    name: JString<'l>,
+) -> JString<'l> {
+    let name = env
+        .with_env(|_| -> Result<_, jni::errors::Error> { Ok(name.to_string()) })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    let text = session(|s| {
+        // Ours are kept apart (None): our name is only a name among the others'.
+        let me = s.people().iter().any(|p| p.me && p.name == name);
+        let samples = s.history((!me).then_some(name.as_str()));
+        let lines: Vec<String> = (samples.iter())
+            .map(|x| format!("{} {}", x.ping.map_or(-1, i32::from), x.loss.map_or(-1, i32::from)))
+            .collect();
+        lines.join("\n")
+    })
+    .unwrap_or_default();
+    java_string(env, text)
+}
+
+/// Stops playing the player named `name` for us alone (`on`), or plays them again.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sight_Sight_setSilenced<'l>(
+    mut env: EnvUnowned<'l>,
+    _: JClass<'l>,
+    name: JString<'l>,
+    on: jboolean,
+) {
+    let name = env
+        .with_env(|_| -> Result<_, jni::errors::Error> { Ok(name.to_string()) })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    session(|s| s.set_silenced(&name, on));
 }
 
 /// Who in the call has another version, as a sentence; "" when all agree.
@@ -296,6 +358,108 @@ pub extern "system" fn Java_app_sight_Sight_react<'l>(
     session(|s| s.react(to as u32, &emoji));
 }
 
+/// Changes our message `to` to `text`.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sight_Sight_edit<'l>(
+    mut env: EnvUnowned<'l>,
+    _: JClass<'l>,
+    to: jint,
+    text: JString<'l>,
+) {
+    let text = env
+        .with_env(|_| -> Result<_, jni::errors::Error> { Ok(text.to_string()) })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    session(|s| s.edit(to as u32, &text));
+}
+
+/// Takes back our message `to`: it shows as deleted to everyone.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sight_Sight_delete(_: EnvUnowned, _: JClass, to: jint) {
+    session(|s| s.delete(to as u32));
+}
+
+/// Pins message `to` at the top of everyone's chat, or unpins it.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sight_Sight_pin(_: EnvUnowned, _: JClass, to: jint) {
+    session(|s| s.pin(to as u32));
+}
+
+/// We are writing in the chat: at each change of the field (sent at most every 2 s).
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sight_Sight_typing(_: EnvUnowned, _: JClass) {
+    session(|s| s.typing());
+}
+
+/// Who is writing in the chat now: their names, a line each.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sight_Sight_typers<'l>(env: EnvUnowned<'l>, _: JClass<'l>) -> JString<'l> {
+    java_string(env, session(|s| s.typers().join("\n")).unwrap_or_default())
+}
+
+/// The first http(s) link of `text`, "" if none.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sight_Sight_firstLink<'l>(
+    mut env: EnvUnowned<'l>,
+    _: JClass<'l>,
+    text: JString<'l>,
+) -> JString<'l> {
+    let text = env
+        .with_env(|_| -> Result<_, jni::errors::Error> { Ok(text.to_string()) })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    java_string(env, sight::links::first_link(&text).unwrap_or_default().to_string())
+}
+
+/// What the start of the page at `url` says of itself (sight::links::read_page): title,
+/// description, site, image's address, split by tabs; "" without a title.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sight_Sight_readPage<'l>(
+    mut env: EnvUnowned<'l>,
+    _: JClass<'l>,
+    html: JString<'l>,
+    url: JString<'l>,
+) -> JString<'l> {
+    let (html, url) = env
+        .with_env(|_| -> Result<_, jni::errors::Error> { Ok((html.to_string(), url.to_string())) })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    java_string(env, page_line(sight::links::read_page(&html, &url)))
+}
+
+fn page_line(page: Option<sight::links::Page>) -> String {
+    let Some(p) = page else { return String::new() };
+    // A page's text may hold tabs and line breaks: spaces here.
+    let clean = |s: &str| s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect::<String>();
+    [p.title, p.description, p.site, p.image.unwrap_or_default()].map(|s| clean(&s)).join("\t")
+}
+
+#[test]
+fn pages_read_as_one_line() {
+    let html = "<title>Le\tsite</title><meta property=\"og:description\" content=\"a\nb\">";
+    assert_eq!(page_line(sight::links::read_page(html, "https://www.ex.fr/x")), "Le site\ta b\tex.fr\t");
+    assert_eq!(page_line(None), "");
+}
+
+/// Shows under our message `to` what its link leads to; `fd` (taken over, -1 for none) is the
+/// page's image, `name` its name. Its image is sent like a file, then the preview goes.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sight_Sight_attachPreview<'l>(
+    mut env: EnvUnowned<'l>,
+    _: JClass<'l>,
+    to: jint,
+    title: JString<'l>,
+    description: JString<'l>,
+    site: JString<'l>,
+    fd: jint,
+    name: JString<'l>,
+) {
+    let [title, description, site, name] = env
+        .with_env(|_| -> Result<_, jni::errors::Error> {
+            Ok([&title, &description, &site, &name].map(|s| s.to_string()))
+        })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    let image = (fd >= 0).then(|| owned_file(fd).ok()).flatten().map(|f| (f, name));
+    session(|s| s.attach_preview(to as u32, &title, &description, &site, image));
+}
+
 /// The chat's history is in: the messages that came before are not news (no notification).
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_sight_Sight_chatSynced(_: EnvUnowned, _: JClass) -> jboolean {
@@ -327,20 +491,44 @@ fn hex(b: &[u8]) -> String {
     b.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// One message of `chat`, 8 fields split by tabs: '1' if ours else '0'; the name ("" for a note
+/// One message of `chat`, 10 fields split by tabs: '1' if ours else '0'; the name ("" for a note
 /// from sight); the text; its index (-1 for a note); '1' if it names us; what it answers ("" or
 /// index, name, start, split by \x1f); its file ("" or id, size, name, split by \x1f); its
-/// reactions, split by \x1e, each emoji, count, '1' if ours, names (", "), split by \x1f.
+/// reactions, split by \x1e, each emoji, count, '1' if ours, names (", "), split by \x1f; '1' if
+/// edited; '1' if deleted (text, file and reactions then empty); '1' if pinned; its link's
+/// preview ("" or title, description, site, then its image's id, size, name or 3 empty, split by
+/// \x1f).
 /// No field has a tab, a line break or those two: control characters are removed.
 fn chat_line(l: &sight::ChatLine) -> String {
     let flag = |b: bool| if b { "1" } else { "0" };
     let reply = (l.reply.as_ref()).map(|(i, n, t)| format!("{i}\x1f{n}\x1f{t}")).unwrap_or_default();
-    let file = (l.file.as_ref()).map(|f| format!("{}\x1f{}\x1f{}", hex(&f.id), f.size, f.name)).unwrap_or_default();
+    let shared = |f: &sight::SharedFile| format!("{}\x1f{}\x1f{}", hex(&f.id), f.size, f.name);
+    let file = l.file.as_ref().map(shared).unwrap_or_default();
+    let link = (l.link.as_ref())
+        .map(|k| {
+            let image = k.image.as_ref().map(shared).unwrap_or_else(|| "\x1f\x1f".into());
+            format!("{}\x1f{}\x1f{}\x1f{image}", k.title, k.description, k.site)
+        })
+        .unwrap_or_default();
     let reactions: Vec<String> = (l.reactions.iter())
         .map(|r| format!("{}\x1f{}\x1f{}\x1f{}", r.emoji, r.names.len(), flag(r.mine), r.names.join(", ")))
         .collect();
     let index = l.index.map_or(-1, |i| i as i64);
-    [flag(l.me), &l.name, &l.text, &index.to_string(), flag(l.mention), &reply, &file, &reactions.join("\x1e")].join("\t")
+    [
+        flag(l.me),
+        &l.name,
+        &l.text,
+        &index.to_string(),
+        flag(l.mention),
+        &reply,
+        &file,
+        &reactions.join("\x1e"),
+        flag(l.edited),
+        flag(l.deleted),
+        flag(l.pinned),
+        &link,
+    ]
+    .join("\t")
 }
 
 #[test]
@@ -354,9 +542,16 @@ fn chat_lines_keep_their_format() {
         mention: true,
         ..Default::default()
     };
-    assert_eq!(chat_line(&l), "0\tTom\tyo @Léa\t3\t1\t1\x1fLéa\x1fsalut\t\t👍\x1f2\x1f1\x1fLéa, Zoé");
+    assert_eq!(chat_line(&l), "0\tTom\tyo @Léa\t3\t1\t1\x1fLéa\x1fsalut\t\t👍\x1f2\x1f1\x1fLéa, Zoé\t0\t0\t0\t");
     let note = sight::ChatLine { text: "x".into(), me: true, ..Default::default() };
-    assert_eq!(chat_line(&note), "1\t\tx\t-1\t0\t\t\t");
+    assert_eq!(chat_line(&note), "1\t\tx\t-1\t0\t\t\t\t0\t0\t0\t");
+    let edited = sight::ChatLine { name: "Tom".into(), text: "yo".into(), index: Some(4), edited: true, ..Default::default() };
+    assert_eq!(chat_line(&edited), "0\tTom\tyo\t4\t0\t\t\t\t1\t0\t0\t");
+    let deleted = sight::ChatLine { name: "Tom".into(), index: Some(5), deleted: true, ..Default::default() };
+    assert_eq!(chat_line(&deleted), "0\tTom\t\t5\t0\t\t\t\t0\t1\t0\t");
+    let link = sight::LinkPreview { title: "Titre".into(), description: "Desc".into(), site: "ex.fr".into(), image: None };
+    let pinned = sight::ChatLine { name: "Tom".into(), text: "https://ex.fr".into(), index: Some(6), pinned: true, link: Some(link), ..Default::default() };
+    assert_eq!(chat_line(&pinned), "0\tTom\thttps://ex.fr\t6\t0\t\t\t\t0\t0\t1\tTitre\x1fDesc\x1fex.fr\x1f\x1f\x1f");
 }
 
 /// Shares a file: `fd` is a file descriptor this takes over (ParcelFileDescriptor.detachFd),
@@ -392,7 +587,9 @@ pub extern "system" fn Java_app_sight_Sight_fetchFile<'l>(
         let file = owned_file(fd)?;
         session(|s| {
             let lines = s.chat(0);
-            let f = (lines.iter().filter_map(|l| l.file.as_ref())).find(|f| hex(&f.id) == id);
+            // A shared file, or a link preview's image.
+            let images = lines.iter().filter_map(|l| l.link.as_ref()?.image.as_ref());
+            let f = (lines.iter().filter_map(|l| l.file.as_ref())).chain(images).find(|f| hex(&f.id) == id);
             let f = f.ok_or("fichier introuvable dans le chat")?;
             s.fetch(f, file, None);
             Ok(())
@@ -696,6 +893,90 @@ pub extern "system" fn Java_app_sight_Sight_videos<'l>(
     let mut env = env;
     env.with_env(|env| -> Result<_, jni::errors::Error> { JString::from_str(env, text.join("\n")) })
         .resolve::<jni::errors::ThrowRuntimeExAndDefault>()
+}
+
+/// Stops receiving player `name`'s camera (`camera`) or screen, for us alone (`paused`), or
+/// takes it again.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sight_Sight_setVideoPaused<'l>(
+    mut env: EnvUnowned<'l>,
+    _: JClass<'l>,
+    name: JString<'l>,
+    camera: jboolean,
+    paused: jboolean,
+) {
+    let name = env
+        .with_env(|_| -> Result<_, jni::errors::Error> { Ok(name.to_string()) })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    let kind = if camera { Kind::Camera } else { Kind::Screen };
+    let r = if paused { sight::Reception::Off } else { sight::Reception::Full };
+    session(|s| s.video_feed().set_reception(&name, kind, r));
+}
+
+/// Takes player `name`'s camera (`camera`) or screen as `reception`: 0 as sent, 1 light (a
+/// screen's light version; a camera's is as sent), 2 not at all. For us alone.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sight_Sight_setReception<'l>(
+    mut env: EnvUnowned<'l>,
+    _: JClass<'l>,
+    name: JString<'l>,
+    camera: jboolean,
+    reception: jint,
+) {
+    let name = env
+        .with_env(|_| -> Result<_, jni::errors::Error> { Ok(name.to_string()) })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    let kind = if camera { Kind::Camera } else { Kind::Screen };
+    let r = match reception {
+        1 => sight::Reception::Light,
+        2 => sight::Reception::Off,
+        _ => sight::Reception::Full,
+    };
+    session(|s| s.video_feed().set_reception(&name, kind, r));
+}
+
+/// How we take player `name`'s camera or screen: 0, 1 or 2 as in setReception.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sight_Sight_reception<'l>(
+    mut env: EnvUnowned<'l>,
+    _: JClass<'l>,
+    name: JString<'l>,
+    camera: jboolean,
+) -> jint {
+    let name = env
+        .with_env(|_| -> Result<_, jni::errors::Error> { Ok(name.to_string()) })
+        .resolve::<jni::errors::ThrowRuntimeExAndDefault>();
+    let kind = if camera { Kind::Camera } else { Kind::Screen };
+    match session(|s| s.video_feed().reception(&name, kind)) {
+        Some(sight::Reception::Light) => 1,
+        Some(sight::Reception::Off) => 2,
+        _ => 0,
+    }
+}
+
+/// Our connection cannot keep up with the videos we take as sent: worth offering to lighten them.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sight_Sight_videoTrouble(_: EnvUnowned, _: JClass) -> jboolean {
+    session(|s| s.video_feed().trouble()).unwrap_or(false)
+}
+
+/// The videos we paused of players still in the call, one line each, "kind|name" (kind as in
+/// `videos`): their tiles offer to take them again.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_sight_Sight_pausedVideos<'l>(
+    env: EnvUnowned<'l>,
+    _: JClass<'l>,
+) -> JString<'l> {
+    let text = session(|s| {
+        let people = s.people();
+        let lines: Vec<String> = (s.video_feed().paused().into_iter())
+            .filter(|(n, _)| people.iter().any(|p| !p.me && p.name == *n))
+            .map(|(n, kind)| format!("{}|{n}", if kind == Kind::Camera { 'c' } else { 's' }))
+            .collect();
+        lines.join("\n")
+    })
+    .unwrap_or_default();
+    java_string(env, text)
 }
 
 type Shown = (Kind, bool, String, Arc<sight::video::Picture>);

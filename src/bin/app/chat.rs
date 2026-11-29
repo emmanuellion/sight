@@ -99,9 +99,13 @@ fn mention_runs(text: &str) -> Vec<Range<usize>> {
 }
 
 /// Where others' images are fetched to show them, and pasted images kept to send them: emptied
-/// at each start and hang-up.
+/// at each start and hang-up. Beside the settings, not in the system's temporary folder: on
+/// Linux that one is every account's, and another could plant links there for us to write through.
 pub(super) fn preview_dir() -> PathBuf {
-    std::env::temp_dir().join("sight-apercus")
+    match super::config_path().as_deref().and_then(std::path::Path::parent) {
+        Some(settings) => settings.join("apercus"),
+        None => std::env::temp_dir().join("sight-apercus"),
+    }
 }
 
 /// The user's Downloads folder, where files are offered to be saved.
@@ -130,6 +134,9 @@ impl Sight {
                 return;
             }
             "escape" => {
+                if self.editing_msg.take().is_some() {
+                    self.draft.clear();
+                }
                 (self.replying, self.picking) = (None, None);
                 return;
             }
@@ -139,9 +146,10 @@ impl Sight {
             }
             "enter" => {
                 if let Some(s) = &self.session {
-                    match self.replying.take() {
-                        Some((to, ..)) => s.send_reply(to, &self.draft),
-                        None => s.send_chat(&self.draft),
+                    match (self.editing_msg.take(), self.replying.take()) {
+                        (Some(to), _) => s.edit(to, &self.draft),
+                        (None, Some((to, ..))) => s.send_reply(to, &self.draft),
+                        (None, None) => s.send_chat(&self.draft),
                     }
                 }
                 self.draft.clear();
@@ -160,6 +168,9 @@ impl Sight {
             _ => typed(k).unwrap_or_default().to_string(),
         };
         self.push_draft(&text);
+        if let Some(s) = self.session.as_ref().filter(|_| !text.is_empty()) {
+            s.typing();
+        }
     }
 
     fn push_draft(&mut self, text: &str) {
@@ -224,12 +235,19 @@ impl Sight {
         if !synced {
             return; // its last images once it is all in, not each batch's
         }
-        // Others' last images, fetched to show them (not all of a long chat's at once: the
-        // older ones load on a click).
+        // Others' last images and videos, fetched to show them (not all of a long chat's at once:
+        // the older ones load on a click).
+        let shown = |name: &str| is_image(name) || player::is_video(name);
         let images = (self.chat.iter().rev())
-            .filter_map(|l| l.file.as_ref().filter(|f| !l.me && is_image(&f.name) && f.size <= PREVIEW_MAX))
+            .filter_map(|l| l.file.as_ref().filter(|f| !l.me && shown(&f.name) && f.size <= PREVIEW_MAX))
             .take(PREVIEWS);
-        for f in images {
+        // And link previews' images, ours included (back from the server like the others').
+        let link_images = (self.chat.iter().rev())
+            .filter_map(|l| l.link.as_ref()?.image.as_ref())
+            .filter(|f| f.size <= PREVIEW_MAX)
+            .take(PREVIEWS);
+        let wanted: Vec<SharedFile> = images.chain(link_images).cloned().collect();
+        for f in wanted {
             if self.previews.contains_key(&f.id) {
                 continue;
             }
@@ -239,9 +257,37 @@ impl Sight {
             let ext = f.name.rsplit_once('.').map_or("", |(_, e)| e);
             let path = dir.join(format!("{:x}.{ext}", u64::from_be_bytes(f.id)));
             if let Ok(file) = File::options().read(true).write(true).create(true).truncate(true).open(&path) {
-                s.fetch(f, file, Some(path.clone()));
+                s.fetch(&f, file, Some(path.clone()));
                 self.previews.insert(f.id, path);
             }
+        }
+    }
+
+    /// Our messages with a link, once each: their page read in the background, then its preview
+    /// (and image) attached to the message, for everyone. Only the author's app reads the page.
+    pub(super) fn preview_links(&mut self, cx: &mut Context<Self>) {
+        let jobs: Vec<(u32, String)> = (self.chat.iter())
+            .filter(|l| l.me && l.link.is_none() && !l.deleted && l.file.is_none())
+            .filter_map(|l| Some((l.index?, sight::links::first_link(&l.text)?.to_string())))
+            .collect();
+        for (index, url) in jobs {
+            if !self.previewed.insert(index) {
+                continue;
+            }
+            cx.spawn(async move |this, cx| {
+                let dir = preview_dir();
+                let link = url.clone();
+                let found = cx.background_executor().spawn(async move { read_link(&link, &dir, index) }).await;
+                let _ = this.update(cx, |this, _| {
+                    // Still that message of ours: not another call's message with the same number.
+                    let same = (this.chat.iter())
+                        .any(|l| l.me && l.index == Some(index) && sight::links::first_link(&l.text) == Some(url.as_str()));
+                    if let (Some(s), Some((page, image)), true) = (&this.session, found, same) {
+                        s.attach_preview(index, &page.title, &page.description, &page.site, image);
+                    }
+                });
+            })
+            .detach();
         }
     }
 
@@ -361,6 +407,7 @@ impl Sight {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child("Chat de l'appel"),
             )
+            .children(self.pinned_strip(first, cx))
             .child(
                 div()
                     .flex_1()
@@ -386,6 +433,36 @@ impl Sight {
                     .children(scrollbar(&self.chat_scroll)),
             )
             .children(sending)
+            .children(typing_line(self.session.as_ref().map(Session::typers).unwrap_or_default()))
+            .when(self.editing_msg.is_some(), |d| {
+                d.child(
+                    div()
+                        .mx_3()
+                        .mt_2()
+                        .pl_3()
+                        .pr_1()
+                        .py_1()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .rounded(px(RADIUS))
+                        .bg(rgb(SURFACE))
+                        .text_xs()
+                        .child(icon("pencil", 12., VOICE))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.))
+                                .text_color(rgb(MUTED))
+                                .child("Modification · Entrée pour enregistrer"),
+                        )
+                        .child(icon_button("edit-off", "x", "Annuler").on_click(cx.listener(|this, _, _, cx| {
+                            this.editing_msg = None;
+                            this.draft.clear();
+                            cx.notify();
+                        }))),
+                )
+            })
             .when_some(self.replying.as_ref(), |d, (_, name, excerpt)| {
                 d.child(
                     div()
@@ -514,10 +591,56 @@ impl Sight {
                 .child(icon_button(("answer", i), "reply", "Répondre").on_click(cx.listener(
                     move |this, _, window, cx| {
                         this.replying = Some((index, author.clone(), excerpt.clone()));
+                        this.editing_msg = None;
                         window.focus(&this.draft_focus);
                         cx.notify();
                     },
                 )))
+            })
+            .when_some(index.filter(|_| !l.deleted), |d, index| {
+                let tip = if l.pinned { "Désépingler" } else { "Épingler en haut du chat" };
+                d.child(icon_button(("pin", i), "pin", tip).on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(s) = &this.session {
+                        s.pin(index);
+                    }
+                    cx.notify();
+                })))
+            })
+            // Ours: change its text, or take it back (a second click, so a slip deletes nothing).
+            .when_some(index.filter(|_| l.me && l.file.is_none()), |d, index| {
+                let text = l.text.clone();
+                d.child(icon_button(("edit", i), "pencil", "Modifier").on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        (this.editing_msg, this.replying) = (Some(index), None);
+                        this.draft.clear();
+                        this.push_draft(&text);
+                        window.focus(&this.draft_focus);
+                        cx.notify();
+                    },
+                )))
+            })
+            .when_some(index.filter(|_| l.me), |d, index| {
+                let sure = self.deleting == Some(index);
+                let tip = if sure { "Clique encore pour supprimer" } else { "Supprimer" };
+                d.child(
+                    icon_button(("delete", i), "trash", tip)
+                        .when(sure, |b| b.bg(rgb(HANGUP)).hover(|s| s.bg(rgb(HANGUP))))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            match this.deleting.take() {
+                                Some(x) if x == index => {
+                                    if let Some(s) = &this.session {
+                                        s.delete(index);
+                                    }
+                                    if this.editing_msg == Some(index) {
+                                        this.editing_msg = None;
+                                        this.draft.clear();
+                                    }
+                                }
+                                _ => this.deleting = Some(index),
+                            }
+                            cx.notify();
+                        })),
+                )
             });
         let quote = l.reply.as_ref().map(|(_, name, excerpt)| {
             div()
@@ -544,6 +667,16 @@ impl Sight {
         // Rounder away from the author's side, tighter where a run goes on.
         let corner = px(if first { 4. } else { 16. });
         let bubble = match &l.file {
+            _ if l.deleted => div()
+                .px_3()
+                .py_2()
+                .rounded(px(16.))
+                .border_1()
+                .border_color(rgb(LINE))
+                .text_sm()
+                .italic()
+                .text_color(rgb(MUTED))
+                .child("Message supprimé"),
             Some(f) => self.file_card(i, l.me, f, transfers.iter().find(|t| t.id == f.id), cx),
             None => div()
                 .max_w(px(CHAT_W - 88.))
@@ -556,8 +689,11 @@ impl Sight {
                 .text_sm()
                 .text_color(rgb(ink))
                 .children(quote)
-                .child(text),
+                .child(text)
+                .children(l.link.as_ref().map(|link| self.link_card(i, l, link, transfers)))
+                .when(l.edited, |d| d.child(div().text_xs().opacity(0.7).child("(modifié)"))),
         };
+        let actions = actions.when(l.deleted, |d| d.invisible());
         let row = div()
             .flex()
             .items_center()
@@ -607,6 +743,82 @@ impl Sight {
                 d.child(div().mt_1().flex().flex_wrap().gap_1().when(l.me, |d| d.justify_end()).children(reactions))
             })
             .into_any_element()
+    }
+
+    /// Pinned messages, over the chat: a click goes to one (if among those shown), ✕ unpins it.
+    fn pinned_strip(&self, first: usize, cx: &mut Context<Self>) -> Option<gpui::Div> {
+        let pinned: Vec<(usize, &ChatLine)> = (self.chat.iter().enumerate()).filter(|(_, l)| l.pinned && !l.deleted).collect();
+        if pinned.is_empty() {
+            return None;
+        }
+        Some(
+            div().mx_3().mb_2().flex().flex_col().gap_1().children(pinned.into_iter().rev().take(3).map(|(at, l)| {
+                let index = l.index;
+                let what = match &l.file {
+                    Some(f) => format!("📎 {}", f.name),
+                    None => l.text.clone(),
+                };
+                div()
+                    .id(("pinned", at))
+                    .px_2()
+                    .py_1()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .rounded(px(RADIUS))
+                    .bg(rgb(SURFACE))
+                    .text_xs()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(LINE)))
+                    .child(icon("pin", 12., VOICE))
+                    .child(div().flex_1().min_w(px(0.)).truncate().child(format!("{} : {what}", l.name)))
+                    .child(icon_button(("unpin", at), "x", "Désépingler").on_click(cx.listener(move |this, _, _, cx| {
+                        if let (Some(s), Some(index)) = (&this.session, index) {
+                            s.pin(index);
+                        }
+                        cx.stop_propagation();
+                        cx.notify();
+                    })))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        // The list shows the last 200 lines (see chat_view).
+                        if let Some(shown) = at.checked_sub(first) {
+                            this.chat_scroll.scroll_to_item(shown);
+                        }
+                        cx.notify();
+                    }))
+            })),
+        )
+    }
+
+    /// What a message's link leads to: its image (once here), title, description and site. A
+    /// click opens the link.
+    fn link_card(&self, i: usize, l: &ChatLine, link: &sight::LinkPreview, transfers: &[Transfer]) -> gpui::Stateful<gpui::Div> {
+        let url = sight::links::first_link(&l.text).map(str::to_string);
+        let image = (link.image.as_ref())
+            .filter(|f| transfers.iter().any(|t| t.id == f.id && t.end == Some(Ok(()))))
+            .and_then(|f| self.previews.get(&f.id).cloned());
+        let ink = if l.me { BG } else { TEXT };
+        div()
+            .id(("link", i))
+            .mt_2()
+            .p_2()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .rounded(px(10.))
+            .bg(rgba(BG << 8 | 0x33))
+            .cursor_pointer()
+            .hover(|s| s.opacity(0.9))
+            .when_some(image, |d, path| {
+                d.child(img(path).max_w(px(CHAT_W - 120.)).max_h(px(160.)).rounded(px(8.)).object_fit(ObjectFit::Contain))
+            })
+            .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(rgb(ink)).child(link.title.clone()))
+            .when(!link.description.is_empty(), |d| {
+                let text: String = link.description.chars().take(140).collect();
+                d.child(div().text_xs().text_color(rgb(ink)).opacity(0.8).child(text))
+            })
+            .child(div().text_xs().text_color(rgb(ink)).opacity(0.6).child(link.site.clone()))
+            .when_some(url, |d, url| d.on_click(move |_, _, cx| cx.open_url(&url)))
     }
 
     /// Under a message: the last emojis used, and + for all of them.
@@ -787,6 +999,10 @@ impl Sight {
         let done = t.filter(|t| t.end == Some(Ok(()))).and_then(|t| t.path.clone());
         let auto = self.previews.get(&f.id).is_some_and(|p| done.as_ref() == Some(p));
         let image = done.clone().filter(|_| is_image(&f.name));
+        // A video plays in its bubble once here; one not read here keeps the card, to open it elsewhere.
+        let video = (done.as_ref().filter(|_| player::is_video(&f.name)))
+            .map(|p| (self.videos.look(&f.name, p, cx), p.clone()));
+        let unreadable = matches!(video, Some((player::Look::Unreadable, _)));
         let going = t.filter(|t| t.end.is_none());
         let failed = t.and_then(|t| t.end.clone()?.err()).filter(|_| !mine);
         let action = match (going, &done) {
@@ -798,7 +1014,7 @@ impl Sight {
                     }
                 }))
             }
-            (None, Some(path)) if auto => {
+            (None, Some(path)) if auto && !unreadable => {
                 let (path, name) = (path.clone(), f.name.clone());
                 icon_button(("save", i), "download", "Enregistrer").on_click(cx.listener(move |this, _, _, cx| {
                     this.save_copy(path.clone(), name.clone(), cx)
@@ -818,6 +1034,7 @@ impl Sight {
         let detail = match (going, &failed) {
             (Some(t), _) => format!("{} % de {}", t.done * 100 / t.size.max(1), size_text(f.size)),
             (None, Some(e)) => e.clone(),
+            (None, None) if unreadable => format!("{} · Format non lu ici", size_text(f.size)),
             (None, None) => size_text(f.size),
         };
         div()
@@ -845,6 +1062,10 @@ impl Sight {
                                 .object_fit(ObjectFit::Contain),
                         ),
                 )
+            })
+            .when_some(video, |d, (look, path)| match look {
+                player::Look::Ready(p) => d.child(self.video_view(i, f.id, &path, &p, cx)),
+                _ => d,
             })
             .child(
                 div()
@@ -923,6 +1144,45 @@ fn progress(t: &Transfer) -> gpui::Div {
         .child(div().h_full().w(relative(share)).rounded_full().bg(rgb(VOICE)))
 }
 
+/// "Léa écrit…": who is writing now, over the chat's field.
+fn typing_line(names: Vec<String>) -> Option<gpui::Div> {
+    let text = match names.as_slice() {
+        [] => return None,
+        [a] => format!("{a} écrit…"),
+        [a, b] => format!("{a} et {b} écrivent…"),
+        _ => "Plusieurs personnes écrivent…".to_string(),
+    };
+    Some(div().mx_4().mt_1().text_xs().italic().text_color(rgb(MUTED)).child(text))
+}
+
+/// The updates' curl, for http(s) only, redirects too.
+fn curl() -> std::process::Command {
+    let mut c = super::update::curl();
+    c.args(["--proto", "=http,https", "--proto-redir", "=http,https", "-A", "Mozilla/5.0 (sight)"]);
+    c
+}
+
+/// Reads the page at `url` (its first 512 KB, its head is there), and fetches its image (2 MB at
+/// most) into `dir`: what a preview of message `index` shows. None when the page says nothing.
+fn read_link(url: &str, dir: &std::path::Path, index: u32) -> Option<(sight::links::Page, Option<(File, String)>)> {
+    let out = curl().args(["--max-time", "6", "--max-filesize", "5000000", "--"]).arg(url).output().ok()?;
+    let head = &out.stdout[..out.stdout.len().min(512 << 10)];
+    let page = sight::links::read_page(&String::from_utf8_lossy(head), url)?;
+    let image = page.image.as_ref().and_then(|src| {
+        let ext = (src.rsplit('/').next()?.split(['?', '#']).next()?.rsplit_once('.'))
+            .map(|(_, e)| e.to_lowercase())
+            .filter(|e| ["png", "jpg", "jpeg", "gif", "webp"].contains(&e.as_str()))
+            .unwrap_or_else(|| "jpg".into());
+        let _ = std::fs::create_dir_all(dir);
+        let path = dir.join(format!("lien-{index}.{ext}"));
+        let ok = (curl().args(["--max-time", "8", "--max-filesize", "2000000", "-o"]).arg(&path).arg("--").arg(src))
+            .status()
+            .is_ok_and(|s| s.success());
+        Some((File::open(&path).ok().filter(|_| ok)?, format!("apercu.{ext}")))
+    });
+    Some((page, image))
+}
+
 /// A small icon that is a button: its name on hover.
 fn icon_button(id: impl Into<gpui::ElementId>, name: &'static str, tip: &'static str) -> gpui::Stateful<gpui::Div> {
     div()
@@ -966,3 +1226,4 @@ fn mentions_stand_out() {
     let runs: Vec<&str> = mention_runs(t).into_iter().map(|r| &t[r]).collect();
     assert_eq!(runs, ["@Léa", "@tous"]);
 }
+

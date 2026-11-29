@@ -177,6 +177,46 @@
             android:orientation="vertical"
             android:visibility="gone">
 
+            <!-- Our connection cannot keep up with the videos taken as sent (Sight.videoTrouble):
+                 lighten them all at once, or not asked again for 5 minutes. -->
+            <LinearLayout
+                android:id="@+id/trouble"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginBottom="12dp"
+                android:accessibilityLiveRegion="polite"
+                android:background="@drawable/field"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:padding="10dp"
+                android:visibility="gone">
+
+                <TextView
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_weight="1"
+                    android:text="Connexion faible : alléger les vidéos ?"
+                    android:textColor="@color/text"
+                    android:textSize="14sp" />
+
+                <Button
+                    android:id="@+id/trouble_ignore"
+                    style="@style/Small"
+                    android:layout_marginStart="8dp"
+                    android:contentDescription="Ignorer pendant 5 minutes"
+                    android:text="Ignorer" />
+
+                <Button
+                    android:id="@+id/trouble_lighten"
+                    style="@style/Small"
+                    android:layout_marginStart="8dp"
+                    android:backgroundTint="@color/voice"
+                    android:contentDescription="Alléger : écrans en qualité économe, caméras coupées"
+                    android:text="Alléger"
+                    android:textColor="@color/bg"
+                    android:textStyle="bold" />
+            </LinearLayout>
+
             <!-- The call's videos (ours included), two per row; a tap shows one full screen. -->
             <LinearLayout
                 android:id="@+id/videos"
@@ -434,7 +474,8 @@
                     style="@style/ControlButton"
                     android:backgroundTint="@color/hangup"
                     android:contentDescription="Raccrocher"
-                    android:src="@drawable/ic_hang_up" />
+                    android:src="@drawable/ic_hang_up"
+                    android:tint="@color/on_hangup" />
 
                 <TextView
                     style="@style/ControlLabel"
@@ -475,6 +516,18 @@
             android:contentDescription="Fermer le chat"
             android:src="@drawable/ic_close" />
     </LinearLayout>
+
+    <!-- The pinned messages, a row each: a tap shows it in the chat, the cross unpins it. -->
+    <LinearLayout
+        android:id="@+id/chat_pins"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginHorizontal="16dp"
+        android:layout_marginBottom="6dp"
+        android:background="@drawable/field"
+        android:orientation="vertical"
+        android:paddingVertical="2dp"
+        android:visibility="gone" />
 
     <ScrollView
         android:id="@+id/chat_scroll"
@@ -563,6 +616,21 @@
             android:layout_height="wrap_content"
             android:orientation="horizontal" />
     </HorizontalScrollView>
+
+    <!-- Who is writing ("Léa écrit…"), just above the field. -->
+    <TextView
+        android:id="@+id/chat_typing"
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:accessibilityLiveRegion="polite"
+        android:ellipsize="end"
+        android:paddingHorizontal="20dp"
+        android:singleLine="true"
+        android:textColor="@color/muted"
+        android:textSize="12sp"
+        android:textStyle="italic"
+        android:visibility="gone" />
 
     <LinearLayout
         android:layout_width="match_parent"
@@ -782,6 +850,23 @@
                 android:layout_height="wrap_content"
                 android:contentDescription="Overlay en jeu" />
         </LinearLayout>
+
+        <!-- As the desktop app: light, dark, or as the system (MainActivity.attachBaseContext). -->
+        <TextView
+            style="@style/Label"
+            android:layout_marginTop="16dp"
+            android:text="Thème" />
+
+        <RadioGroup
+            android:id="@+id/theme"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal">
+
+            <RadioButton android:id="@+id/theme_system" style="@style/Choice" android:text="Système" />
+            <RadioButton android:id="@+id/theme_light" style="@style/Choice" android:text="Clair" />
+            <RadioButton android:id="@+id/theme_dark" style="@style/Choice" android:text="Sombre" />
+        </RadioGroup>
     </LinearLayout>
     </ScrollView>
 </app.sight.Sheet>
@@ -843,7 +928,7 @@
         android:backgroundTint="#99000000"
         android:contentDescription="Fermer l’image"
         android:src="@drawable/ic_close"
-        android:tint="@color/text" />
+        android:tint="#FFFFFF" />
 
     <Button
         android:id="@+id/image_full_save"

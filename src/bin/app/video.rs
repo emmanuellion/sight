@@ -5,8 +5,8 @@ use super::*;
 use gpui::{ImageSource, ObjectFit, RenderImage, img};
 use std::{collections::HashMap, sync::Arc};
 use sight::{
-    VideoFeed,
-    capture::{Capture, Screen},
+    Reception, VideoFeed,
+    capture::{self, Capture, Screen},
     video::{Kind, Picture, Preview, Quality},
 };
 
@@ -26,10 +26,13 @@ pub const SIZES: [(&str, u32, u32); 4] = [
 ];
 pub const FPS: [u32; 3] = [15, 30, 60];
 
-/// The screen sharing panel, open: the screens to pick from and the one picked.
+/// The screen sharing panel, open: the screens and windows to pick from, the screen picked, and
+/// the window picked if one is shared alone.
 pub struct SharePanel {
     pub screens: Vec<Screen>,
     pub screen: usize,
+    pub windows: Vec<capture::Window>,
+    pub window: Option<u32>,
 }
 
 /// The quality the sharer picked.
@@ -47,6 +50,12 @@ struct Tile {
     picture: Option<Arc<Picture>>,
     /// The player, on a player's tile.
     person: Option<Person>,
+    /// Another player's video shown here (by name), or paused: what its button pauses or takes
+    /// again.
+    stream: Option<(String, Kind)>,
+    paused: bool,
+    /// Another's screen, taken in its light version (see Reception::Light).
+    light: bool,
 }
 
 impl PartialEq for Tile {
@@ -55,7 +64,13 @@ impl PartialEq for Tile {
             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             (a, b) => a.is_none() && b.is_none(),
         };
-        self.key == o.key && self.label == o.label && self.person == o.person && same_picture
+        self.key == o.key
+            && self.label == o.label
+            && self.person == o.person
+            && self.stream == o.stream
+            && self.paused == o.paused
+            && self.light == o.light
+            && same_picture
     }
 }
 
@@ -106,8 +121,10 @@ impl Stage {
             (self.mine.iter().find(|(k, _)| *k == kind)).and_then(|(_, p)| p.lock().unwrap().clone())
         };
         let mut videos = self.feed.videos();
+        let paused = self.feed.paused();
+        let feed = &self.feed;
         let mut tiles: Vec<Tile> = vec![];
-        let mut add = |base: String, label: String, picture, person| {
+        let mut add = |base: String, label: String, picture: Option<Arc<Picture>>, person, stream: Option<(String, Kind)>, paused| {
             // Two players with the same name: each their own tile.
             let mut key = base.clone();
             for n in 2.. {
@@ -116,11 +133,16 @@ impl Stage {
                 }
                 key = format!("{base}#{n}");
             }
+            let light = (stream.as_ref())
+                .is_some_and(|(n, k): &(String, Kind)| *k == Kind::Screen && feed.reception(n, *k) == Reception::Light);
             tiles.push(Tile {
                 key,
                 label,
                 picture,
                 person,
+                stream,
+                paused,
+                light,
             });
         };
         for p in &self.people {
@@ -133,10 +155,18 @@ impl Stage {
             };
             let name = if p.name.is_empty() { "…" } else { &p.name };
             let label = if p.me { format!("{name} (toi)") } else { name.to_string() };
-            add(format!("p:{}:{}", p.me, p.name), label, picture, Some(p.clone()));
+            let camera = (p.name.clone(), Kind::Camera);
+            let off = !p.me && paused.contains(&camera);
+            let stream = (off || (!p.me && picture.is_some())).then_some(camera);
+            add(format!("p:{}:{}", p.me, p.name), label, picture, Some(p.clone()), stream, off);
         }
         if let Some(picture) = mine(Kind::Screen) {
-            add("s:me".into(), "Ton écran".into(), Some(picture), None);
+            add("s:me".into(), "Ton écran".into(), Some(picture), None, None, false);
+        }
+        // Screens we paused, of players still there: a tile to take them again.
+        for (name, _) in paused.iter().filter(|(n, k)| *k == Kind::Screen && self.people.iter().any(|p| !p.me && p.name == *n)) {
+            let stream = Some((name.clone(), Kind::Screen));
+            add(format!("{:?}:{name}", Kind::Screen), format!("Écran {}", of(name)), None, None, stream, true);
         }
         // Screens, and cameras of players not listed yet.
         for v in videos {
@@ -145,7 +175,8 @@ impl Stage {
                 Kind::Camera => name.to_string(),
                 Kind::Screen => format!("Écran {}", of(name)),
             };
-            add(format!("{:?}:{}", v.kind, v.name), label, Some(v.picture), None);
+            let stream = Some((v.name.clone(), v.kind));
+            add(format!("{:?}:{}", v.kind, v.name), label, Some(v.picture), None, stream, false);
         }
         if tiles != self.tiles {
             self.tiles = tiles;
@@ -242,8 +273,88 @@ impl Render for Stage {
                     let name = if p.name.is_empty() { "…" } else { &p.name };
                     avatar(name, talking, (tw.min(th) * 0.34).clamp(28., 120.)).into_any_element()
                 }
+                _ if t.paused => div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap_2()
+                    .text_sm()
+                    .text_color(rgb(MUTED))
+                    .child(icon("eye-off", 28., MUTED))
+                    .child("Pas reçu")
+                    .into_any_element(),
                 _ => div().into_any_element(),
             };
+            // Another's video: a button to stop receiving it (on hover), or to take it again.
+            let toggle = t.stream.clone().map(|(name, kind)| {
+                let (paused, feed) = (t.paused, self.feed.clone());
+                let what = match kind {
+                    Kind::Camera => "la caméra",
+                    Kind::Screen => "l'écran",
+                };
+                let tip = SharedString::from(match paused {
+                    true => format!("Recevoir à nouveau {what}"),
+                    false => format!("Ne plus recevoir {what} (ménage ta connexion, sans le dire)"),
+                });
+                div()
+                    .id(SharedString::from(format!("pause-{i}")))
+                    .absolute()
+                    .top(px(8.))
+                    .right(px(8.))
+                    .h(px(28.))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .rounded(px(RADIUS - 2.))
+                    .bg(rgba(BG << 8 | 0xCC))
+                    .text_xs()
+                    .cursor_pointer()
+                    .when(!paused, |d| d.opacity(0.).group_hover(key.clone(), |s| s.opacity(1.)))
+                    .hover(|s| s.bg(rgb(LINE)))
+                    .child(icon(if paused { "eye" } else { "eye-off" }, 14., TEXT))
+                    .when(paused, |d| d.child("Reprendre"))
+                    .tooltip(move |_, cx| cx.new(|_| super::Tip(tip.clone())).into())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        feed.set_reception(&name, kind, if paused { Reception::Full } else { Reception::Off });
+                        cx.stop_propagation(); // not a click on the tile (no enlarging)
+                        this.refresh(cx);
+                    }))
+            });
+            // Another's screen, received: its light version (less to download) or as sent.
+            let quality = (t.stream.clone()).filter(|(_, k)| *k == Kind::Screen && !t.paused).map(|(name, kind)| {
+                let (light, feed) = (t.light, self.feed.clone());
+                let tip = SharedString::from(match light {
+                    true => "Version légère reçue (5 images/s). Clique pour la qualité normale.",
+                    false => "Recevoir une version légère : bien moins de débit, le texte reste lisible.",
+                });
+                div()
+                    .id(SharedString::from(format!("light-{i}")))
+                    .absolute()
+                    .top(px(8.))
+                    .right(px(44.))
+                    .h(px(28.))
+                    .px_2()
+                    .flex()
+                    .items_center()
+                    .rounded(px(RADIUS - 2.))
+                    .bg(rgba(BG << 8 | 0xCC))
+                    .border_1()
+                    .border_color(rgb(if light { VOICE } else { LINE }))
+                    .text_xs()
+                    .text_color(rgb(if light { VOICE } else { TEXT }))
+                    .cursor_pointer()
+                    .when(!light, |d| d.opacity(0.).group_hover(key.clone(), |s| s.opacity(1.)))
+                    .hover(|s| s.bg(rgb(LINE)))
+                    .child("Économe")
+                    .tooltip(move |_, cx| cx.new(|_| super::Tip(tip.clone())).into())
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let r = if light { Reception::Full } else { Reception::Light };
+                        feed.set_reception(&name, kind, r);
+                        cx.stop_propagation();
+                        this.refresh(cx);
+                    }))
+            });
             let muted = t.person.as_ref().is_some_and(|p| p.muted);
             let deaf = t.person.as_ref().is_some_and(|p| p.deafened);
             div()
@@ -259,6 +370,7 @@ impl Render for Stage {
                 .overflow_hidden()
                 .bg(rgb(SURFACE))
                 .cursor_pointer()
+                .group(key.clone())
                 .hover(|s| s.bg(rgb(LINE))) // seen around a picture, and behind an initial
                 .child(body)
                 // The ring of who talks: drawn over the picture, it never moves it.
@@ -293,8 +405,11 @@ impl Render for Stage {
                             d.child(super::signal(("tile-signal", i), p))
                         })
                         .when(muted, |d| d.child(icon("mic-off", 12., HANGUP)))
-                        .when(deaf, |d| d.child(icon("headphones-off", 12., HANGUP))),
+                        .when(deaf, |d| d.child(icon("headphones-off", 12., HANGUP)))
+                        .when(t.paused && t.person.is_some(), |d| d.child(icon("eye-off", 12., MUTED))),
                 )
+                .children(toggle)
+                .children(quality)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     // A click enlarges the tile; on the big one, back to the grid.
                     this.focus = (this.focus.as_ref() != Some(&key)).then(|| key.clone());

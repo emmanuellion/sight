@@ -6,7 +6,7 @@ tout seul à chaque nouvelle version (`release/changelog.sh`, lancé par la CI).
 ## v0.13.0 · 2026-11-29
 
 - Fichiers, images et vidéos dans le chat (jusqu'à 1 Go, gardés le temps de l'appel, chiffrés) : trombone, glisser-déposer ou coller
-- Réponses, réactions avec n'importe quel émoji (les derniers utilisés en premier, + pour tous avec recherche) et mentions @nom ou @tous avec un son
+- Réponses, réactions avec n'importe quel émoji (les derniers utilisés en premier, + pour tous avec recherche) et mentions `@nom` ou `@tous` avec un son
 - Qualité de connexion de chacun en barres de couleur
 - À deux, la vidéo passe en direct quand c'est plus rapide, par le serveur sinon
 - PC et Mac : mise à jour intégrée, bulles de chat repensées

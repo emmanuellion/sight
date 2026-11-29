@@ -14,7 +14,10 @@ section() {
   echo
   git log --no-merges --reverse --format=%s "${prev:+$prev..}$tag" \
     | { grep -v '^Changelog' || true; } \
-    | awk '{ n = split($0, p, " ; "); for (i = 1; i <= n; i++) print "- " p[i] }'
+    | awk '{ n = split($0, p, " ; "); for (i = 1; i <= n; i++) {
+        gsub(/@[A-Za-z0-9_-]+/, "`&`", p[i]) # in code, so GitHub does not mention (and notify) a user
+        print "- " p[i]
+      } }'
 }
 
 if [ $# -eq 1 ]; then

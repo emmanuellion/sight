@@ -1,4 +1,4 @@
-name: Clients Windows, macOS et Android
+name: Clients Windows, macOS, Linux et Android
 
 on:
   push:
@@ -86,6 +86,42 @@ jobs:
             sight-terminal.dmg
       - if: startsWith(github.ref, 'refs/tags/')
         run: gh release upload "$GITHUB_REF_NAME" sight.dmg sight-terminal.dmg --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
+
+  linux:
+    # Runs after `build` so the release already exists when the executables are attached.
+    needs: build
+    # Built against its glibc (2.39), the executables need that one or newer: a fixed version,
+    # not ubuntu-latest, so that does not move with it.
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # gh release upload
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false # gh uses GH_TOKEN; not left in .git/config for build code
+      # Sound (ALSA), GPUI's windows (Wayland, X11, keyboard), screen sharing (xcap: X11,
+      # PipeWire, GBM), the camera's bindings (libclang). README lists the same.
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libasound2-dev libxkbcommon-dev \
+            libxkbcommon-x11-dev libxcb1-dev libwayland-dev libpipewire-0.3-dev libgbm-dev \
+            libfontconfig-dev libfreetype-dev libclang-dev
+      - run: cargo test --release --features app # the library's and the desktop app's
+      - run: cargo build --release --bin client
+      - run: cargo build --release --bin app --features app
+      - run: |
+          cp target/release/app sight-linux
+          cp target/release/client sight-terminal-linux
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sight-linux
+          path: |
+            sight-linux
+            sight-terminal-linux
+      - if: startsWith(github.ref, 'refs/tags/')
+        run: gh release upload "$GITHUB_REF_NAME" sight-linux sight-terminal-linux --clobber
         env:
           GH_TOKEN: ${{ github.token }}
 

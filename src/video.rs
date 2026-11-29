@@ -13,6 +13,10 @@ use std::time::{Duration, Instant};
 const CAMERA: u8 = 0;
 const SCREEN: u8 = 1;
 const KEY_REQUEST: u8 = 2;
+/// A fragment of a screen's light version (LIGHT), and `[LIGHT_WANTED, to(8)]`: "keep sending
+/// your screen's light version", from those who take it. Older clients drop both.
+const SCREEN_LIGHT: u8 = 5;
+const LIGHT_WANTED: u8 = 6;
 /// Fragment header: type, image number (4), fragment index (2), count (2), flags (1).
 const FRAG_HEADER: usize = 10;
 /// Image bytes per packet: with the header, the encryption and UDP/IP, under the usual 1280-byte
@@ -57,6 +61,13 @@ impl Quality {
         width: 640,
         height: 360,
         fps: 30,
+    };
+    /// A screen's light version, for those whose connection is weak: text stays readable on a
+    /// big part of the screen, about 0.3 Mbit/s.
+    pub const LIGHT: Quality = Quality {
+        width: 960,
+        height: 540,
+        fps: 5,
     };
 
     /// About 0.08 bit per pixel: 0.5 Mbit/s for the camera, 1.1 for 720p at 15 images/s,
@@ -209,6 +220,8 @@ fn next_seq() -> u64 {
 pub struct Encoder {
     h264: H264,
     kind: Kind,
+    /// A screen's light version (its own fragments, see SCREEN_LIGHT).
+    light: bool,
     /// As chosen, and as sent now (smaller on a bad network, see `set_level`).
     chosen: Quality,
     quality: Quality,
@@ -229,6 +242,7 @@ impl Encoder {
         Ok(Encoder {
             h264: h264(kind, quality, quality.bitrate())?,
             kind,
+            light: false,
             chosen: quality,
             quality,
             // Not 0: a viewer still holding our previous video (stopped and started again within
@@ -242,6 +256,11 @@ impl Encoder {
             key_wanted: true,
             last_key: Instant::now(),
         })
+    }
+
+    /// A screen's light version (Quality::LIGHT), sent beside the full one to those who ask.
+    pub fn light() -> Result<Encoder, openh264::Error> {
+        Ok(Encoder { light: true, ..Encoder::new(Kind::Screen, Quality::LIGHT)? })
     }
 
     /// Sends at LEVELS[level] of the chosen bitrate, the size shrunk alike, the frame rate kept.
@@ -309,7 +328,8 @@ impl Encoder {
         if data.is_empty() {
             return false; // the encoder skipped it to keep to the bitrate
         }
-        fragments(self.kind, self.frame, key, &data, send);
+        let byte = if self.light { SCREEN_LIGHT } else { self.kind.byte() };
+        fragments(byte, self.frame, key, &data, send);
         self.frame = self.frame.wrapping_add(1);
         true
     }
@@ -383,12 +403,12 @@ fn scale(src: &[u8], sw: u32, sh: u32, dst: &mut Vec<u8>, dw: u32, dh: u32) {
     }
 }
 
-/// Cuts an encoded image into payloads of at most FRAG_HEADER + CHUNK bytes.
-fn fragments(kind: Kind, frame: u32, key: bool, data: &[u8], mut send: impl FnMut(&[u8])) {
+/// Cuts an encoded image into payloads of at most FRAG_HEADER + CHUNK bytes, `byte` first.
+fn fragments(byte: u8, frame: u32, key: bool, data: &[u8], mut send: impl FnMut(&[u8])) {
     let count = data.len().div_ceil(CHUNK);
     let mut buf = [0; FRAG_HEADER + CHUNK];
     for (i, chunk) in data.chunks(CHUNK).enumerate() {
-        buf[0] = kind.byte();
+        buf[0] = byte;
         buf[1..5].copy_from_slice(&frame.to_be_bytes());
         buf[5..7].copy_from_slice(&(i as u16).to_be_bytes());
         buf[7..9].copy_from_slice(&(count as u16).to_be_bytes());
@@ -398,30 +418,48 @@ fn fragments(kind: Kind, frame: u32, key: bool, data: &[u8], mut send: impl FnMu
     }
 }
 
-/// "Send a complete image of your `kind` video": addressed to player `to`, read by everyone.
-pub fn key_request(to: [u8; 8], kind: Kind) -> [u8; 10] {
+/// "Send a complete image of your `kind` video" (of its `light` version): addressed to player
+/// `to`, read by everyone.
+pub fn key_request(to: [u8; 8], kind: Kind, light: bool) -> [u8; 10] {
     let mut p = [0; 10];
     p[0] = KEY_REQUEST;
     p[1..9].copy_from_slice(&to);
-    p[9] = kind.byte();
+    p[9] = if light { SCREEN_LIGHT } else { kind.byte() };
+    p
+}
+
+/// "Keep sending your screen's light version": to player `to`, every few seconds.
+pub fn light_wanted(to: [u8; 8]) -> [u8; 9] {
+    let mut p = [LIGHT_WANTED; 9];
+    p[1..9].copy_from_slice(&to);
     p
 }
 
 /// What a video payload asks of the receiver.
 pub enum Payload<'a> {
-    /// A piece of an image of the sender's `Kind` video.
-    Fragment(Kind, &'a [u8]),
-    /// Someone wants a complete image of player `[u8; 8]`'s `Kind` video.
-    KeyRequest([u8; 8], Kind),
+    /// A piece of an image of the sender's `Kind` video, of its light version (`true`).
+    Fragment(Kind, bool, &'a [u8]),
+    /// Someone wants a complete image of player `[u8; 8]`'s `Kind` video (light version).
+    KeyRequest([u8; 8], Kind, bool),
+    /// Someone takes player `[u8; 8]`'s light screen.
+    LightWanted([u8; 8]),
 }
 
 pub fn parse(p: &[u8]) -> Option<Payload<'_>> {
+    let kind = |b| match b {
+        SCREEN_LIGHT => Some((Kind::Screen, true)),
+        b => Some((Kind::from_byte(b)?, false)),
+    };
     match *p.first()? {
-        KEY_REQUEST if p.len() == 10 => Some(Payload::KeyRequest(
-            p[1..9].try_into().unwrap(),
-            Kind::from_byte(p[9])?,
-        )),
-        b if p.len() > FRAG_HEADER => Some(Payload::Fragment(Kind::from_byte(b)?, p)),
+        KEY_REQUEST if p.len() == 10 => {
+            let (k, light) = kind(p[9])?;
+            Some(Payload::KeyRequest(p[1..9].try_into().unwrap(), k, light))
+        }
+        LIGHT_WANTED if p.len() == 9 => Some(Payload::LightWanted(p[1..9].try_into().unwrap())),
+        b if p.len() > FRAG_HEADER => {
+            let (k, light) = kind(b)?;
+            Some(Payload::Fragment(k, light, p))
+        }
         _ => None,
     }
 }
@@ -597,7 +635,7 @@ mod tests {
         for packets in send(&mut enc, 10) {
             assert!(packets.iter().all(|p| p.len() <= FRAG_HEADER + CHUNK));
             for p in &packets {
-                let Some(Payload::Fragment(Kind::Screen, p)) = parse(p) else {
+                let Some(Payload::Fragment(Kind::Screen, false, p)) = parse(p) else {
                     panic!("not a screen fragment")
                 };
                 if let Assembled::Picture(pic) = asm.push(p) {
@@ -701,13 +739,32 @@ mod tests {
         }
     }
 
+    /// A screen's light version: its own fragments, at most Quality::LIGHT, decoded like any.
+    #[test]
+    fn light_screen_is_small_and_apart() {
+        let mut enc = Encoder::light().unwrap();
+        let mut asm = Assembler::new().unwrap();
+        let image = card(1920, 1080, 0);
+        let mut pic = None;
+        enc.push(&image, 1920, 1080, |p| {
+            let Some(Payload::Fragment(Kind::Screen, true, p)) = parse(p) else { panic!("not light") };
+            if let Assembled::Picture(p) = asm.push(p) {
+                pic = Some((p.width, p.height));
+            }
+        });
+        assert_eq!(pic, Some((960, 540)));
+    }
+
     #[test]
     fn requests_and_bad_payloads() {
-        let r = key_request([7; 8], Kind::Screen);
+        let r = key_request([7; 8], Kind::Screen, false);
         assert!(matches!(
             parse(&r),
-            Some(Payload::KeyRequest([7, 7, 7, 7, 7, 7, 7, 7], Kind::Screen))
+            Some(Payload::KeyRequest([7, 7, 7, 7, 7, 7, 7, 7], Kind::Screen, false))
         ));
+        let r = key_request([7; 8], Kind::Screen, true);
+        assert!(matches!(parse(&r), Some(Payload::KeyRequest(_, Kind::Screen, true))));
+        assert!(matches!(parse(&light_wanted([3; 8])), Some(Payload::LightWanted([3, 3, 3, 3, 3, 3, 3, 3]))));
         assert!(parse(&[9; 20]).is_none());
         assert!(parse(&[CAMERA; 5]).is_none());
         // A piece index past its count is ignored, not a crash.
