@@ -3,6 +3,22 @@
 Chaque version de sight, de la plus récente à la plus ancienne. Ce fichier se met à jour
 tout seul à chaque nouvelle version (`release/changelog.sh`, lancé par la CI).
 
+## v0.14.0 · 2026-11-29
+
+- Écran de quelqu'un en version légère (Économe) ou plus reçu du tout, pour soi seul, et proposition d'alléger les vidéos quand la connexion ne suit plus
+- Couper le son d'un joueur pour soi
+- Partager une seule fenêtre (PC et Mac)
+- Modifier, supprimer et épingler des messages
+- Aperçu des liens (titre, description, image)
+- « Léa écrit… » dans le chat
+- Vidéos lues dans le chat, GIF animés sur Android
+- Détail de la connexion de chacun (gigue, débit) et son historique sur 5 minutes
+- Barre de contrôle compacte quand la fenêtre est étroite
+- Appli Linux
+- Android : thème clair
+- Serveur : n'envoie plus les vidéos qu'un joueur ne reçoit pas (mettre le serveur à jour)
+- Notes de version sans mention de comptes GitHub
+
 ## v0.13.0 · 2026-11-29
 
 - Fichiers, images et vidéos dans le chat (jusqu'à 1 Go, gardés le temps de l'appel, chiffrés) : trombone, glisser-déposer ou coller
