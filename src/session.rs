@@ -391,6 +391,69 @@ fn preview_meta(to: u32, fields: &[String], image: &str, sender: &str) -> String
     format!("k{to}\x1e{title}\x1e{description}\x1e{site}\x1e{image}")
 }
 
+/// "v0.14.1-3-gabc1234" (git between tags) → (0, 14, 1); None for a bare commit hash.
+fn release(v: &str) -> Option<(u32, u32, u32)> {
+    let core = v.trim_start_matches('v').split(['-', '+']).next()?;
+    if !core.contains('.') {
+        return None; // a commit hash, even one of digits only
+    }
+    let mut n = core.split('.').map(|x| x.parse().ok());
+    Some((n.next()??, n.next().unwrap_or(Some(0))?, n.next().unwrap_or(Some(0))?))
+}
+
+/// The warning for `others` ((name, version), "" for a client too old to send one), as seen
+/// with version `mine`: who must update. Builds of one release (a developer's) agree.
+fn version_note(mine: &str, others: &[(String, String)]) -> Option<String> {
+    let me = release(mine);
+    let (mut newer, mut older, mut other) = (vec![], vec![], vec![]);
+    for (name, v) in others {
+        match (v.as_str(), release(v)) {
+            ("", _) => older.push(format!("{name} (ancienne)")),
+            (_, Some(r)) if me.is_some_and(|m| r == m) => {}
+            (_, Some(r)) if me.is_some_and(|m| r > m) => newer.push(format!("{name} ({v})")),
+            (_, Some(_)) if me.is_some() => older.push(format!("{name} ({v})")),
+            _ => other.push(format!("{name} ({v})")),
+        }
+    }
+    let risk = "sinon vous risquez de ne pas vous entendre";
+    if !newer.is_empty() {
+        let also = match [other, older].concat() {
+            rest if rest.is_empty() => String::new(),
+            rest => format!(" (plus ancienne chez {})", rest.join(", ")),
+        };
+        Some(format!(
+            "Version plus récente que la tienne ({mine}) chez {}{also} : mets sight à jour, {risk}.",
+            newer.join(", ")
+        ))
+    } else if !other.is_empty() {
+        let all = [other, older].concat().join(", ");
+        Some(format!("Pas la même version que toi ({mine}) : {all}. Mettez-vous à jour, {risk}."))
+    } else if !older.is_empty() {
+        let side = if older.len() > 1 { "leur" } else { "son" };
+        Some(format!("Version plus ancienne chez {} : à mettre à jour de {side} côté, {risk}.", older.join(", ")))
+    } else {
+        None
+    }
+}
+
+#[test]
+fn versions_say_who_updates() {
+    let p = |n: &str, v: &str| (n.to_string(), v.to_string());
+    assert_eq!(release("v0.14.1-3-gabc1234"), Some((0, 14, 1)));
+    assert_eq!(release("0.9"), Some((0, 9, 0)));
+    assert_eq!(release("abc1234"), None);
+    assert_eq!(release("1234567"), None);
+    let all = version_note("v0.14.0", &[p("Léa", "v0.14.1"), p("Max", "")]).unwrap();
+    assert!(all.contains("Léa (v0.14.1)") && all.contains("Max (ancienne)"), "{all}");
+    // A developer's build of the same release: nothing to say.
+    assert_eq!(version_note("v0.14.1-2-gdeadbee", &[p("Léa", "v0.14.1")]), None);
+    let newer = version_note("v0.14.0", &[p("Léa", "v0.14.1")]).unwrap();
+    assert!(newer.starts_with("Version plus récente") && newer.contains("Léa (v0.14.1)"), "{newer}");
+    let older = version_note("v0.14.1", &[p("Léa", "v0.13.2"), p("Max", "")]).unwrap();
+    assert!(older.contains("Léa (v0.13.2), Max (ancienne)") && older.contains("de leur côté"), "{older}");
+    assert!(version_note("abc1234", &[p("Léa", "v0.14.1")]).unwrap().starts_with("Pas la même"));
+}
+
 #[test]
 fn previews_fit_a_packet() {
     let fields = ["🎮".repeat(120), "😀".repeat(240), "🌍".repeat(40)];
@@ -931,20 +994,7 @@ impl Session {
     /// Who in the call has another version than ours, as a sentence to show; None when all agree
     /// (or the server is too old to tell).
     pub fn version_warning(&self) -> Option<String> {
-        let versions = self.shared.versions.lock().unwrap();
-        if versions.is_empty() {
-            return None;
-        }
-        let who: Vec<String> = (versions.iter())
-            .map(|(name, v)| match v.as_str() {
-                "" => format!("{name} (ancienne)"),
-                v => format!("{name} ({v})"),
-            })
-            .collect();
-        Some(format!(
-            "Pas la même version que toi ({VERSION}) : {}. Mettez-vous à jour, sinon vous risquez de ne pas vous entendre.",
-            who.join(", ")
-        ))
+        version_note(VERSION, &self.shared.versions.lock().unwrap())
     }
 
     /// True once the server stopped answering; the call is over, start a new one.
@@ -1419,6 +1469,11 @@ impl Shared {
             // back the first ones to the new.
             chat.reacted.clear();
             chat.authors.clear();
+            // Ours on screen keep their old numbers no more: an answer, a reaction or a pin to
+            // one would go to the new message with that number.
+            for l in &mut chat.lines {
+                l.index = None;
+            }
         }
         if index != chat.have {
             return false; // a copy, or one we missed something before: the next sync brings them in order
@@ -1563,7 +1618,8 @@ impl Shared {
         let [_, e0, e1, e2, e3, c0, c1, c2, c3] = *pkt else { return };
         let count = u32::from_be_bytes([c0, c1, c2, c3]);
         let mut chat = self.chat.lock().unwrap();
-        if !chat.synced && (count == 0 || ([e0, e1, e2, e3] == chat.epoch && chat.have >= count)) {
+        let epoch = [e0, e1, e2, e3];
+        if !chat.synced && (count == 0 || (epoch == chat.epoch && chat.have >= count)) {
             chat.synced = true;
             chat.version += 1; // the apps take what came as already seen, then the rest as news
         }

@@ -118,8 +118,8 @@ fn downloads() -> PathBuf {
 pub(super) struct Picker {
     /// The message it reacts to.
     to: u32,
-    query: String,
-    focus: FocusHandle,
+    pub(super) query: String,
+    pub(super) focus: FocusHandle,
     scroll: UniformListScrollHandle,
 }
 
@@ -129,6 +129,10 @@ impl Sight {
     pub(super) fn type_chat(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let k = &ev.keystroke;
         let text = match k.key.as_str() {
+            "backspace" if k.modifiers.control || k.modifiers.alt => {
+                pop_word(&mut self.draft);
+                return;
+            }
             "backspace" => {
                 self.draft.pop();
                 return;
@@ -137,7 +141,7 @@ impl Sight {
                 if self.editing_msg.take().is_some() {
                     self.draft.clear();
                 }
-                (self.replying, self.picking) = (None, None);
+                (self.replying, self.picking, self.deleting) = (None, None, None);
                 return;
             }
             "tab" => {
@@ -164,8 +168,8 @@ impl Sight {
                 }
                 item.text().unwrap_or_default()
             }
-            _ if k.modifiers.control || k.modifiers.platform => return,
-            _ => typed(k).unwrap_or_default().to_string(),
+            // Typed text comes through the input handler (see input).
+            _ => return,
         };
         self.push_draft(&text);
         if let Some(s) = self.session.as_ref().filter(|_| !text.is_empty()) {
@@ -173,7 +177,9 @@ impl Sight {
         }
     }
 
-    fn push_draft(&mut self, text: &str) {
+    pub(super) fn push_draft(&mut self, text: &str) {
+        // A pasted line break or tab: a space, not two words glued together.
+        let text = text.replace("\r\n", " ").replace(['\n', '\r', '\t'], " ");
         for c in text.chars().filter(|c| !c.is_control()) {
             if self.draft.len() + c.len_utf8() > CHAT_TEXT {
                 break;
@@ -271,7 +277,8 @@ impl Sight {
             .filter_map(|l| Some((l.index?, sight::links::first_link(&l.text)?.to_string())))
             .collect();
         for (index, url) in jobs {
-            if !self.previewed.insert(index) {
+            // With its link: after a server restart, a new message of ours may take an old number.
+            if !self.previewed.insert((index, url.clone())) {
                 continue;
             }
             cx.spawn(async move |this, cx| {
@@ -517,6 +524,8 @@ impl Sight {
                         this.type_chat(ev, cx);
                         cx.notify();
                     }))
+                    .relative()
+                    .child(input::text_input(&self.draft_focus, cx))
                     .child(
                         icon_button("attach", "paperclip", "Partager un fichier (1 Go au plus)")
                             .size(px(32.))
@@ -575,12 +584,26 @@ impl Sight {
         });
         let excerpt: String = l.text.chars().take(80).collect();
         let author = l.name.clone();
+        // Over the message's top corner, away from the bubble: beside it, five buttons would
+        // push a wide bubble out of the panel. Hidden, they take no clicks.
         let actions = div()
+            .absolute()
+            .top_0()
+            .when(l.me, |d| d.left_0())
+            .when(!l.me, |d| d.right_0())
             .flex()
-            .flex_none()
             .gap(px(2.))
-            .opacity(0.)
-            .group_hover(group.clone(), |s| s.opacity(1.))
+            .p(px(2.))
+            .rounded(px(RADIUS))
+            .bg(rgb(SIDEBAR))
+            .border_1()
+            .border_color(rgb(LINE))
+            .shadow_md()
+            .invisible()
+            .group_hover(group.clone(), |s| s.visible())
+            // Over the bubble or the name: a click here must not open the image, play the
+            // video or name its author too.
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .when_some(index, |d, index| {
                 d.child(icon_button(("react", i), "smile-plus", "Réagir").on_click(cx.listener(
                     move |this, _, _, cx| {
@@ -693,14 +716,6 @@ impl Sight {
                 .children(l.link.as_ref().map(|link| self.link_card(i, l, link, transfers)))
                 .when(l.edited, |d| d.child(div().text_xs().opacity(0.7).child("(modifié)"))),
         };
-        let actions = actions.when(l.deleted, |d| d.invisible());
-        let row = div()
-            .flex()
-            .items_center()
-            .gap_1()
-            .when(l.me, |d| d.flex_row_reverse())
-            .child(bubble)
-            .child(actions);
         let picker = (index.filter(|&x| self.picking == Some(x))).map(|index| self.quick_reactions(i, index, cx));
         let reactions: Vec<_> = (l.reactions.iter().enumerate())
             .map(|(j, r)| {
@@ -735,9 +750,20 @@ impl Sight {
             .flex()
             .flex_col()
             .when(l.me, |d| d.items_end())
+            .when(!l.me, |d| d.items_start())
             .mt(px(if first { 10. } else { 2. }))
+            .relative()
+            // A click anywhere but on this message closes its quick reactions, and disarms its
+            // Supprimer (a click on it later would delete at once).
+            .when(index.is_some() && (self.picking == index || self.deleting == index), |d| {
+                d.on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    (this.picking, this.deleting) = (None, None);
+                    cx.notify();
+                }))
+            })
             .children(who)
-            .child(row)
+            .child(bubble)
+            .when(!l.deleted, |d| d.child(actions))
             .children(picker)
             .when(!reactions.is_empty(), |d| {
                 d.child(div().mt_1().flex().flex_wrap().gap_1().when(l.me, |d| d.justify_end()).children(reactions))
@@ -902,8 +928,9 @@ impl Sight {
                             .cursor_pointer()
                             .hover(|s| s.bg(rgb(LINE)))
                             .child(e)
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
                                 this.react(to, e);
+                                window.focus(&this.draft_focus); // its search field goes with it
                                 cx.notify();
                             }))
                     }))
@@ -956,16 +983,18 @@ impl Sight {
                 this.picker = None;
                 cx.notify();
             }))
-            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let Some(p) = &mut this.picker else { return };
                 let k = &ev.keystroke;
                 match k.key.as_str() {
-                    "escape" => this.picker = None,
+                    "escape" => {
+                        this.picker = None;
+                        window.focus(&this.draft_focus);
+                    }
                     "backspace" => {
                         p.query.pop();
                     }
-                    _ if k.modifiers.control || k.modifiers.platform => {}
-                    _ => p.query.extend(typed(k).unwrap_or_default().chars().filter(|c| !c.is_control()).take(40)),
+                    _ => return, // typed text: see input
                 }
                 cx.notify();
             }))

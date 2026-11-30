@@ -34,6 +34,7 @@ mod chat;
 mod player;
 mod update;
 mod video;
+mod input;
 use video::{FPS, SIZES, Sending, SharePanel, Stage, choice, share_quality};
 use sight::video::{Kind, Quality};
 
@@ -112,6 +113,8 @@ struct Sight {
     /// Shown to the others; typed in the "Ton nom" field.
     name: String,
     name_focus: FocusHandle,
+    /// The text being composed in the focused field (a dead key's ^), in bytes (see input).
+    marked: Option<std::ops::Range<usize>>,
     /// Always-on-top list of who talks, during calls (setting saved).
     overlay_on: bool,
     overlay: Option<WindowHandle<Overlay>>,
@@ -144,6 +147,10 @@ struct Sight {
     volumes: HashMap<String, f32>,
     /// Players we do not play, by name (saved): set again at every call.
     silenced: HashSet<String>,
+    /// When a click outside closed the share panel: that click on Écran must not open it again.
+    share_closed: Option<Instant>,
+    /// The player whose volume shows under their row (a right click on it).
+    volume_menu: Option<String>,
     /// The call's grid (players, cameras, screens), during a call.
     stage: Option<Entity<Stage>>,
     /// The call's chat as received, the message being typed, its field, and the list's scroll.
@@ -168,7 +175,7 @@ struct Sight {
     /// The weak connection banner, dismissed then: not offered again for 5 minutes.
     trouble_dismissed: Option<Instant>,
     /// Our messages whose link preview was looked for (by number): once each.
-    previewed: HashSet<u32>,
+    previewed: HashSet<(u32, String)>,
     /// Every emoji, open on a message; the last used, first offered (saved); images pasted.
     picker: Option<chat::Picker>,
     recent_emojis: Vec<String>,
@@ -210,6 +217,7 @@ impl Sight {
             invite: saved.first().cloned().unwrap_or_default(),
             name: saved.get(4).cloned().unwrap_or_default(),
             name_focus: cx.focus_handle(),
+            marked: None,
             overlay_on: saved.get(5).is_none_or(|s| s != "0"),
             overlay: None,
             overlay_opacity: saved.get(11).and_then(|s| s.parse().ok()).unwrap_or(85),
@@ -231,6 +239,8 @@ impl Sight {
             share_size: saved.get(8).and_then(|s| s.parse().ok()).unwrap_or(0),
             share_fps: saved.get(9).and_then(|s| s.parse().ok()).unwrap_or(30),
             share_sound: saved.get(10).is_none_or(|s| s != "0"),
+            volume_menu: None,
+            share_closed: None,
             volumes: (saved.get(12).map(String::as_str).unwrap_or(""))
                 .split('\t')
                 .collect::<Vec<_>>()
@@ -466,15 +476,10 @@ impl Sight {
     /// (See `typed`.)
     fn type_name(&mut self, ev: &KeyDownEvent) {
         let k = &ev.keystroke;
-        if k.key == "backspace" {
+        if k.key == "backspace" && (k.modifiers.control || k.modifiers.alt) {
+            pop_word(&mut self.name);
+        } else if k.key == "backspace" {
             self.name.pop();
-        } else if let Some(text) = typed(k)
-            && !k.modifiers.control
-            && !k.modifiers.platform
-        {
-            let room = NAME_MAX.saturating_sub(self.name.chars().count());
-            self.name
-                .extend(text.chars().filter(|c| !c.is_control()).take(room));
         }
         self.save();
     }
@@ -615,6 +620,13 @@ impl Sight {
             .border_color(rgb(LINE))
             .shadow_lg()
             .occlude() // clicks stay on the panel, not the tiles under it
+            // A click elsewhere closes it, like a menu.
+            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                if this.share_panel.take().is_some() {
+                    this.share_closed = Some(Instant::now());
+                }
+                cx.notify();
+            }))
             .flex()
             .flex_col()
             .child(
@@ -846,6 +858,9 @@ impl Sight {
         (self.replying, self.picking, self.picker) = (None, None, None);
         // Numbers of this call's messages: in the next, Enter would edit another one.
         (self.editing_msg, self.deleting) = (None, None);
+        (self.volume_menu, self.marked) = (None, None);
+        // Its file is in the previews' folder: closed before the folder goes.
+        self.videos.stop_now();
         self.previews.clear();
         self.dismissed.clear();
         let _ = std::fs::remove_dir_all(chat::preview_dir());
@@ -900,6 +915,13 @@ impl Sight {
         div()
             .flex()
             .flex_col()
+            // Open, it closes on a click anywhere else (its own button toggles it).
+            .when(open, |d| {
+                d.on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                    this.open_list = None;
+                    cx.notify();
+                }))
+            })
             .child(
                 div()
                     .id(if input { "mic-select" } else { "out-select" })
@@ -1094,7 +1116,9 @@ impl Sight {
                     .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| {
                         this.type_name(ev);
                         cx.notify();
-                    })),
+                    }))
+                    .relative()
+                    .child(input::text_input(&self.name_focus, cx)),
             )
             .child(
                 div()
@@ -1137,7 +1161,9 @@ impl Sight {
             .flex_col()
             .child(section_title(summary).mb_2())
             .children(people.iter().enumerate().map(|(i, p)| {
-                div()
+                let other = !p.me && !p.name.is_empty();
+                let menu = other && self.volume_menu.as_ref() == Some(&p.name);
+                let row = div()
                     .px_2()
                     .mx(px(-8.))
                     .flex()
@@ -1154,9 +1180,43 @@ impl Sight {
                         let (lines, history) = (p.details(), s.history((!p.me).then_some(p.name.as_str())));
                         move |_, cx| cx.new(|_| ConnTip(lines.clone(), history.clone())).into()
                     }))
-                    .when(!p.me && !p.name.is_empty(), |d| {
-                        d.child(volume_control(i, p, cx)).child(silence_button(i, p, cx))
+                    // Not at 100 %: how loud, the rest in the right click's menu.
+                    .when(other && p.volume != 1., |d| {
+                        d.child(div().flex_none().text_xs().text_color(rgb(TEXT)).child(format!("{:.0} %", p.volume * 100.)))
                     })
+                    .when(other, |d| {
+                        let name = p.name.clone();
+                        d.child(silence_button(i, p, cx)).on_mouse_down(
+                            gpui::MouseButton::Right,
+                            cx.listener(move |this, _, _, cx| {
+                                this.volume_menu = Some(name.clone());
+                                cx.notify();
+                            }),
+                        )
+                    });
+                div().child(row).when(menu, |d| {
+                    d.child(
+                        div()
+                            .mt_1()
+                            .mb_2()
+                            .px_3()
+                            .py_2()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .rounded(px(RADIUS))
+                            .bg(rgb(SURFACE))
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .text_sm()
+                            .child(div().text_color(rgb(MUTED)).child("Volume pour moi"))
+                            .child(volume_control(i, p, cx))
+                            .on_mouse_down_out(cx.listener(|this, _, _, cx| {
+                                this.volume_menu = None;
+                                cx.notify();
+                            })),
+                    )
+                })
             }))
     }
 
@@ -1257,7 +1317,9 @@ impl Sight {
                                 control("screen", "screen-share", "Écran", on(self.screen.is_some()))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         // Sharing: stops it. Else opens (or closes) the choice panel.
-                                        if this.screen.take().is_none() {
+                                        // Its click outside the panel just closed it (see share_view).
+                                        let closing = this.share_closed.take().is_some_and(|t| t.elapsed() < Duration::from_millis(500));
+                                        if this.screen.take().is_none() && !closing {
                                             this.share_panel = match this.share_panel {
                                                 Some(_) => None,
                                                 None => Some(SharePanel {
@@ -1614,7 +1676,9 @@ impl gpui::AssetSource for Assets {
             "eye-off",
             "pin",
             "play",
-            "pause"
+            "pause",
+            "maximize",
+            "minimize"
         );
         Ok(Some(Cow::Borrowed(svg)))
     }
@@ -2058,7 +2122,11 @@ fn volume_control(row: usize, p: &Person, cx: &mut Context<Sight>) -> impl IntoE
 /// told). Their volume is kept for when they are played again.
 fn silence_button(row: usize, p: &Person, cx: &mut Context<Sight>) -> impl IntoElement {
     let (on, name) = (p.silenced, p.name.clone());
-    let tip = SharedString::from(if on { "Réactiver pour moi" } else { "Couper pour moi" });
+    let tip = SharedString::from(if on {
+        "Réactiver pour moi · clic droit sur la ligne : volume"
+    } else {
+        "Couper pour moi · clic droit sur la ligne : volume"
+    });
     div()
         .id(("silence", row))
         .size(px(24.))
@@ -2265,6 +2333,7 @@ impl Render for Sight {
                 let holder = div().w(px(chat_w)).flex_none().h_full().overflow_hidden();
                 d.child(holder.child(self.chat_view(window, cx)))
             })
+            .children(self.video_overlay(window, cx))
     }
 }
 
@@ -2447,10 +2516,22 @@ fn keep_on_top(window: &Window) {
     }
 }
 
-/// The text a key press types. GPUI on Windows names the space bar "space" without the
-/// character: a space was lost in the name and chat fields.
-fn typed(k: &gpui::Keystroke) -> Option<&str> {
-    if k.key == "space" { Some(" ") } else { k.key_char.as_deref() }
+/// Ctrl+Backspace: the last word and the spaces after it.
+fn pop_word(s: &mut String) {
+    let word = s.trim_end().trim_end_matches(|c: char| !c.is_whitespace()).len();
+    s.truncate(word);
+}
+
+#[test]
+fn ctrl_backspace_takes_a_word() {
+    let mut s = "10\u{a0}€ et  plus  ".to_string();
+    pop_word(&mut s);
+    assert_eq!(s, "10\u{a0}€ et  ");
+    pop_word(&mut s);
+    pop_word(&mut s);
+    assert_eq!(s, "10\u{a0}"); // a non-breaking space (2 bytes): no panic
+    pop_word(&mut s);
+    assert_eq!(s, "");
 }
 
 /// Settings file, one per line: invite, threshold (dB), mic id, output id, name, overlay on,

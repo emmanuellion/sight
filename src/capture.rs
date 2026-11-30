@@ -384,7 +384,6 @@ mod platform {
             let all = xcap::Window::all().map_err(|e| format!("fenêtres introuvables : {e}"))?;
             let window = (all.into_iter()).find(|w| w.id().is_ok_and(|i| i == id)).ok_or("cette fenêtre a été fermée")?;
             let pid = window.pid().map_err(|e| format!("partage de fenêtre impossible : {e}"))?;
-            let every = Duration::from_secs(1) / q.fps.max(1);
             std::thread::scope(|scope| {
                 // The sound of its app alone, on its own thread.
                 #[cfg(windows)]
@@ -394,49 +393,69 @@ mod platform {
                 // Linux: no per-app capture of the sound here (PipeWire could, not written yet).
                 #[cfg(not(windows))]
                 let _ = (audio, scope, pid);
-                let mut next = std::time::Instant::now();
-                while !stop.load(Relaxed) {
-                    let Ok(shot) = window.capture_image() else {
-                        // The sound's thread ends too: the scope waits for it.
-                        stop.store(true, Relaxed);
-                        return Err("la fenêtre a été fermée".to_string());
-                    };
-                    video.push(shot.as_raw(), shot.width(), shot.height());
-                    next += every;
-                    let now = std::time::Instant::now();
-                    match next.checked_duration_since(now) {
-                        Some(wait) => std::thread::sleep(wait),
-                        None => next = now, // slower than the frame rate: no catching up
-                    }
-                }
-                Ok(())
+                let shots = poll(stop, q.fps, &mut video, || {
+                    window.capture_image().map_err(|_| "la fenêtre a été fermée".to_string())
+                });
+                stop.store(true, Relaxed); // the sound's thread ends too: the scope waits for it
+                shots
             })
         })
     }
 
+    /// Images taken one at a time by `grab`, at the frame rate, until stopped or `grab` fails.
+    fn poll(
+        stop: &AtomicBool,
+        fps: u32,
+        video: &mut VideoOut,
+        mut grab: impl FnMut() -> Result<xcap::image::RgbaImage, String>,
+    ) -> Result<(), String> {
+        let every = Duration::from_secs(1) / fps.max(1);
+        let mut next = std::time::Instant::now();
+        // Failing for a moment (the secure desktop of a UAC prompt, a window being redrawn): the
+        // last image stays; failing for 3 s, it is over.
+        let mut failing: Option<std::time::Instant> = None;
+        while !stop.load(Relaxed) {
+            match grab() {
+                Ok(shot) => {
+                    failing = None;
+                    video.push(shot.as_raw(), shot.width(), shot.height());
+                }
+                Err(e) if failing.get_or_insert_with(std::time::Instant::now).elapsed() >= Duration::from_secs(3) => {
+                    return Err(e);
+                }
+                Err(_) => {}
+            }
+            next += every;
+            let now = std::time::Instant::now();
+            match next.checked_duration_since(now) {
+                Some(wait) => std::thread::sleep(wait),
+                None => next = now, // slower than the frame rate: no catching up
+            }
+        }
+        Ok(())
+    }
+
     pub fn screen(
         index: usize,
-        _: Quality,
+        q: Quality,
         mut video: VideoOut,
         audio: Option<AudioOut>,
     ) -> Capture {
         run(move |stop| {
             let monitors = monitors()?;
             let monitor = monitors.get(index).ok_or("cet écran n'est plus branché")?;
-            let (recorder, frames) = (monitor.video_recorder())
-                .map_err(|e| format!("partage d'écran impossible : {e}"))?;
-            recorder
-                .start()
-                .map_err(|e| format!("partage d'écran refusé : {e}"))?;
-            std::thread::scope(|scope| {
-                // The sound on its own thread, stopped by the same flag as the image.
-                #[cfg(windows)]
-                if let Some(a) = audio {
-                    scope.spawn(move || windows_sound(a, stop, std::process::id(), false));
-                }
+            #[cfg(windows)]
+            return windows_screen(monitor, q, &mut video, audio, stop);
+            #[cfg(not(windows))]
+            {
+                let _ = q;
+                let (recorder, frames) = (monitor.video_recorder())
+                    .map_err(|e| format!("partage d'écran impossible : {e}"))?;
+                recorder
+                    .start()
+                    .map_err(|e| format!("partage d'écran refusé : {e}"))?;
                 // Linux: the image only, the screen's sound is not shared.
-                #[cfg(not(windows))]
-                let _ = (audio, scope);
+                let _ = audio;
                 while !stop.load(Relaxed) {
                     match frames.recv_timeout(Duration::from_millis(100)) {
                         Ok(f) => video.push(&f.raw, f.width, f.height),
@@ -444,11 +463,104 @@ mod platform {
                         Err(RecvTimeoutError::Disconnected) => break,
                     }
                 }
-                stop.store(true, Relaxed); // the image ended by itself: the sound's thread too
                 let _ = recorder.stop();
-            });
-            Ok(())
+                Ok(())
+            }
         })
+    }
+
+    /// xcap's recorders (DXGI duplication), one per screen, made once and kept: the thread of
+    /// one never ends and holds its screen, so a second one for the same screen fails
+    /// ("Paramètre incorrect").
+    #[cfg(windows)]
+    type Recorder = (u32, xcap::VideoRecorder, std::sync::mpsc::Receiver<xcap::Frame>);
+    #[cfg(windows)]
+    static RECORDERS: Mutex<Vec<Recorder>> = Mutex::new(Vec::new());
+
+    /// A screen on Windows: DXGI's images as the screen changes, GDI's (one at a time) while
+    /// DXGI says nothing, and instead of it when it cannot start; the sound of all but sight.
+    #[cfg(windows)]
+    fn windows_screen(
+        monitor: &xcap::Monitor,
+        q: Quality,
+        video: &mut VideoOut,
+        audio: Option<AudioOut>,
+        stop: &AtomicBool,
+    ) -> Result<(), String> {
+        let id = monitor.id().map_err(|e| format!("partage d'écran impossible : {e}"))?;
+        let kept = {
+            let mut all = RECORDERS.lock().unwrap();
+            all.iter().position(|r| r.0 == id).map(|at| all.swap_remove(at))
+        };
+        let recorder = match kept {
+            Some((_, r, frames)) => Ok((r, frames)),
+            None => monitor.video_recorder().map_err(|e| e.to_string()),
+        }
+        .and_then(|(r, frames)| r.start().map(|()| (r, frames)).map_err(|e| e.to_string()));
+        let grab = || monitor.capture_image().map_err(|e| format!("partage d'écran impossible : {e}"));
+        std::thread::scope(|scope| {
+            if let Some(a) = audio {
+                scope.spawn(move || windows_sound(a, stop, std::process::id(), false));
+            }
+            let shared = match recorder {
+                Ok((r, frames)) => {
+                    let alive = duplicated(stop, q.fps, video, &frames, grab);
+                    let _ = r.stop();
+                    // A dead one let go (its screen with it): the next share makes a new one.
+                    if alive {
+                        RECORDERS.lock().unwrap().push((id, r, frames));
+                    }
+                    Ok(())
+                }
+                Err(e) => {
+                    eprintln!("partage d'écran : {e} ; image par image");
+                    poll(stop, q.fps, video, grab)
+                }
+            };
+            stop.store(true, Relaxed); // the image ended by itself: the sound's thread too
+            shared
+        })
+    }
+
+    /// DXGI's images until stopped. DXGI sends none while the screen stays still (the others
+    /// would lose its picture, a newcomer would get none), nor ever again once it lost the
+    /// screen (UAC, lock screen, a game in full screen): after 1 s without any, GDI's image
+    /// each second, and at the frame rate once the screen changes without DXGI (dead: false).
+    #[cfg(windows)]
+    fn duplicated(
+        stop: &AtomicBool,
+        fps: u32,
+        video: &mut VideoOut,
+        frames: &std::sync::mpsc::Receiver<xcap::Frame>,
+        grab: impl Fn() -> Result<xcap::image::RgbaImage, String>,
+    ) -> bool {
+        use std::time::Instant;
+        let every = Duration::from_secs(1) / fps.max(1);
+        let (mut alive, mut last, mut taken) = (true, Instant::now(), Instant::now());
+        let mut previous: Option<Vec<u8>> = None;
+        while !stop.load(Relaxed) {
+            match frames.recv_timeout(if alive { Duration::from_millis(100) } else { every }) {
+                Ok(f) => {
+                    video.push(&f.raw, f.width, f.height);
+                    (alive, last, previous) = (true, Instant::now(), None);
+                }
+                Err(RecvTimeoutError::Disconnected) => return false,
+                Err(RecvTimeoutError::Timeout) => {
+                    let due = if alive { Duration::from_secs(1) } else { every };
+                    if last.elapsed() < Duration::from_secs(1) || taken.elapsed() < due {
+                        continue;
+                    }
+                    taken = Instant::now();
+                    let Ok(shot) = grab() else { continue }; // the secure desktop: none to take
+                    if previous.as_deref().is_some_and(|p| p != shot.as_raw().as_slice()) {
+                        alive = false;
+                    }
+                    video.push(shot.as_raw(), shot.width(), shot.height());
+                    previous = Some(shot.into_raw());
+                }
+            }
+        }
+        alive
     }
 
     /// What process `pid` and its children play (`include`), or everything else (sight's own

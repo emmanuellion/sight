@@ -433,13 +433,14 @@ impl Render for Stage {
                         Animation::new(DUR_BASE).with_easing(ease_out_quint()),
                         |d, t| d.opacity(t),
                     ))
-                    .child(
+                    .child({
+                        // As wide as the stage at most: narrower tiles when there are many.
+                        let n = (tiles.len() - 1) as f32;
+                        let sw = ((w - gap * (n - 1.)) / n).min(strip * 16. / 9.);
                         div().flex().gap(px(gap)).children(
-                            (0..tiles.len())
-                                .filter(|i| *i != big)
-                                .map(|i| tile(i, strip * 16. / 9., strip, cx)),
-                        ),
-                    )
+                            (0..tiles.len()).filter(|i| *i != big).map(|i| tile(i, sw, sw * 9. / 16., cx)),
+                        )
+                    })
                     .into_any_element()
             }
             _ => {

@@ -64,6 +64,7 @@ import android.widget.ImageButton;
 import android.widget.FrameLayout;
 import android.widget.HorizontalScrollView;
 import android.widget.PopupWindow;
+import android.view.MotionEvent;
 import android.widget.ProgressBar;
 import android.widget.RadioGroup;
 import android.widget.ImageView;
@@ -167,7 +168,7 @@ public class MainActivity extends Activity {
     private final Set<String> silencedPlayers = new HashSet<>();
     /**
      * The theme as drawn: 0 as the system, 1 light, 2 dark (saved as "theme", the desktop app's
-     * numbers), and the system's night bit then. themeLater: another one is due, once out of a call.
+     * numbers), and the system's night bit then. themeLater: another one is due, once joined.
      */
     private int theme, night;
     private boolean themeLater;
@@ -371,7 +372,12 @@ public class MainActivity extends Activity {
      * first, its call mode a moment later. Without the second pass the call stayed on the
      * loudspeaker until the player picked another output and back.
      */
-    private final Runnable settled = this::refreshDevices;
+    private final Runnable settled = () -> {
+        refreshDevices();
+        carriedDevices = false;
+    };
+    /** Just made again with the call going on: the devices listed again are the same, none restarts. */
+    private boolean carriedDevices;
 
     private void devicesChanged() {
         refreshDevices();
@@ -424,7 +430,7 @@ public class MainActivity extends Activity {
             int t = id == R.id.theme_light ? 1 : id == R.id.theme_dark ? 2 : 0;
             prefs.edit().putInt("theme", t).apply();
             themeLater = t != theme;
-            if (themeLater && (connected || !join.isEnabled())) Toast.makeText(this, "Le thème changera après l’appel.", Toast.LENGTH_SHORT).show();
+            if (themeLater && !join.isEnabled()) Toast.makeText(this, "Le thème changera une fois connecté.", Toast.LENGTH_SHORT).show();
             applyTheme();
         });
         denoise.setChecked(prefs.getBoolean("denoise", true));
@@ -593,7 +599,6 @@ public class MainActivity extends Activity {
                 if (connected && e.length() > 0 && editing < 0) Sight.typing();
             }
         });
-        deletePreviews(); // left by a call the app did not live to hang up
         // The keyboard, a reply banner, names or uploads take room from the messages: the bottom stays put.
         chatScroll.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
             if (b - t < ob - ot) chatScroll.scrollBy(0, (ob - ot) - (b - t));
@@ -634,6 +639,89 @@ public class MainActivity extends Activity {
             setStatus(String.valueOf(savedState.getCharSequence("status", "")), savedState.getInt("statusColor", R.color.muted));
             if (savedState.getBoolean("settings")) openSheet(settingsSheet);
         }
+        Carried call = (Carried) getLastNonConfigurationInstance();
+        if (call != null) carryOn(call);
+        else deletePreviews(); // left by a call the app did not live to hang up
+    }
+
+    /**
+     * A call going on while the activity is made again (a theme picked): what the poll does not
+     * read again from Sight, handed from the old activity to the new one.
+     */
+    private static final class Carried {
+        final Map<String, Uri> saved = new HashMap<>(), picked = new HashMap<>();
+        final Map<String, File> previews = new HashMap<>();
+        final Set<String> dismissed = new HashSet<>();
+        Set<String> autoPreview;
+        int mic, out, chatUnread, replyTo, editing;
+        boolean ourCallMode, phoneCall, mutedBefore, deafenedBefore, silenced, chatMention;
+        long troubleQuiet;
+        CharSequence replyText;
+    }
+
+    @Override
+    public Object onRetainNonConfigurationInstance() {
+        if (!connected) return null;
+        Carried c = new Carried();
+        c.saved.putAll(saved);
+        c.picked.putAll(picked);
+        c.previews.putAll(previews);
+        c.dismissed.addAll(dismissed);
+        c.autoPreview = autoPreview;
+        // Ours: the new activity must not take our call mode for another app's call.
+        c.ourCallMode = ourCallMode;
+        c.phoneCall = phoneCall;
+        c.mutedBefore = mutedBefore;
+        c.deafenedBefore = deafenedBefore;
+        c.silenced = silenced;
+        // The device lists pick them again as they are drawn: the same ones, nothing restarts.
+        c.mic = mic;
+        c.out = out;
+        c.chatUnread = chatUnread;
+        c.chatMention = chatMention;
+        c.replyTo = replyTo;
+        c.editing = editing;
+        c.replyText = replyText.getText();
+        c.troubleQuiet = troubleQuiet;
+        return c;
+    }
+
+    /** The call as it was, in the activity made again: the rest (people, videos, chat) comes with the next polls. */
+    private void carryOn(Carried c) {
+        connected = true;
+        saved.putAll(c.saved);
+        picked.putAll(c.picked);
+        previews.putAll(c.previews);
+        dismissed.addAll(c.dismissed);
+        autoPreview = c.autoPreview;
+        ourCallMode = c.ourCallMode;
+        phoneCall = c.phoneCall;
+        mutedBefore = c.mutedBefore;
+        deafenedBefore = c.deafenedBefore;
+        silenced = c.silenced;
+        mic = c.mic;
+        out = c.out;
+        carriedDevices = true;
+        chatUnread = c.chatUnread;
+        chatMention = c.chatMention;
+        showChatButton();
+        troubleQuiet = c.troubleQuiet;
+        // The field's text comes back by itself (onRestoreInstanceState): its banner with it.
+        replyTo = c.replyTo;
+        editing = c.editing;
+        if (replyTo >= 0 || editing >= 0) {
+            replyBar.setVisibility(View.VISIBLE);
+            replyText.setText(c.replyText);
+            findViewById(R.id.chat_reply_cancel).setContentDescription(editing >= 0 ? "Annuler la modification" : "Ne plus répondre");
+        }
+        setVolumeControlStream(AudioManager.STREAM_VOICE_CALL);
+        setEditable(false);
+        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+        joinBox.setVisibility(View.GONE);
+        callBox.setVisibility(View.VISIBLE);
+        callBar.setVisibility(View.VISIBLE);
+        CallService.refresh(this);
+        ui.post(poll);
     }
 
     @Override
@@ -646,11 +734,11 @@ public class MainActivity extends Activity {
 
     /**
      * A theme picked, or the system's changed while it is followed: the activity made again in
-     * it, as its colours are set as it is built. Never during a call (or while joining): that
-     * would hang up. Called again once it is over.
+     * it, as its colours are set as it is built. A call goes on (Carried); never while joining,
+     * the join's answer would come to the old one. Called again once joined.
      */
     private void applyTheme() {
-        if (themeLater && !connected && join.isEnabled()) recreate();
+        if (themeLater && join.isEnabled()) recreate();
     }
 
     private AdapterView.OnItemSelectedListener onPick(boolean input) {
@@ -670,8 +758,8 @@ public class MainActivity extends Activity {
      * either way: Android may just have rerouted, or closed, the ones in use.
      */
     private void refreshDevices() {
-        use(true, fill(micList, micIds, AudioManager.GET_DEVICES_INPUTS, mic), true);
-        use(false, fill(outList, outIds, AudioManager.GET_DEVICES_OUTPUTS, out), true);
+        use(true, fill(micList, micIds, AudioManager.GET_DEVICES_INPUTS, mic), !carriedDevices);
+        use(false, fill(outList, outIds, AudioManager.GET_DEVICES_OUTPUTS, out), !carriedDevices);
     }
 
     /** Fills a device list, keeps `current` selected if still there, returns the selected id. */
@@ -1145,6 +1233,21 @@ public class MainActivity extends Activity {
      * Raises a sheet (chat, settings) from the bottom over a dimmed screen, closing the other.
      * Touched again while it moves, it goes on from where it is.
      */
+    /** The share panel closes on a touch anywhere else, like a menu (its Écran button toggles it). */
+    @Override
+    public boolean dispatchTouchEvent(MotionEvent e) {
+        if (e.getActionMasked() == MotionEvent.ACTION_DOWN && sharePanel != null && sharePanel.getVisibility() == View.VISIBLE
+                && !inside(sharePanel, e) && !inside(screen, e)) sharePanel.setVisibility(View.GONE);
+        return super.dispatchTouchEvent(e);
+    }
+
+    private static boolean inside(View v, MotionEvent e) {
+        int[] at = new int[2];
+        v.getLocationOnScreen(at);
+        float x = e.getRawX(), y = e.getRawY();
+        return x >= at[0] && x < at[0] + v.getWidth() && y >= at[1] && y < at[1] + v.getHeight();
+    }
+
     private void openSheet(View s) {
         if (sheet == s) return;
         if (sheet != null) closeSheet();
@@ -1809,6 +1912,7 @@ public class MainActivity extends Activity {
         popup.setBackgroundDrawable(getDrawable(R.drawable.field));
         popup.setElevation(dp(8));
         popup.showAsDropDown(bubble, 0, dp(4), f[0].equals("1") ? Gravity.END : Gravity.START);
+        popupShown = popup;
     }
 
     /** Puts `emoji` under message `f` (the same again: taken back); a used one goes first in the recents. */
@@ -1983,6 +2087,7 @@ public class MainActivity extends Activity {
         w.setLayout(match, getResources().getDisplayMetrics().heightPixels * 3 / 5);
         w.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE | WindowManager.LayoutParams.SOFT_INPUT_STATE_HIDDEN);
         dialog.show();
+        dialogShown = dialog;
     }
 
     /** The next message sent answers `f` (null: none), shown above the field until then. */
@@ -2016,7 +2121,7 @@ public class MainActivity extends Activity {
     /** Supprimer asks first: it goes for everyone, with its file and reactions. */
     private void askDelete(String[] f) {
         int index = Integer.parseInt(f[3]);
-        new AlertDialog.Builder(this)
+        dialogShown = new AlertDialog.Builder(this)
                 .setMessage("Supprimer ce message pour tout le monde ?")
                 .setPositiveButton("Supprimer", (d, w) -> {
                     Sight.delete(index);
@@ -2264,6 +2369,7 @@ public class MainActivity extends Activity {
      * writes there again): at ✕, at hang-up, when it could not start.
      */
     private void dropUnfinished(java.util.Collection<String> ids) {
+        if (isDestroyed()) return; // its executor is shut down (made again for a theme)
         Set<String> ok = new HashSet<>();
         for (String line : Sight.transfers().split("\n")) {
             String[] t = line.split("\t", -1);
@@ -2330,6 +2436,7 @@ public class MainActivity extends Activity {
 
     /** A GIF no longer animated (see anims): its first image as its thumbnail. */
     private void stillThumb(String id) {
+        if (isDestroyed()) return; // its executor is shut down (made again for a theme)
         Uri u = picked.get(id);
         File f = previews.get(id);
         int max = getResources().getDisplayMetrics().widthPixels * 3 / 4;
@@ -2858,12 +2965,25 @@ public class MainActivity extends Activity {
                     callBox.setVisibility(View.VISIBLE);
                     callBar.setVisibility(View.VISIBLE);
                     ui.post(poll);
+                    applyTheme(); // one picked while joining
                 }
             });
         }).start();
     }
 
+    /** The last dialog and message menu shown: they go with the call, and with the activity. */
+    private android.app.Dialog dialogShown;
+    private PopupWindow popupShown;
+
+    private void closeOverlays() {
+        if (dialogShown != null) dialogShown.dismiss();
+        if (popupShown != null) popupShown.dismiss();
+        dialogShown = null;
+        popupShown = null;
+    }
+
     private void hangUp() {
+        closeOverlays();
         dropUnfinished(new ArrayList<>(saved.keySet())); // before stop: transfers() goes with the call
         Sight.stop();
         phoneCall = false;
@@ -2923,6 +3043,7 @@ public class MainActivity extends Activity {
         sharePanel.setVisibility(View.GONE);
         closeFull();
         tiles.clear();
+        shownVideos = new LinkedHashMap<>();
         videos.removeAllViews();
         showSending();
         ui.removeCallbacks(poll);
@@ -2952,7 +3073,9 @@ public class MainActivity extends Activity {
         ui.removeCallbacks(poll);
         ui.removeCallbacks(settled);
         audio.unregisterAudioDeviceCallback(devicesChanged);
-        if (connected) { // closing the app hangs up
+        // Made again for a theme: the call goes on in the new activity (onRetainNonConfigurationInstance).
+        boolean carried = connected && isChangingConfigurations();
+        if (connected && !carried) { // closing the app hangs up
             dropUnfinished(new ArrayList<>(saved.keySet()));
             Sight.stop();
             CallService.stop(this);
@@ -2962,8 +3085,14 @@ public class MainActivity extends Activity {
         work.shutdown(); // after dropUnfinished: what it queued still runs
         decoder.shutdown();
         net.shutdownNow();
-        clearChatNotification();
-        route(false);
+        closeOverlays();
+        if (carried) {
+            connected = false; // the new activity has it: late callbacks here touch nothing
+            syncOverlay(); // ours goes with this activity; the new one shows its own if needed
+        } else {
+            clearChatNotification();
+            route(false);
+        }
         super.onDestroy();
     }
 
@@ -3192,7 +3321,7 @@ public class MainActivity extends Activity {
 
     /** Our own row touched: our connection, all we receive and send, and its last 5 minutes. */
     private void showConnection(String who) {
-        new AlertDialog.Builder(this).setTitle("Ta connexion").setMessage(connection(who)).setView(history(who))
+        dialogShown = new AlertDialog.Builder(this).setTitle("Ta connexion").setMessage(connection(who)).setView(history(who))
                 .setPositiveButton("OK", null).show();
     }
 
@@ -3262,6 +3391,7 @@ public class MainActivity extends Activity {
             public void onStopTrackingTouch(SeekBar s) {}
         });
         dialog.show();
+        dialogShown = dialog;
         dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(x -> bar.setProgress(100));
     }
 
@@ -3283,7 +3413,8 @@ public class MainActivity extends Activity {
      * itself is not in front. It never takes a touch: the game underneath gets them all.
      */
     private void syncOverlay() {
-        boolean want = connected && !inFront && overlayOn.isChecked() && Settings.canDrawOverlays(this);
+        // Not while made again for a theme: paused then, but still in front.
+        boolean want = connected && !inFront && !isChangingConfigurations() && overlayOn.isChecked() && Settings.canDrawOverlays(this);
         WindowManager wm = getSystemService(WindowManager.class);
         if (want && overlay == null) {
             overlay = new LinearLayout(this);

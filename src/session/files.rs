@@ -236,6 +236,10 @@ impl Session {
     /// Fetches a file shared in the chat into `dest` (`path`: where that is, to open it later).
     pub fn fetch(&self, f: &SharedFile, dest: File, path: Option<PathBuf>) {
         let sh = self.shared.clone();
+        // Already coming: a second download would take its place and both would fail.
+        if sh.files.lock().unwrap().get(&f.id).is_some_and(|(t, _)| t.end.is_none()) {
+            return;
+        }
         let rx = sh.start_transfer(Transfer {
             id: f.id,
             name: f.name.clone(),

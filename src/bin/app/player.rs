@@ -4,7 +4,10 @@
 
 use super::*;
 use cpal::traits::StreamTrait;
-use gpui::{ImageSource, MouseButton, MouseDownEvent, Pixels, RenderImage, canvas, img};
+use gpui::{
+    FocusHandle, ImageSource, MouseButton, MouseDownEvent, Pixels, RenderImage, canvas, img, linear_color_stop,
+    linear_gradient,
+};
 use openh264::{
     OpenH264API,
     decoder::{DecodedYUV, Decoder, DecoderConfig, Flush},
@@ -21,7 +24,7 @@ use std::{
     rc::Rc,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering::Relaxed},
+        atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed},
     },
 };
 use symphonia::core::{
@@ -37,6 +40,8 @@ use symphonia::core::{
 
 /// The longer side of the images kept: the bubble shows them smaller, sharp on a HiDPI screen too.
 const MAX_SIDE: usize = 480;
+/// The longer side of the images kept while the video shows enlarged over the window.
+const BIG_SIDE: usize = 1280;
 /// Images decoded ahead of the clock (more while the sound lags behind them in the file, see `run`).
 const AHEAD: usize = 4;
 
@@ -126,6 +131,13 @@ impl Videos {
         .detach();
     }
 
+    /// Stops the one playing now, its file closed (its image goes with the next tick).
+    pub(super) fn stop_now(&mut self) {
+        if let Some(p) = &self.playing {
+            p.sh.stop.store(true, Relaxed);
+        }
+    }
+
     /// Stops the one playing, its image off the GPU.
     fn stop(&mut self, window: &mut Window) {
         if let Some(image) = self.playing.take().and_then(|mut p| p.image.take()) {
@@ -171,12 +183,12 @@ impl Sight {
     }
 
     /// A click on a video: plays it, or pauses it if it is the one playing.
-    fn play_video(&mut self, id: [u8; 8], path: &Path, length: f64, window: &mut Window, cx: &mut Context<Self>) {
+    fn play_video(&mut self, id: [u8; 8], path: &Path, poster: &Poster, window: &mut Window, cx: &mut Context<Self>) {
         match &mut self.videos.playing {
             Some(p) if p.id == id => p.toggle(),
             _ => {
                 self.videos.stop(window);
-                self.videos.playing = Some(Player::start(id, path, length));
+                self.videos.playing = Some(Player::start(id, path, poster.clone()));
                 self.videos.tick(cx);
             }
         }
@@ -184,13 +196,93 @@ impl Sight {
     }
 
     /// A video in its bubble: its image (the first one until it plays), and while it is the one
-    /// playing, its controls.
-    pub(super) fn video_view(&self, i: usize, id: [u8; 8], path: &Path, p: &Poster, cx: &mut Context<Self>) -> gpui::Div {
+    /// playing, its controls over it.
+    pub(super) fn video_view(&self, i: usize, id: [u8; 8], path: &Path, p: &Poster, cx: &mut Context<Self>) -> gpui::Stateful<gpui::Div> {
+        // The card's width inside its padding and border.
+        let w = CHAT_W - 106.;
+        let h = (p.h * w / p.w).min(220.);
+        self.screen(("video", i), id, path, p, (w, h), cx)
+    }
+
+    /// The video playing, enlarged over the whole window: Échap or its button brings it back.
+    pub(super) fn video_overlay(&self, window: &Window, cx: &mut Context<Self>) -> Option<gpui::Stateful<gpui::Div>> {
+        let pl = self.videos.playing.as_ref()?;
+        let focus = pl.big.clone()?;
+        let p = &pl.poster;
+        let view = window.viewport_size();
+        let (vw, vh) = (f32::from(view.width) - 96., f32::from(view.height) - 96.);
+        let scale = (vw / p.w).min(vh / p.h).max(0.1);
+        let close = control("video-close", "x", "Fermer (Échap)", 0xFFFFFF)
+            .absolute()
+            .top(px(16.))
+            .right(px(16.))
+            .size(px(32.))
+            .on_click(cx.listener(|this, _, window, cx| this.enlarge(None, window, cx)));
+        Some(
+            div()
+                .id("video-overlay")
+                .absolute()
+                .top_0()
+                .left_0()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui::rgba(0x000000E8))
+                .occlude() // nothing under it takes the pointer
+                .track_focus(&focus)
+                .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
+                    match ev.keystroke.key.as_str() {
+                        "escape" => this.enlarge(None, window, cx),
+                        "space" => {
+                            if let Some(p) = &mut this.videos.playing {
+                                p.toggle();
+                            }
+                        }
+                        _ => return,
+                    }
+                    cx.notify();
+                }))
+                .child(self.screen("video-big", pl.id, &pl.path, p, (p.w * scale, p.h * scale), cx))
+                .child(close),
+        )
+    }
+
+    /// Enlarges the video playing over the window (`Some`, focused to take Échap), or back in
+    /// its bubble; its images decoded as large as they show.
+    fn enlarge(&mut self, focus: Option<FocusHandle>, window: &mut Window, cx: &mut Context<Self>) {
+        match &focus {
+            Some(f) => window.focus(f),
+            None => window.focus(&self.draft_focus), // the keys back to the chat's field
+        }
+        if let Some(p) = &mut self.videos.playing {
+            p.sh.side.store(if focus.is_some() { BIG_SIDE } else { MAX_SIDE }, Relaxed);
+            // The small images decoded ahead: the large ones at once.
+            p.sh.frames.lock().unwrap().clear();
+            p.big = focus;
+        }
+        cx.notify();
+    }
+
+    /// A video's picture, `w`×`h` with the image fit inside on black: a click plays or pauses
+    /// it. Before it plays, a play disc and its length; while it is the one playing, its
+    /// controls over its bottom (hidden while it plays, until the pointer comes over it).
+    fn screen(
+        &self,
+        key: impl Into<gpui::ElementId>,
+        id: [u8; 8],
+        path: &Path,
+        p: &Poster,
+        (w, h): (f32, f32),
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
+        let key = key.into();
+        let group = SharedString::from(format!("screen-{key}"));
         let player = self.videos.playing.as_ref().filter(|pl| pl.id == id);
         let playing = player.is_some_and(|pl| pl.sh.playing.load(Relaxed));
         let image = player.and_then(|pl| pl.image.clone()).unwrap_or_else(|| p.image.clone());
-        let scale = ((CHAT_W - 106.) / p.w).min(220. / p.h);
-        let (path, length) = (path.to_path_buf(), p.length);
+        let scale = (w / p.w).min(h / p.h);
+        let (path, poster) = (path.to_path_buf(), p.clone());
         let disc = div()
             .absolute()
             .top_0()
@@ -201,13 +293,14 @@ impl Sight {
             .justify_center()
             .child(
                 div()
-                    .size(px(40.))
+                    .size(px(44.))
                     .flex()
                     .items_center()
                     .justify_center()
                     .rounded_full()
-                    .bg(rgba(BG << 8 | 0xAA))
-                    .child(icon("play", 18., TEXT)),
+                    .bg(gpui::rgba(0x000000A0))
+                    .group_hover(group.clone(), |s| s.bg(gpui::rgba(0x000000D8)))
+                    .child(icon("play", 20., 0xFFFFFF)),
             );
         let badge = div()
             .absolute()
@@ -215,54 +308,62 @@ impl Sight {
             .bottom(px(6.))
             .px_1()
             .rounded(px(4.))
-            .bg(rgba(BG << 8 | 0xAA))
+            .bg(gpui::rgba(0x000000A0))
             .text_xs()
-            .text_color(rgb(TEXT))
-            .child(clock_text(length));
-        let picture = div()
-            .id(("video", i))
-            .relative()
-            .cursor_pointer()
-            .on_click(cx.listener(move |this, _, window, cx| this.play_video(id, &path, length, window, cx)))
-            .child(
-                img(ImageSource::Render(image))
-                    .w(px(p.w * scale))
-                    .h(px(p.h * scale))
-                    .rounded(px(10.)),
-            )
-            .when(!playing, |d| d.child(disc))
-            .when(player.is_none() && length > 0., |d| d.child(badge));
+            .text_color(gpui::rgb(0xFFFFFF))
+            .child(clock_text(p.length));
         div()
+            .id(key)
+            .group(group.clone())
+            .relative()
+            .flex_none()
+            .w(px(w))
+            .h(px(h))
             .flex()
-            .flex_col()
-            .gap_1()
-            .child(picture)
-            .children(player.map(|pl| self.video_controls(i, pl, playing, cx)))
+            .items_center()
+            .justify_center()
+            .rounded(px(10.))
+            .bg(gpui::rgb(0x000000))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, window, cx| this.play_video(id, &path, &poster, window, cx)))
+            .child(img(ImageSource::Render(image)).w(px(p.w * scale)).h(px(p.h * scale)).rounded(px(10.)))
+            .when(!playing, |d| d.child(disc))
+            .when(player.is_none() && p.length > 0., |d| d.child(badge))
+            .children(player.map(|pl| self.video_controls(pl, playing, group, cx)))
     }
 
-    /// Play or pause, the progress bar (a click there seeks), the time, the sound on or off.
-    fn video_controls(&self, i: usize, pl: &Player, playing: bool, cx: &mut Context<Self>) -> gpui::Div {
+    /// Over the bottom of the picture: the progress bar (a click there seeks), then play or
+    /// pause, the time, the sound on or off, enlarge or back.
+    fn video_controls(&self, pl: &Player, playing: bool, group: SharedString, cx: &mut Context<Self>) -> gpui::Div {
         let (at, length) = (pl.at(), pl.length);
         let share = if length > 0. { (at / length).clamp(0., 1.) as f32 } else { 0. };
         let muted = pl.sh.muted.load(Relaxed);
+        let big = pl.big.is_some();
         let (bar, drawn) = (pl.bar.clone(), pl.bar.clone());
+        let shade = linear_gradient(
+            180.,
+            linear_color_stop(gpui::rgba(0x00000000), 0.),
+            linear_color_stop(gpui::rgba(0x000000C8), 1.),
+        );
         div()
+            .absolute()
+            .left_0()
+            .right_0()
+            .bottom_0()
+            .pt_6()
+            .px_2()
+            .pb_1()
             .flex()
-            .items_center()
-            .gap_2()
-            .child(
-                control(("video-play", i), if playing { "pause" } else { "play" }, if playing { "Pause" } else { "Lire" })
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(p) = &mut this.videos.playing {
-                            p.toggle();
-                        }
-                        cx.notify();
-                    })),
-            )
+            .flex_col()
+            .rounded_b(px(10.))
+            .bg(shade)
+            .text_color(gpui::rgb(0xFFFFFF))
+            .when(playing, |d| d.invisible().group_hover(group, |s| s.visible()))
+            // Clicks here stay on the controls: the picture under them would play or pause.
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(
                 div()
-                    .flex_1()
-                    .h(px(16.))
+                    .h(px(12.))
                     .flex()
                     .items_center()
                     .cursor_pointer()
@@ -281,9 +382,9 @@ impl Sight {
                         div()
                             .relative()
                             .w_full()
-                            .h(px(3.))
+                            .h(px(4.))
                             .rounded_full()
-                            .bg(rgb(LINE))
+                            .bg(gpui::rgba(0xFFFFFF40))
                             .child(div().h_full().w(relative(share)).rounded_full().bg(rgb(VOICE)))
                             // Where the bar is on screen, for the click above.
                             .child(canvas(move |b, _, _| drawn.set(b), |_, _, _, _| {}).absolute().size_full()),
@@ -291,28 +392,51 @@ impl Sight {
             )
             .child(
                 div()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child(format!("{} / {}", clock_text(at), clock_text(length))),
-            )
-            .child(
-                control(
-                    ("video-mute", i),
-                    if muted { "volume-off" } else { "volume" },
-                    if muted { "Remettre le son" } else { "Couper le son" },
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if let Some(p) = &this.videos.playing {
-                        p.sh.muted.fetch_xor(true, Relaxed);
-                    }
-                    cx.notify();
-                })),
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        control("video-play", if playing { "pause" } else { "play" }, if playing { "Pause" } else { "Lire" }, 0xFFFFFF)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(p) = &mut this.videos.playing {
+                                    p.toggle();
+                                }
+                                cx.notify();
+                            })),
+                    )
+                    .child(div().flex_1().text_xs().child(format!("{} / {}", clock_text(at), clock_text(length))))
+                    .child(
+                        control(
+                            "video-mute",
+                            if muted { "volume-off" } else { "volume" },
+                            if muted { "Remettre le son" } else { "Couper le son" },
+                            0xFFFFFF,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(p) = &this.videos.playing {
+                                p.sh.muted.fetch_xor(true, Relaxed);
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        control(
+                            "video-enlarge",
+                            if big { "minimize" } else { "maximize" },
+                            if big { "Réduire (Échap)" } else { "Agrandir" },
+                            0xFFFFFF,
+                        )
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            let focus = (!big).then(|| cx.focus_handle());
+                            this.enlarge(focus, window, cx);
+                        })),
+                    ),
             )
     }
 }
 
 /// A small icon button, like the chat's.
-fn control(id: impl Into<gpui::ElementId>, name: &'static str, tip: &'static str) -> gpui::Stateful<gpui::Div> {
+fn control(id: impl Into<gpui::ElementId>, name: &'static str, tip: &'static str, color: u32) -> gpui::Stateful<gpui::Div> {
     div()
         .id(id)
         .size(px(24.))
@@ -322,16 +446,20 @@ fn control(id: impl Into<gpui::ElementId>, name: &'static str, tip: &'static str
         .justify_center()
         .rounded(px(RADIUS - 2.))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(LINE)))
+        .hover(|s| s.bg(gpui::rgba(0xFFFFFF26)))
         .active(|s| s.opacity(0.8))
-        .child(icon(name, 14., MUTED))
+        .child(icon(name, 14., color))
         .tooltip(move |_, cx| cx.new(|_| Tip(tip.into())).into())
 }
 
 /// The video playing: its decoding thread, its sound, its image on screen.
 pub(super) struct Player {
     id: [u8; 8],
+    path: PathBuf,
+    poster: Poster,
     length: f64,
+    /// Enlarged over the window, this taking the keys.
+    big: Option<FocusHandle>,
     sh: Arc<Shared>,
     image: Option<Arc<RenderImage>>,
     /// The progress bar as last drawn.
@@ -358,6 +486,8 @@ struct Shared {
     stop: AtomicBool,
     playing: AtomicBool,
     muted: AtomicBool,
+    /// The longer side of the images decoded from now on: MAX_SIDE, BIG_SIDE enlarged.
+    side: AtomicUsize,
     /// The thread got to the end of the file.
     ended: AtomicBool,
     /// Where playback is, in µs: moved on by the sound card as it plays (by `step` without one).
@@ -384,19 +514,24 @@ struct Frame {
 }
 
 impl Player {
-    fn start(id: [u8; 8], path: &Path, length: f64) -> Player {
+    fn start(id: [u8; 8], path: &Path, poster: Poster) -> Player {
         let sh = Arc::new(Shared::default());
         sh.playing.store(true, Relaxed);
+        sh.side.store(MAX_SIDE, Relaxed);
+        let length = poster.length;
         let sound = default_device(false).and_then(|d| open_sound(&d, &sh));
         let out = sound.as_ref().map(|&(_, rate, och)| (rate, och));
-        let (path, thread_sh) = (path.to_path_buf(), sh.clone());
+        let (file, thread_sh) = (path.to_path_buf(), sh.clone());
         let _ = std::thread::Builder::new().name("sight-video".into()).spawn(move || {
-            let _ = catch_unwind(AssertUnwindSafe(|| run(&path, &thread_sh, out)));
+            let _ = catch_unwind(AssertUnwindSafe(|| run(&file, &thread_sh, out)));
             thread_sh.ended.store(true, Relaxed);
         });
         Player {
             id,
+            path: path.to_path_buf(),
+            poster,
             length,
+            big: None,
             sh,
             image: None,
             bar: Rc::default(),
@@ -575,12 +710,12 @@ fn first_image(path: &Path) -> Option<(Frame, f64)> {
             nals.splice(0..0, src.params.iter().copied());
         }
         if let Ok(Some(yuv)) = decoder.decode(&nals) {
-            return Some((frame(&yuv, 0.), src.length));
+            return Some((frame(&yuv, 0., MAX_SIDE), src.length));
         }
     }
     // A very short video: its image may still wait in the decoder.
     let rest = decoder.flush_remaining().ok()?;
-    rest.first().map(|yuv| (frame(yuv, 0.), src.length))
+    rest.first().map(|yuv| (frame(yuv, 0., MAX_SIDE), src.length))
 }
 
 /// The decoding thread: images and sound into `sh` a little ahead of the clock, until stopped.
@@ -597,7 +732,7 @@ fn run(path: &Path, sh: &Shared, out: Option<(u32, usize)>) {
     // Keyframes met (s): a seek back starts from one, the file gives no index of them.
     let mut keys: Vec<f64> = vec![];
     let (mut need_key, mut skip, mut nals, mut pcm) = (true, 0., vec![], vec![]);
-    let keep = |yuv: &DecodedYUV, at: f64| sh.frames.lock().unwrap().push_back(frame(yuv, at));
+    let keep = |yuv: &DecodedYUV, at: f64| sh.frames.lock().unwrap().push_back(frame(yuv, at, sh.side.load(Relaxed)));
     while !sh.stop.load(Relaxed) {
         if let Some(t) = sh.seek.lock().unwrap().take() {
             // Opened again: once at its end, the MP4 reader can no longer seek ("no atom pending").
@@ -617,9 +752,13 @@ fn run(path: &Path, sh: &Shared, out: Option<(u32, usize)>) {
             sh.ended.store(false, Relaxed);
             continue;
         }
-        let queued = sh.frames.lock().unwrap().len();
+        let (queued, bytes) = {
+            let f = sh.frames.lock().unwrap();
+            (f.len(), f.iter().map(|f| f.bgra.len()).sum::<usize>())
+        };
         let sound = sh.sound.lock().unwrap().samples.len() as f64 / (rate as usize * och) as f64;
-        let full = queued >= 60 || sound >= 3. || (queued >= AHEAD && (audio.is_none() || sound >= 0.5));
+        // 60 small images, fewer large ones (64 MB at most).
+        let full = queued >= 60 || bytes >= 64 << 20 || sound >= 3. || (queued >= AHEAD && (audio.is_none() || sound >= 0.5));
         if full || sh.ended.load(Relaxed) {
             std::thread::sleep(Duration::from_millis(5));
             continue;
@@ -680,13 +819,13 @@ fn run(path: &Path, sh: &Shared, out: Option<(u32, usize)>) {
     }
 }
 
-/// A decoded image in BGRA (as GPUI draws it), no bigger than MAX_SIDE: pixels picked, the
-/// bubble is smaller still.
-fn frame(yuv: &DecodedYUV, at: f64) -> Frame {
+/// A decoded image in BGRA (as GPUI draws it), no bigger than `side`: pixels picked, the
+/// picture is smaller still.
+fn frame(yuv: &DecodedYUV, at: f64, side: usize) -> Frame {
     let (w, h) = yuv.dimensions();
     let mut rgba = vec![0; w * h * 4];
     yuv.write_rgba8(&mut rgba);
-    let (ow, oh) = fit(w, h, MAX_SIDE);
+    let (ow, oh) = fit(w, h, side);
     let mut bgra = Vec::with_capacity(ow * oh * 4);
     for y in 0..oh {
         let row = y * h / oh * w;

@@ -317,7 +317,8 @@ pub fn join(
         .ok()?;
     let deadline = Instant::now() + timeout;
     let mut buf = [0; 1500];
-    sock.send_to(&[HELLO; HELLO_LEN], server).ok()?;
+    // No route for a moment (Wi-Fi to 4G): tried again until the deadline, not given up.
+    let _ = sock.send_to(&[HELLO; HELLO_LEN], server);
     while Instant::now() < deadline {
         match sock.recv_from(&mut buf) {
             Ok((n, from)) if from == server && n == 33 && buf[0] == CHALLENGE => {
@@ -325,7 +326,7 @@ pub fn join(
                 pkt.extend_from_slice(&buf[1..33]);
                 pkt.extend_from_slice(mac(auth, &[&buf[1..33], name.as_bytes()].concat()).as_bytes());
                 pkt.extend_from_slice(name.as_bytes());
-                sock.send_to(&pkt, server).ok()?;
+                let _ = sock.send_to(&pkt, server);
             }
             Ok((n, from)) if from == server => {
                 if let Some(peers) = parse_peers(auth, &buf[..n]) {
@@ -333,8 +334,11 @@ pub fn join(
                 }
             }
             Ok(_) => {}
-            Err(_) => {
-                sock.send_to(&[HELLO; HELLO_LEN], server).ok()?;
+            Err(e) => {
+                if !matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) {
+                    std::thread::sleep(Duration::from_millis(100)); // failing at once: no spinning
+                }
+                let _ = sock.send_to(&[HELLO; HELLO_LEN], server);
             }
         }
     }
