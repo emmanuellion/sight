@@ -3,6 +3,20 @@
 Chaque version de sight, de la plus récente à la plus ancienne. Ce fichier se met à jour
 tout seul à chaque nouvelle version (`release/changelog.sh`, lancé par la CI).
 
+## v0.14.2 · 2026-11-30
+
+- CI : paquets EGL, GL et X11 pour construire l'appli Linux
+- Lecteur vidéo du chat repensé, avec Agrandir en plein fenêtre (PC et Mac)
+- @, accents et touches mortes tapés comme il faut au clavier AZERTY, Ctrl+Retour arrière efface un mot
+- Volume d'un joueur au clic droit sur sa ligne (PC et Mac)
+- Android : changer de thème pendant un appel sans raccrocher
+- Partage d'écran Windows : plus d'erreur « Paramètre incorrect » au deuxième partage, écran fixe et verrouillage gérés
+- Le message de version dit qui doit se mettre à jour
+- Les boutons d'un message ne débordent plus du chat
+- Réactions, listes, panneau de partage et menus se ferment en cliquant ailleurs
+- Rejoindre l'appel réessaie quand le réseau coupe un instant
+- Corrections : plantage de l'aperçu d'un lien, messages renumérotés après un redémarrage du serveur, double téléchargement d'un fichier
+
 ## v0.14.1 · 2026-11-29
 
 - PC et Mac : le bouton Installer d'une nouvelle version ne sort plus de son cadre quand la barre latérale est étroite
